@@ -805,8 +805,8 @@ _TROVE_HIGH_OR_UNAUTH_RE = re.compile(
     r"(?:"
     r"\b(?:severity|rated|impact|risk)\s*(?::|is|of|=)?\s*(?:high|critical)\b"
     r"|\b(?:high|critical)[- ]severity\b"
-    r"|\bunauthenticated\b[^.!?\n]{0,80}\b(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)\b"
-    r"|\b(?:crash\w*|dos|denial[- ]of[- ]service|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code)\b[^.!?\n]{0,80}\bunauthenticated\b"
+    r"|\bunauthenticated\b[^.!?\n]{0,80}?\b(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)\b"
+    r"|\b(?:crash\w*|dos|denial[- ]of[- ]service|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code)\b[^.!?\n]{0,80}?\bunauthenticated\b"
     r"|\b(?:rce|remote\s+code\s+execution|arbitrary\s+code\s+execution)\b"
     r")",
     re.IGNORECASE,

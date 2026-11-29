@@ -2985,6 +2985,19 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         auth_contrast_trove,
     ) == "normal"
 
+    unauth_and_auth_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42322",
+        title="TROVE-2026-052: Unauthenticated and authenticated relay crash",
+        content="Severity: low. Unauthenticated users can crash relays, but authenticated users can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-052: Unauthenticated and authenticated relay crash", priority="normal"),
+        unauth_and_auth_trove,
+    ) == "high"
+
     neg_reverse_trove = item(
         kind="gitlab_issue",
         authority="tor-core",
