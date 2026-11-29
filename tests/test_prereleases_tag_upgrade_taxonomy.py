@@ -648,6 +648,45 @@ def test_github_failed_lookup_preserves_existing_enrichment_on_unchanged_revisio
         assert "Fixes crash on Android 15." in stored["content"]
         assert "_tag_enrichment_failed" not in stored
 
+        # Also preserve github_bare_tag=True when a subsequent /releases lookup fails at the same updated_at.
+        bare_atom = _gh_releases_atom((
+            "https://github.com/guardianproject/orbot-android/releases/tag/bare-only-tag",
+            "bare-only-tag",
+            "2026-11-12T10:00:00Z",
+            "No content.",
+        ))
+        bare_ok = collect._feed(
+            _FakeRouteClient({
+                feed_url: _FakeHttpResponse(feed_url, bare_atom),
+                rel_api: _FakeHttpResponse(rel_api, json.dumps([]).encode("utf-8")),
+            }),
+            _orbot_source(),
+            feed_url,
+            {},
+            _feed_settings(),
+            DATE,
+        )
+        assert bare_ok["items"][0]["github_bare_tag"] is True
+        assert st.ingest(bare_ok["items"][0], DATE) is True
+        bare_id = bare_ok["items"][0]["id"]
+
+        bare_fail = collect._feed(
+            _FakeRouteClient({
+                feed_url: _FakeHttpResponse(feed_url, bare_atom),
+                rel_api: collect.FetchError("temporary API outage"),
+            }),
+            _orbot_source(),
+            feed_url,
+            {},
+            _feed_settings(),
+            DATE,
+        )
+        assert bare_fail["items"][0].get("_tag_enrichment_failed") is True
+        assert st.ingest(bare_fail["items"][0], DATE) is False
+        bare_stored = json.loads(st.db.execute("SELECT payload FROM items WHERE id=?", (bare_id,)).fetchone()["payload"])
+        assert bare_stored["github_bare_tag"] is True
+        assert "_tag_enrichment_failed" not in bare_stored
+
 
 def test_mixed_packet_prerelease_and_issue_excludes_released_and_retired_key_precedence(tmp_path):
     """Exclude `released` on mixed prerelease+issue packets and keep retired cluster aliases ahead of prereleases."""

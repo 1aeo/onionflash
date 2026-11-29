@@ -765,7 +765,7 @@ class Store:
                 and isinstance(old, dict)
                 and (_is_compacted_saved_item(self.db, item_id, row, old) or _valid_saved_item(old))
                 and item.get("updated_at") == old.get("updated_at")
-                and (old.get("tag_enriched") is True or old.get("prerelease") is True)
+                and (old.get("tag_enriched") is True or old.get("prerelease") is True or old.get("github_bare_tag") is True)
             ):
                 return False
             requested = "SELECT 1 FROM comment_cache WHERE item_id=? AND (failures>0 OR next_fetch_at<=checked_at)"
