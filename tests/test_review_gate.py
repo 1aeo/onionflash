@@ -4214,3 +4214,118 @@ def test_disagreed_news_fixes_for_specialist_tie_and_repaired_new_information(co
         ),
     )
     assert res_neg2["status"] == "held" and codes(store, row_neg2) == ["held.verification.disagreed_news"]
+
+
+def test_can_route_blocks_nickname_only_dirauth_mismatch_and_allows_shared_topic(context):
+    """Require matching operational dirauth topic alongside nickname in `_can_route`, blocking unrelated same-authority events."""
+    cfg, store = context
+    now_at = "2026-11-10T12:00:00Z"
+
+    ntp_story = seed_story(
+        store,
+        item(
+            product="tor",
+            url="https://lists.torproject.org/tor-relays/maatuska-ntp",
+            title="[tor-relays] Directory authority maatuska resolves temporary NTP clock skew",
+            content="Operators resolved temporary NTP clock skew on maatuska.",
+            published_at="2026-11-05T00:00:00Z",
+            updated_at="2026-11-05T00:00:00Z",
+        ),
+        analysis(
+            title="Directory authority maatuska resolves temporary NTP clock skew",
+            summary="Operators resolved a brief NTP clock-skew warning on directory authority maatuska.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["temporary NTP clock skew on maatuska"],
+        ),
+        key="maatuska-ntp",
+        at="2026-11-05T00:00:00Z",
+    )
+    ip_story = seed_story(
+        store,
+        item(
+            product="tor",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42900",
+            title="Update maatuska IPv6 address in auth_dirs.inc",
+            content="Updates maatuska IPv6 address in auth_dirs.inc.",
+            published_at="2026-11-06T00:00:00Z",
+            updated_at="2026-11-06T00:00:00Z",
+        ),
+        analysis(
+            title="Update maatuska IPv6 address in auth_dirs.inc",
+            summary="Tor updates maatuska IPv6 address in auth_dirs.inc.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["Updates maatuska IPv6 address in auth_dirs.inc."],
+        ),
+        key="maatuska-ip",
+        at="2026-11-06T00:00:00Z",
+    )
+
+    raid_item = item(
+        product="arti",
+        url="https://lists.torproject.org/tor-relays/maatuska-raid",
+        title="[tor-relays] Directory authority maatuska offline for RAID controller replacement",
+        content="Directory authority maatuska suffered a RAID controller failure and will remain offline.",
+        published_at=now_at,
+        updated_at=now_at,
+    )
+    raid_prep = store.prepare_candidate(
+        pending(store, raid_item, now_at),
+        analysis(
+            title="Directory authority maatuska offline for RAID controller replacement",
+            summary="Directory authority maatuska suffered a RAID controller failure.",
+            why_it_matters="",
+            products=["arti"],
+            evidence=["maatuska suffered a RAID controller failure"],
+        ),
+        now_at,
+    )
+    assert review_gate._can_route(raid_prep["candidate"], raid_prep, verdict("approve", same_story=ntp_story["id"]), ntp_story["id"]) is False
+    assert review_gate._can_route(raid_prep["candidate"], raid_prep, verdict("approve", same_story=ip_story["id"]), ip_story["id"]) is False
+
+    # Quoted mailing-list text mentioning an authority IP change must not trigger routing for an unrelated topic.
+    quoted_reply = item(
+        product="arti",
+        kind="feed",
+        url="https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/message/QREPLY1/",
+        title="[tor-relays] Re: Guard bandwidth monitoring notes",
+        content="> Update maatuska IPv6 address in auth_dirs.inc\nUnrelated guard monitoring measurement note.",
+        published_at=now_at,
+        updated_at=now_at,
+    )
+    quoted_prep = store.prepare_candidate(
+        pending(store, quoted_reply, now_at),
+        analysis(
+            title="Guard bandwidth monitoring notes",
+            summary="Operators shared guard bandwidth measurement notes.",
+            why_it_matters="",
+            products=["arti"],
+            evidence=["Unrelated guard monitoring measurement note."],
+        ),
+        now_at,
+    )
+    assert review_gate._can_route(quoted_prep["candidate"], quoted_prep, verdict("approve", same_story=ip_story["id"]), ip_story["id"]) is False
+
+    # Matching dirauth nickname + operational IP/address topic across arti and tor routes cleanly.
+    arti_ip_item = item(
+        product="arti",
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/2900",
+        title="Arti: maatuska IPv6 address is changing",
+        content="Updates maatuska IPv6 address in default directory authorities.",
+        published_at=now_at,
+        updated_at=now_at,
+    )
+    arti_ip_prep = store.prepare_candidate(
+        pending(store, arti_ip_item, now_at),
+        analysis(
+            title="Arti updates maatuska IPv6 address",
+            summary="Updates maatuska IPv6 address in default directory authorities.",
+            why_it_matters="",
+            products=["arti"],
+            evidence=["Updates maatuska IPv6 address in default directory authorities."],
+        ),
+        now_at,
+    )
+    assert review_gate._can_route(arti_ip_prep["candidate"], arti_ip_prep, verdict("approve", same_story=ip_story["id"]), ip_story["id"]) is True
+    assert review_gate._can_route(arti_ip_prep["candidate"], arti_ip_prep, verdict("approve", same_story=ntp_story["id"]), ntp_story["id"]) is False

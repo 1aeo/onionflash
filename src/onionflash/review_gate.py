@@ -586,7 +586,8 @@ def _can_route(candidate: dict, prepared: dict, result: dict, target_id) -> bool
     cand_products = set(candidate.get("products") or ())
     if isinstance(item.get("product"), str) and item["product"]:
         cand_products.add(item["product"])
-    if cand_products & set(target.get("products") or ()) or target.get("related"):
+    related_reason = target.get("related")
+    if cand_products & set(target.get("products") or ()) or (related_reason and related_reason != "shared authority"):
         return True
     if set().union(*gitlab_refs(item)) & set().union(*gitlab_refs({"url": "", "title": "", "content": _story_text(target)})):
         return True
@@ -595,6 +596,10 @@ def _can_route(candidate: dict, prepared: dict, result: dict, target_id) -> bool
     if set(release_mentions(item)) & set(release_mentions(target_probe)):
         return True
     if (set(trove_ids(item)) & set(trove_ids(target_probe))) or (set(cve_ids(item)) & set(cve_ids(target_probe))):
+        return True
+    item_search = candidate_mod._item_search_text(item)
+    cand_text = "\n".join(str(candidate.get(k) or "") for k in ("title", "summary", "why_it_matters"))
+    if candidate_mod.shared_dirauth_event(f"{item_search}\n{cand_text}", target_text, item=item, target=target):
         return True
     item_text = "\n".join(
         str(p or "")
@@ -605,7 +610,6 @@ def _can_route(candidate: dict, prepared: dict, result: dict, target_id) -> bool
         )
         if p
     )
-    cand_text = "\n".join(str(candidate.get(k) or "") for k in ("title", "summary", "why_it_matters"))
     combined_text = f"{item_text}\n{cand_text}"
     item_vers = {m.casefold() for m in _VERSION_TOKEN.findall(combined_text)}
     target_vers = {m.casefold() for m in _VERSION_TOKEN.findall(target_text)}
