@@ -820,7 +820,7 @@ def _specialist_verdict(action="approve", **kwargs):
 
 def test_reviewer_specialist_prompts_validation_and_policy_hash(monkeypatch):
     """Specialist lenses inject domain guidance, preserve default None, and affect policy_hash."""
-    assert review.REVIEW_VERSION == "onionflash-review-21"
+    assert review.REVIEW_VERSION == "onionflash-review-22"
     assert review.SPECIALISTS == (
         "grounding_status",
         "attribution_scope_advice",
@@ -1591,3 +1591,176 @@ def test_review_payload_places_coverage_before_packet(monkeypatch):
     cov = {"prior_story": {**prior_cand, "id": "prior001"}, "recent": [], "truncated": False}
     rev_cov.review(prior_cand, pkt, coverage=cov)
     assert seen_keys == [["candidate", "coverage_background", "packet"]]
+
+
+def test_trove_category_official_security_release_vs_advisory_only():
+    """Allow security or release category for official TROVE release announcements/tags while keeping advisories security-only."""
+    rel_feed = {
+        "id": "S1",
+        "url": "https://blog.torproject.org/new-release-tor-browser-1508/",
+        "title": "New Release: Tor Browser 15.0.8",
+        "kind": "feed",
+        "authority": "official",
+        "mandatory_news_rule": "trove",
+        "passages": [{"id": "S1:P1", "text": "Includes security fixes tracked in TROVE-2026-011."}],
+    }
+    rel_tag = {
+        "id": "S1",
+        "url": "https://gitlab.torproject.org/tpo/core/tor/-/tags/tor-0.4.9.17",
+        "title": "tor-0.4.9.17",
+        "kind": "tag",
+        "authority": "official",
+        "mandatory_news_rule": "trove",
+        "passages": [{"id": "S1:P1", "text": "Fixes TROVE-2026-011."}],
+    }
+    adv_issue = _unit(
+        "gitlab_issue",
+        "Security advisory TROVE-2026-011",
+        "Tracks TROVE-2026-011 relay bug.",
+        state="opened",
+    )
+    adv_issue["mandatory_news_rule"] = "trove"
+    adv_list = {
+        "id": "S1",
+        "url": "https://lists.torproject.org/mailman3/hyperkitty/list/tor-announce@lists.torproject.org/message/TROVE1/",
+        "title": "[tor-announce] Security advisory TROVE-2026-011",
+        "kind": "feed",
+        "authority": "official",
+        "mandatory_news_rule": "trove",
+        "passages": [{"id": "S1:P1", "text": "Security advisory TROVE-2026-011 details."}],
+    }
+
+    assert analyze.label_limits([rel_feed])["category"] == ["security", "release"]
+    assert analyze.label_limits([rel_tag])["category"] == ["security", "release"]
+    assert analyze.label_limits([adv_issue])["category"] == ["security"]
+    assert analyze.label_limits([adv_list])["category"] == ["security"]
+
+    rel_cand = _candidate(
+        title="Tor Browser 15.0.8 fixes TROVE-2026-011",
+        summary="Tor Browser 15.0.8 includes security fixes.",
+        why_it_matters="",
+        category="release",
+        tags=["release", "security"],
+        confidence="confirmed",
+        state="released",
+    )
+    assert review.final_holds(rel_cand, {"packet": {"sources": [rel_feed]}, "mode": "story", "payload": {"editorial_kind": "feed"}}) == []
+    assert review.final_holds({**rel_cand, "category": "security"}, {"packet": {"sources": [rel_feed]}, "mode": "story", "payload": {"editorial_kind": "feed"}}) == []
+    assert review.final_holds(
+        {**rel_cand, "confidence": "reported", "state": "tagged", "tags": ["release"]},
+        {"packet": {"sources": [rel_tag]}, "mode": "story", "payload": {"editorial_kind": "tag"}},
+    ) == []
+    assert "trove_category" in review.final_holds(
+        {**rel_cand, "category": "network"},
+        {"packet": {"sources": [rel_feed]}, "mode": "story", "payload": {"editorial_kind": "feed"}},
+    )
+
+    adv_cand = _candidate(
+        title="TROVE-2026-011 advisory",
+        summary="Security advisory TROVE-2026-011.",
+        why_it_matters="",
+        category="release",
+        tags=["security"],
+        confidence="reported",
+        state="developing",
+    )
+    assert "trove_category" in review.final_holds(
+        adv_cand, {"packet": {"sources": [adv_issue]}, "mode": "story", "payload": {"editorial_kind": "gitlab_issue"}},
+    )
+    assert "trove_category" in review.final_holds(
+        {**adv_cand, "confidence": "confirmed", "state": "released"},
+        {"packet": {"sources": [adv_list]}, "mode": "story", "payload": {"editorial_kind": "feed"}},
+    )
+
+
+def test_final_holds_excuses_resolved_and_fixed_only_for_matching_closed_refresh_prior_state():
+    """Excuse prior_state resolved/fixed on closed/merged sources while keeping other DONE verbs strictly gated."""
+    closed_issue = _unit("gitlab_issue", "Authority voting stalled", "Done.", state="closed")
+    open_issue = _unit("gitlab_issue", "Authority voting stalled", "Done.", state="opened")
+    base_cand = _candidate(
+        title="Resolved authority voting stall",
+        summary="The voting stall was resolved after operators intervened.",
+        why_it_matters="",
+        category="directory-authority",
+        tags=["directory-authority"],
+        confidence="reported",
+        state="resolved",
+    )
+
+    # Without prior_state or when upstream_state is opened, completed_action still fires.
+    assert "completed_action" in review.final_holds(
+        base_cand, {"mode": "story", "packet": {"sources": [closed_issue]}, "payload": {"editorial_kind": "gitlab_issue"}},
+    )
+    assert "completed_action" in review.final_holds(
+        base_cand,
+        {"mode": "story", "packet": {"sources": [open_issue]}, "payload": {"editorial_kind": "gitlab_issue"}, "prior_state": "resolved"},
+    )
+
+    # With prior_state="resolved" and upstream_state="closed", "resolved" is excused, while "fixed"/"removed" still hold.
+    assert review.final_holds(
+        base_cand,
+        {"mode": "story", "packet": {"sources": [closed_issue]}, "payload": {"editorial_kind": "gitlab_issue"}, "prior_state": "resolved"},
+    ) == []
+    assert "completed_action" in review.final_holds(
+        {**base_cand, "summary": "The voting stall was fixed."},
+        {"mode": "story", "packet": {"sources": [closed_issue]}, "payload": {"editorial_kind": "gitlab_issue"}, "prior_state": "resolved"},
+    )
+    for verb in ("deployed", "patched", "removed", "revoked", "rotated", "shipped"):
+        assert "completed_action" in review.final_holds(
+            {**base_cand, "summary": f"The mitigation was {verb}."},
+            {"mode": "story", "packet": {"sources": [closed_issue]}, "payload": {"editorial_kind": "gitlab_issue"}, "prior_state": "fixed"},
+        )
+
+    # With prior_state="fixed" and upstream_state="closed", both "fixed" and "resolved" are excused.
+    assert review.final_holds(
+        {**base_cand, "state": "fixed", "summary": "The issue was fixed and resolved."},
+        {"mode": "story", "packet": {"sources": [closed_issue]}, "payload": {"editorial_kind": "gitlab_issue"}, "prior_state": "fixed"},
+    ) == []
+
+
+def test_attribution_domain_expansion_and_eval_accuracy_prompt_rules():
+    """Route attribution_scope_advice impact/overclaim checks in domain and pin upstream_state/overclaim prompt rules."""
+    pkt = _packet()
+    cand = _candidate()
+    clean = _specialist_verdict("approve")
+
+    # attribution_scope_advice failing uncertainty_attribution with overclaim/requested/network-wide/incident or why_it_matters repair is in-domain.
+    for reason in (
+        "Candidate claims actor requested revert without source wording.",
+        "Frames a code revert as a network-wide incident.",
+        "Overclaim in why_it_matters omits preconditions.",
+    ):
+        v_attr = _specialist_verdict("hold", criterion="uncertainty_attribution", reason=reason)
+        assert review._in_specialist_domain("attribution_scope_advice", "uncertainty_attribution", v_attr) is True
+        merged = review.merge_specialist_verdicts([copy.deepcopy(clean), v_attr, copy.deepcopy(clean)], cand, pkt)
+        assert merged["verdict"] == "hold"
+        assert merged["criteria"]["uncertainty_attribution"]["outcome"] == "fail"
+
+    v_attr_repair = _specialist_verdict(
+        "revise",
+        criterion="uncertainty_attribution",
+        reason="Clear ungrounded line.",
+        repair={"why_it_matters": ""},
+    )
+    assert review._in_specialist_domain("attribution_scope_advice", "uncertainty_attribution", v_attr_repair) is True
+    merged_rep = review.merge_specialist_verdicts([copy.deepcopy(clean), v_attr_repair, copy.deepcopy(clean)], cand, pkt)
+    assert merged_rep["verdict"] == "revise"
+    assert merged_rep["repair"] == {"why_it_matters": ""}
+
+    # Out-of-domain failure from attribution_scope_advice without matching tokens or why_it_matters repair does not hold.
+    v_attr_unrelated = _specialist_verdict("hold", criterion="uncertainty_attribution", reason="Generic doubt about source date.")
+    assert review._in_specialist_domain("attribution_scope_advice", "uncertainty_attribution", v_attr_unrelated) is False
+    merged_ood = review.merge_specialist_verdicts([copy.deepcopy(clean), v_attr_unrelated, copy.deepcopy(clean)], cand, pkt)
+    assert merged_ood["verdict"] == "approve"
+
+    for prompt in (review.SYSTEM_PROMPT, review.VERIFY_PROMPT, review.SPECIALIST_PROMPTS["grounding_status"]):
+        norm = " ".join(prompt.split())
+        assert 'upstream_state: "closed"' in norm
+        assert '"merged"' in norm
+        assert '"Done"' in norm
+
+    for spec in ("grounding_status", "attribution_scope_advice"):
+        norm = " ".join(review.SPECIALIST_PROMPTS[spec].split())
+        assert '"requested"' in norm
+        assert '"network-wide incident"' in norm
+        assert "uncertainty_attribution" in norm

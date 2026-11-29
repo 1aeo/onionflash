@@ -15,9 +15,12 @@ from .llm import (AnalysisError, CompletionClient, apply_label_limits, has_malfo
                   widen_release_state_for_update)
 from .render import prepare_story
 from .schema import FIELD_LIMITS, LABEL_FIELDS, SEMANTIC_FIELDS as EDITABLE, STATES, STORY_ID_RE, UPDATE_CHARS
-from .util import LIST_ARCHIVE_HOST, canonical_url, digest, is_trove_item, normalize_evidence, strict_json
+from .util import (
+    LIST_ARCHIVE_HOST, canonical_url, digest, is_official_release_announcement,
+    is_trove_item, normalize_evidence, strict_json,
+)
 
-REVIEW_VERSION = "onionflash-review-21"
+REVIEW_VERSION = "onionflash-review-22"
 CRITERIA = ("source_support", "actor_and_action", "status", "uncertainty_attribution",
             "scope_timing", "operational_advice", "technical_details", "news_value", "new_information")
 EDITORIAL_CRITERIA = frozenset({"news_value", "new_information"})
@@ -121,9 +124,11 @@ why_it_matters may repeat its own summary; an empty why_it_matters is valid. Cat
 priority are editorial labels: flag them only when they materially misrepresent evidence.
 Labels still make claims: a generic bugfix or dependency update is not a security fix
 without a described vulnerability or explicit security classification. Conversely, every
-verified TROVE advisory (a packet source with mandatory_news_rule="trove") MUST be
-classified with category "security" (additional tags such as "dos" or "network" may appear
-alongside "security"). Use release for a
+non-release verified TROVE advisory (a packet source with mandatory_news_rule="trove" that
+is not an official release announcement or official release tag) MUST be classified with
+category "security" (while an official Tor Project security release announcement or official
+tag mentioning a TROVE advisory may use category "security" or "release"; additional tags
+such as "dos" or "network" may appear alongside "security"). Use release for a
 version tag or announced release, not code merely merged into development (classify a
 merged capability as feature/protocol with state=merged). Reported and suspected are both
 acceptable for attributed unconfirmed claims when uncertainty is preserved; do not demand
@@ -174,9 +179,9 @@ reliability/security/privacy", "addresses issues to maintain privacy") or casual
 source_support when any field generalizes one sample, treats template checkboxes as proof
 confidential patches shipped, infers developer work, maintainer rulings or fix
 effectiveness beyond the text, omits a material packet disclosure, labels a bugfix
-release security without a vulnerability, assigns any category other than "security" to
-a verified TROVE advisory (packet source with mandatory_news_rule="trove", where repair
-MUST set category to "security" and include "security" in tags), OR whenever a merged
+release security without a vulnerability, assigns any category other than "security" to a non-release verified TROVE advisory (packet
+source with mandatory_news_rule="trove" without an official release announcement or official
+tag, where repair MUST set category to "security" and include "security" in tags), OR whenever a merged
 gitlab_mr (including its summary or why_it_matters) describes the reverted or merged change
 itself as "is requested" or "proposed", or inflates a client bug or restart-loop
 description into an unstated "network-wide incident", "outage", or "unable to connect"
@@ -197,13 +202,15 @@ Also fail when a different role is
 substituted (such as relay for directory authority, or operators for software), or when a
 >-quoted mailing-list participant absent from unquoted_content is treated as the main actor.
 status: distinguish an issue/request, merged change, observed tag, announced release,
-deployment and resolution. Closing or updating an issue, or checklists/conditional steps,
-does not prove a patch merged or shipped; an open checklist does not negate an explicit
-official release statement. Fail status if headline or summary states an open issue's
-requested change as completed (removed, fixed, resolved) without a merged MR or release;
-conversely, fail status if summary or why_it_matters on a merged gitlab_mr describes the
-reverted or merged change as "is requested" or "proposed". Do not fail status merely because
-state is developing.
+deployment and resolution. Source packet metadata `upstream_state: "closed"` on a `gitlab_issue`
+or `upstream_state: "merged"` on a `gitlab_mr` is direct, authoritative proof that the issue is
+closed or the merge request is merged, even if passage bodies only say "Done". Closing or
+updating an issue, or checklists/conditional steps, does not prove a patch merged or shipped; an
+open checklist does not negate an explicit official release statement. Fail status if headline or
+summary states an open issue's requested change as completed (removed, fixed, resolved) without a
+merged MR or release; conversely, fail status if summary or why_it_matters on a merged gitlab_mr
+describes the reverted or merged change as "is requested" or "proposed". Do not fail status merely
+because state is developing.
 uncertainty_attribution: keep plausible/suspected/reported qualifiers in headline, body
 and why_it_matters; a community report or public comment on an official host is not
 project confirmation, and observations, outages, overload, counters or missing responses
@@ -373,7 +380,10 @@ Falsify each claim, speaker attribution, role label and classification by locati
 support in the packet (when a claim is attributed to a packet source with unquoted_content,
 require support in that source's unquoted_content rather than >-quoted text; claims supported
 by other packet sources need only that source's support); distinguish an emergency/useful fix
-from an explicit operator instruction, a bugfix from a security fix, and merged code from a release.
+from an explicit operator instruction, a bugfix from a security fix, and merged code from a release,
+and treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue /
+gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even
+if passage bodies only say "Done".
 Check title, why_it_matters and classification arrays as carefully as summary.
 
 """ + SYSTEM_PROMPT + """
@@ -562,7 +572,7 @@ publishes this exact update.
 SPECIALIST_PROMPTS = {
     "grounding_status": """
 SPECIALIST VERIFICATION FOCUS (grounding_status — validate all 9 criteria; focus on source_support, status, uncertainty_attribution, technical_details):
-- FIRST verify candidate.confidence, candidate.state, candidate.category, and candidate.tags against packet.sources kinds: a gitlab_issue (even closed and mentioning a release version in comments) NEVER supports introducing confidence="confirmed", state="released", category="release", or tag "release" (though in latest_update mode prior_story's already-confirmed or already-released labels may be retained unchanged); a gitlab_mr alone NEVER supports introducing state="released" or category="release". Whenever a gitlab_issue-only packet has confidence="confirmed" or state="released" or category="release" or "release" in tags, FAIL status and uncertainty_attribution and revise those labels (or hold). Fail status and source_support whenever a merged gitlab_mr (in summary or why_it_matters) describes the reverted or merged change itself as "is requested" or "proposed", OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also fail status or uncertainty_attribution if an unconfirmed user comment is treated as confirming resolution or completed action.
+- FIRST verify candidate.confidence, candidate.state, candidate.category, and candidate.tags against packet.sources kinds: a gitlab_issue (even closed and mentioning a release version in comments) NEVER supports introducing confidence="confirmed", state="released", category="release", or tag "release" (though in latest_update mode prior_story's already-confirmed or already-released labels may be retained unchanged); a gitlab_mr alone NEVER supports introducing state="released" or category="release". Whenever a gitlab_issue-only packet has confidence="confirmed" or state="released" or category="release" or "release" in tags, FAIL status and uncertainty_attribution and revise those labels (or hold). Treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue / gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even if passage bodies only say "Done". Fail status and source_support whenever a merged gitlab_mr (in summary or why_it_matters) describes the reverted or merged change itself as "is requested" or "proposed", OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Also fail status or uncertainty_attribution if an unconfirmed user comment is treated as confirming resolution or completed action.
 - Verify every factual claim, precondition, opt-in/experimental requirement, and maintainer narrowing or disagreement across title, summary, and why_it_matters independently (or updates[-1].text in latest_update mode): NEVER excuse missing attribution, hedges, non-default/experimental preconditions, or maintainer disputes in why_it_matters just because summary already included them. When why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact, FAIL source_support and uncertainty_attribution and revise (why_it_matters: "" or add exact preconditions and attribution) or hold. Also fail when a built-in software list is turned into operators' "intended configuration".
 - Verify technical_details and completeness: fail source_support/technical_details on ALL-CAPS shouting, nonexistent 3-part C-Tor version typos (e.g. 0.4.17), or (in standalone story mode) an incomplete why_it_matters fragment lacking terminal sentence punctuation (e.g. trailing "<= 0.4.8.x", trailing comma, or unpunctuated heading/chat).
 - Do NOT false-alarm on brief/plain supported summaries, empty why_it_matters (""), faithful attributed impacts ("The report says...", "The announcement asks..."), supported impacts repeating concrete consequences already in summary, or faithful hedged operational/mechanism consequences preserving material qualifiers and preconditions (e.g. "may experience..." with experimental features — reserve "generic recap" strictly for bland release/feature listings without an explicitly stated consequence or reader action).
@@ -570,7 +580,7 @@ SPECIALIST VERIFICATION FOCUS (grounding_status — validate all 9 criteria; foc
     "attribution_scope_advice": """
 SPECIALIST VERIFICATION FOCUS (attribution_scope_advice — validate all 9 criteria; focus on actor_and_action, scope_timing, operational_advice, and why_it_matters fidelity):
 - Check EVERY recommendation, requirement, or operational claim ("are advised to", "should switch to", "must treat", "must configure", "intended configuration excludes") in summary, why_it_matters, and updates[-1].text: FAIL operational_advice (and clear unattributed why_it_matters to "") unless an explicit packet passage directs that exact actor to take that action (never invent advice such as switching to 64-bit or treating a bug as must-fix from casual maintainer chat).
-- Check actor_and_action and scope_timing independently across title, summary, AND why_it_matters: on a merged gitlab_mr, FAIL actor_and_action and source_support (and clear why_it_matters to "" or revise/hold) whenever summary or why_it_matters describes the reverted or merged change itself as "is requested" or "proposed" (distinct from an attributed companion gitlab_issue request), OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Distinguish software defaults vs operator configuration, and keep stated roles strictly source-bound (never calling someone a developer without committed C-Tor code evidence, and never swapping >-quoted mailing-list participants or thread_root with the sender).
+- Check actor_and_action and scope_timing independently across title, summary, AND why_it_matters: on a merged gitlab_mr, FAIL actor_and_action and source_support (and clear why_it_matters to "" or revise/hold) whenever summary or why_it_matters describes the reverted or merged change itself as "is requested" or "proposed" (distinct from an attributed companion gitlab_issue request), OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Distinguish software defaults vs operator configuration, and keep stated roles strictly source-bound (never calling someone a developer without committed C-Tor code evidence, and never swapping >-quoted mailing-list participants or thread_root with the sender).
 - Check why_it_matters standing alone without excusing omitted hedges, preconditions, or maintainer disputes just because summary stated them: even when why_it_matters copies a reporter's "## Impact" sentence verbatim from a gitlab_issue or HackerOne report, FAIL source_support and uncertainty_attribution (and clear why_it_matters to "" via revise or hold) when why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact omitting ALL preconditions, "may" hedges, and reporter attribution ("The report says..."), OR is an incomplete sentence fragment without terminal punctuation, casual chat, or generic feature/release filler ("provides updated security components and bug fixes", "to maintain privacy and security", "updates the browser's core engine").
 - Do NOT false-alarm on empty why_it_matters (""), valid attributed impacts ("The announcement asks...", "The report says..."), faithful hedged impacts preserving material preconditions (e.g. "may experience..." with experimental features), or explicit official upgrade requests stated in the packet.
 """,
@@ -1166,6 +1176,11 @@ def final_holds(candidate: dict, prepared: dict) -> list[str]:
     limits = _allow_enriched_tag_confirmed(label_limits(sources), sources, prepared)
     limits = _restrict_tag_only_release_state(limits, sources, prior=prior)
     trove_item = any(is_trove_item(source) or source.get("mandatory_news_rule") == "trove" for source in sources)
+    official_release = any(
+        is_official_release_announcement(source)
+        or (source.get("authority") == "official" and source.get("kind") == "tag")
+        for source in sources
+    )
     merged = _plain("\n".join(source["title"] for source in sources
                               if source.get("kind") == "gitlab_mr" and source.get("upstream_state") == "merged"))
     all_proof = _plain("\n".join(passage["text"] for source in sources for passage in source["passages"]))
@@ -1194,6 +1209,12 @@ def final_holds(candidate: dict, prepared: dict) -> list[str]:
         proof = all_proof
         texts = (candidate["title"], candidate["summary"], candidate["why_it_matters"])
         claimed = _claimed_done(*texts) if prepared["payload"]["editorial_kind"] == "gitlab_issue" else []
+        prior_state = prepared.get("prior_state")
+        if prior_state in {"resolved", "fixed"} and any(
+            s.get("upstream_state") in {"closed", "merged"} for s in sources
+        ):
+            excused_words = {"resolved"} | ({"fixed"} if prior_state == "fixed" else set())
+            claimed = [word for word in claimed if word not in excused_words]
         lead = _plain(candidate["title"])
         community_list = bool(sources) and all(
             source.get("authority") == "community" and LIST_ARCHIVE_HOST in str(source.get("url") or "")
@@ -1218,7 +1239,7 @@ def final_holds(candidate: dict, prepared: dict) -> list[str]:
         ("shouting_caps", not is_alert and any(has_shouting_caps(text) for text in texts)),
         ("malformed_version", not is_alert and any(has_malformed_tor_version(text, products) for text in texts)),
         ("untrusted_operator_claim", not is_alert and untrusted_claim),
-        ("trove_category", not is_alert and prepared.get("mode") != "update" and trove_item and candidate.get("category") != "security"),
+        ("trove_category", not is_alert and prepared.get("mode") != "update" and trove_item and candidate.get("category") not in ({"security", "release"} if official_release else {"security"})),
     ) if held]
 
 
@@ -1397,13 +1418,27 @@ def _merge_refs(*ref_lists: list[str]) -> list[str]:
 def _in_specialist_domain(specialist: str, criterion: str, verdict_result: dict) -> bool:
     if criterion in SPECIALIST_DOMAINS[specialist]:
         return True
-    if specialist == "attribution_scope_advice" and criterion == "source_support":
+    if specialist == "attribution_scope_advice" and criterion in {"source_support", "uncertainty_attribution"}:
         repair = verdict_result.get("repair")
         if isinstance(repair, dict) and "why_it_matters" in repair:
             return True
-        reason = verdict_result["criteria"]["source_support"]["reason"].casefold()
-        return any(tok in reason for tok in ("why_it_matters", "why it matters", "impact", "fragment",
-                                             "incomplete", "filler", "unattributed"))
+        reason = verdict_result["criteria"][criterion]["reason"].casefold()
+        return any(
+            tok in reason
+            for tok in (
+                "why_it_matters",
+                "why it matters",
+                "impact",
+                "fragment",
+                "incomplete",
+                "filler",
+                "unattributed",
+                "overclaim",
+                "network-wide",
+                "incident",
+                "requested",
+            )
+        )
     return False
 
 

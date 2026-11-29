@@ -338,9 +338,10 @@ def test_record_refresh_status_compat_and_transaction_atomicity(tmp_path, monkey
 
 
 def test_refresh_v2_constants_and_shared_is_refresh_eligible(tmp_path):
-    """Enforce v2 constants and shared `is_refresh_eligible` across candidates and commit."""
+    """Enforce refresh constants and shared `is_refresh_eligible` across candidates and commit."""
     assert refresh.MAX_REFRESHES_PER_RUN == 4
-    assert refresh.REFRESH_VERSION == "onionflash-refresh-2"
+    assert refresh.REFRESH_VERSION == "onionflash-refresh-3"
+    assert refresh.REFRESH_SCHEMA["properties"]["title"]["maxLength"] == 110
 
     base = {
         "id": "a" * 24,
@@ -588,3 +589,242 @@ def test_refresh_repair_loop_revise_factual_hold_and_fail_closed(tmp_path, monke
         assert out_dl["status"] == "held"
         assert dl_refresher.repaired == 0
         assert store.db.execute("SELECT policy_hash FROM story_refreshes WHERE story_id=?", (c_dl["story_id"],)).fetchone()[0] == policy
+
+
+def test_skipped_refresh_retries_once_on_policy_hash_bump_then_waits(tmp_path):
+    """Retry `skipped` rows once when `policy_hash` bumps, then wait for another bump or +2 updates."""
+    with Store(tmp_path / "skip_retry.sqlite3") as store:
+        cand = _seed_refreshable_story(store, slug="skip-retry")
+        sid = cand["story_id"]
+        h = cand["refreshed_hash"]
+
+        # Recorded skipped under empty/old policy_hash -> does not retry without policy_hash.
+        store.record_refresh_status(sid, update_count=3, refreshed_hash=h, status="skipped", observed=LATER, policy_hash="")
+        assert store.refresh_candidates(limit=5, policy_hash="") == []
+
+        # Advancing policy_hash to p1 retries the skipped story once.
+        p1 = "a" * 64
+        p2 = "b" * 64
+        assert [c["story_id"] for c in store.refresh_candidates(limit=5, policy_hash=p1)] == [sid]
+
+        # Re-recording skipped with p1 prevents immediate retry under p1.
+        store.record_refresh_status(sid, update_count=3, refreshed_hash=h, status="skipped", observed=LATER, policy_hash=p1)
+        assert store.refresh_candidates(limit=5, policy_hash=p1) == []
+
+        # Adding +1 update under p1 is still not enough (waits for MIN_NEW_UPDATES_FOR_REFRESH == 2).
+        t4 = after(4 * 3600, DATE)
+        u4 = item(url="https://example.org/skip-retry/upd/4", title="Milestone 4", content="Milestone 4 details.", published_at=t4, updated_at=t4)
+        r4 = pending(store, u4, at=t4, ready=t4, target=sid)
+        finish_reviewed(store, r4, update_analysis(update="Milestone 4 added details.", evidence=[u4["content"]]), cache_key(r4, DEFAULTS["llm"]), t4)
+        assert store.refresh_candidates(limit=5, policy_hash=p1) == []
+
+        # Another policy_hash bump (p2) retries immediately.
+        assert [c["story_id"] for c in store.refresh_candidates(limit=5, policy_hash=p2)] == [sid]
+
+        # Adding a second new update (+2 total since last skip under p1) also retries under p1.
+        t5 = after(5 * 3600, DATE)
+        u5 = item(url="https://example.org/skip-retry/upd/5", title="Milestone 5", content="Milestone 5 details.", published_at=t5, updated_at=t5)
+        r5 = pending(store, u5, at=t5, ready=t5, target=sid)
+        finish_reviewed(store, r5, update_analysis(update="Milestone 5 added details.", evidence=[u5["content"]]), cache_key(r5, DEFAULTS["llm"]), t5)
+        assert [c["story_id"] for c in store.refresh_candidates(limit=5, policy_hash=p1)] == [sid]
+
+
+def test_refresh_prose_invariants_sha_tracker_opener_lowercase_and_filler():
+    """Enforce refresh title length, 8-char SHA shortening, tracker-opener ban, lowercase guard, and filler impact rejection."""
+    sha = "cadcd0d310831ba237fff4c1a39ef51c53b506db"
+    url = f"https://gitlab.torproject.org/tpo/core/tor/-/commit/{sha}"
+    story_payload = {
+        "id": "a" * 24,
+        "title": "Tor issue reports relay consensus stall",
+        "summary": "Initial summary.",
+        "why_it_matters": "",
+        "products": ["tor"],
+        "sources": [{"url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/1", "title": "Relay consensus stall"}],
+    }
+    packet = {
+        "sources": [
+            {
+                "id": "S1",
+                "url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/1",
+                "title": "Relay consensus stall",
+                "kind": "gitlab_issue",
+                "authority": "development",
+                "passages": [{"id": "S1:P1", "text": f"Commit {sha} ({url}) triggers stalls on relays."}],
+            }
+        ]
+    }
+
+    for prompt in (refresh.REFRESH_PROMPT, refresh.REFRESH_REPAIR_PROMPT):
+        norm = " ".join(prompt.split())
+        assert "<= 95" in norm
+        assert "oniux" in norm
+        assert "8 chars" in norm
+        assert "Orbot feed item lists..." in norm
+
+    # Shortens 40-char commit SHAs in title, summary, and why_it_matters while keeping URLs intact.
+    cleaned = refresh.validate_refreshed_prose(
+        {
+            "title": f"Tor commit {sha} triggers relay consensus stalls",
+            "summary": f"Testing commit {sha} documented in {url} reproduces the stall.",
+            "why_it_matters": f"Relays running commit {sha} may stall under load.",
+        },
+        story_payload,
+        packet,
+    )
+    assert cleaned["title"] == "Tor commit cadcd0d3 triggers relay consensus stalls"
+    assert cleaned["summary"] == f"Testing commit cadcd0d3 documented in {url} reproduces the stall."
+    assert cleaned["why_it_matters"] == "Relays running commit cadcd0d3 may stall under load."
+
+    # Rejects > 110 char headline.
+    with pytest.raises(AnalysisError, match="Invalid refresh title"):
+        refresh.validate_refreshed_prose(
+            {"title": "T" * 111, "summary": "Valid complete summary sentence.", "why_it_matters": ""},
+            story_payload,
+            packet,
+        )
+
+    # Rejects tracker openers even when base story had one.
+    with pytest.raises(AnalysisError, match="tracker-log"):
+        refresh.validate_refreshed_prose(
+            {
+                "title": "Tor issue reports relay consensus stall",
+                "summary": "Valid complete summary sentence.",
+                "why_it_matters": "",
+            },
+            story_payload,
+            packet,
+        )
+
+    # Rejects filler or incomplete why_it_matters.
+    for bad_impact in (
+        "This update improves overall security and privacy.",
+        "Relays on Tor <= 0.4.8.x",
+    ):
+        with pytest.raises(AnalysisError):
+            refresh.validate_refreshed_prose(
+                {
+                    "title": "Tor relays encounter consensus stall",
+                    "summary": "Valid complete summary sentence.",
+                    "why_it_matters": bad_impact,
+                },
+                story_payload,
+                packet,
+            )
+
+    # Rejects lowercase-starting headline unless oniux or verbatim source-title token.
+    with pytest.raises(AnalysisError, match="capital letter"):
+        refresh.validate_refreshed_prose(
+            {
+                "title": "fixes relay consensus stall in Tor",
+                "summary": "Valid complete summary sentence.",
+                "why_it_matters": "",
+            },
+            story_payload,
+            packet,
+        )
+
+    oniux_res = refresh.validate_refreshed_prose(
+        {
+            "title": "oniux isolates Tor client processes",
+            "summary": "Valid complete summary sentence.",
+            "why_it_matters": "",
+        },
+        {**story_payload, "products": ["oniux"]},
+        packet,
+    )
+    assert oniux_res["title"] == "oniux isolates Tor client processes"
+
+    src_token_pkt = {
+        "sources": [
+            {
+                **packet["sources"][0],
+                "title": "tor-netdoc: fix cert parser",
+            }
+        ]
+    }
+    tok_res = refresh.validate_refreshed_prose(
+        {
+            "title": "tor-netdoc: parser handles malformed certs",
+            "summary": "Valid complete summary sentence.",
+            "why_it_matters": "",
+        },
+        story_payload,
+        src_token_pkt,
+    )
+    assert tok_res["title"] == "tor-netdoc: parser handles malformed certs"
+
+
+def test_refresh_story_excuses_resolved_for_closed_issue_prior_state(tmp_path):
+    """Allow refreshed prose to retain 'resolved' when prior_state='resolved' and source is closed."""
+    with Store(tmp_path / "resolved_refresh.sqlite3") as store:
+        issue_url = "https://gitlab.torproject.org/tpo/core/tor/-/work_items/42100"
+        base_item = item(
+            kind="gitlab_issue",
+            upstream_state="closed",
+            url=issue_url,
+            title="Directory authority voting stall",
+            content="Authority voting stalled earlier.",
+        )
+        seeded = seed_story(
+            store,
+            base_item,
+            analysis(
+                title="Directory authority voting stall",
+                summary="Authority voting stalled earlier.",
+                state="resolved",
+                category="directory-authority",
+                tags=["directory-authority"],
+                evidence=["Authority voting stalled earlier."],
+            ),
+        )
+        for idx in range(1, 4):
+            ts = after(idx * 3600, DATE)
+            upd_item = item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url=f"https://gitlab.torproject.org/tpo/core/tor/-/work_items/{42100 + idx}",
+                title=f"Follow-up {idx}",
+                content="Done." if idx == 3 else f"Operator diagnostic note {idx}.",
+                published_at=ts,
+                updated_at=ts,
+            )
+            row = pending(store, upd_item, at=ts, ready=ts, target=seeded["id"])
+            finish_reviewed(
+                store,
+                row,
+                update_analysis(
+                    update=f"Diagnostic update {idx} recorded.",
+                    state="resolved",
+                    evidence=[upd_item["content"]],
+                ),
+                cache_key(row, DEFAULTS["llm"]),
+                ts,
+            )
+
+        cand = store.refresh_candidates(limit=5)[0]
+
+        class _ResolvedRefresher:
+            def synthesize(self, *_a):
+                return {
+                    "title": "Resolved directory authority voting stall",
+                    "summary": "The directory authority voting stall was resolved after operators checked diagnostics.",
+                    "why_it_matters": "",
+                }
+
+        res_ok = refresh.refresh_story(store, cand, _ResolvedRefresher(), ApprovingReviewer(), LATER)
+        assert res_ok["status"] == "refreshed"
+
+        # Unproven DONE verbs like 'patched' still trigger completed_action hold.
+        with store.db:
+            store.db.execute("DELETE FROM story_refreshes WHERE story_id=?", (seeded["id"],))
+
+        class _UnprovenPatchedRefresher:
+            def synthesize(self, *_a):
+                return {
+                    "title": "Directory authority voting stall",
+                    "summary": "Maintainers patched the authority daemon.",
+                    "why_it_matters": "",
+                }
+
+        res_hold = refresh.refresh_story(store, cand, _UnprovenPatchedRefresher(), ApprovingReviewer(), LATER)
+        assert res_hold == {"story_id": seeded["id"], "status": "held", "reason": "final_check_completed_action"}

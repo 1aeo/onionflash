@@ -1170,9 +1170,14 @@ class Store:
                 current_hash = story_refresh_hash(payload)
                 prev_count = row["sr_update_count"]
                 if prev_count is not None:
-                    if row["sr_status"] == "held":
+                    if row["sr_status"] in {"held", "skipped"}:
                         policy_changed = bool(policy_hash) and (row["sr_policy_hash"] or "") != policy_hash
-                        has_new_updates = prev_count < len(updates) and row["sr_refreshed_hash"] != current_hash
+                        min_new = 1 if row["sr_status"] == "held" else MIN_NEW_UPDATES_FOR_REFRESH
+                        has_new_updates = (
+                            prev_count < len(updates)
+                            and (len(updates) - prev_count) >= min_new
+                            and row["sr_refreshed_hash"] != current_hash
+                        )
                         if not (policy_changed or has_new_updates):
                             continue
                     elif not (
