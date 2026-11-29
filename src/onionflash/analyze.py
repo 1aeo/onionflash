@@ -949,9 +949,17 @@ _NON_VULN_SURVEY_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _SURVEY_VULN_SIGNAL_RE = re.compile(
-    r"\b(?:vulnerabilit\w*|exploit\w*|compromis\w*|breach\w*|deanonymiz\w*|"
-    r"ddos|denial[- ]of[- ]service|zero[- ]day|remote\s+code|rce|"
-    r"buffer\s+overflow|use[- ]after[- ]free|out[- ]of[- ]bounds)\b"
+    r"\b(?:"
+    r"vulnerabilit\w*|exploit\w*|compromis\w*|breach\w*|deanonymiz\w*|"
+    r"ddos|denial[- ]of[- ]service|zero[- ]day|remote\s+code|arbitrar\w*\s+code|rce|"
+    r"buffer\s+overflow|use[- ]after[- ]free|out[- ]of[- ]bounds|"
+    r"auth(?:entication|orization)?[- ]bypass\w*|privilege\s+escalation|"
+    r"hijack\w*|spoof\w*|tamper\w*|"
+    r"(?:data|dns|ip|traffic|identity|memory|credential|key)?\s*leak(?:s|ed|ing|age)?|"
+    r"expos(?:e|es|ed|ing)\s+(?:[a-z0-9_'’-]+\s+){0,4}(?:ip(?:\s+address(?:es)?)?|identit\w*|traffic|location|keys?|credentials?|metadata|users?)|"
+    r"security\s+(?:bug|flaw|issue|defect|exposure|risk|incident|advisory|regression)|"
+    r"(?:dns|traffic)\s+requests?\s+outside\s+tor"
+    r")\b"
     r"|(?-i:\bDoS\b)",
     re.IGNORECASE,
 )
@@ -986,6 +994,30 @@ def _is_non_vuln_survey_post(result: dict, source: dict) -> bool:
     if _util.trove_ids(source) or _util.cve_ids(source) or _util.is_hackerone_item(source):
         return False
     return not _SURVEY_VULN_SIGNAL_RE.search(_util._source_full_text(source))
+
+
+def _normalize_non_vuln_survey_labels(result: dict, source: dict, schema: dict) -> None:
+    """Reclassify non-vulnerability survey/census stories off `security` across all story-draft paths."""
+    if not (result.get("category") == "security" or "security" in result.get("tags", ())):
+        return
+    if not _is_non_vuln_survey_post(result, source):
+        return
+    allowed_categories = schema["properties"]["category"]["enum"]
+    tags = [tag for tag in result["tags"] if tag != "security"]
+    if result["category"] == "security":
+        products = set(result.get("products") or ())
+        if products & _CLIENT_SOFTWARE_PRODUCTS and "feature" in allowed_categories:
+            replacement = "feature"
+        elif "network" in allowed_categories:
+            replacement = "network"
+        else:
+            replacement = next((cat for cat in allowed_categories if cat != "security"), allowed_categories[0])
+        result["category"] = replacement
+        if replacement not in tags and replacement in SCHEMA["properties"]["tags"]["items"]["enum"]:
+            tags = [replacement, *tags][: SCHEMA["properties"]["tags"]["maxItems"]]
+    if not tags and result["category"] in SCHEMA["properties"]["tags"]["items"]["enum"]:
+        tags = [result["category"]]
+    result["tags"] = tags
 
 
 def _normalize_editorial_labels(result: dict, source: dict, schema: dict) -> None:
@@ -1026,24 +1058,7 @@ def _normalize_editorial_labels(result: dict, source: dict, schema: dict) -> Non
         if not tags and result["category"] in SCHEMA["properties"]["tags"]["items"]["enum"]:
             tags = [result["category"]]
         result["tags"] = tags
-    if (result.get("category") == "security" or "security" in result.get("tags", ())) and _is_non_vuln_survey_post(
-        result, source
-    ):
-        tags = [tag for tag in result["tags"] if tag != "security"]
-        if result["category"] == "security":
-            products = set(result.get("products") or ())
-            if products & _CLIENT_SOFTWARE_PRODUCTS and "feature" in allowed_categories:
-                replacement = "feature"
-            elif "network" in allowed_categories:
-                replacement = "network"
-            else:
-                replacement = next((cat for cat in allowed_categories if cat != "security"), allowed_categories[0])
-            result["category"] = replacement
-            if replacement not in tags and replacement in SCHEMA["properties"]["tags"]["items"]["enum"]:
-                tags = [replacement, *tags][: SCHEMA["properties"]["tags"]["maxItems"]]
-        if not tags and result["category"] in SCHEMA["properties"]["tags"]["items"]["enum"]:
-            tags = [result["category"]]
-        result["tags"] = tags
+    _normalize_non_vuln_survey_labels(result, source, schema)
 
 
 def _slot_prompt(base_prompt: str, slot_index: int, *, is_update: bool) -> str:
@@ -1574,6 +1589,7 @@ class Analyzer(CompletionClient):
                         result = polished
                         with self._state_lock:
                             self.clears = int(self.clears or (result["why_it_matters"] != polish_stated.strip()))
+            _normalize_non_vuln_survey_labels(result, source, schema)
         return result
 
 

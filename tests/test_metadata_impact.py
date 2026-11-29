@@ -36,10 +36,14 @@ from onionflash.util import is_dirauth_category_story, should_confirm_official_f
         ("The post directs readers to read the full survey report for details.", "filler_impact"),
         ("The article points readers to explore the findings.", "filler_impact"),
         ("The post invites readers to download the PDF.", "filler_impact"),
+        ("The announcement encourages readers to download the full survey report.", "filler_impact"),
         ("The summary encourages readers to visit the project page.", "filler_impact"),
         ("Readers can read the complete 2026 survey report online.", "filler_impact"),
         ("See the post for full findings, methodology, and recommendations.", "filler_impact"),
-        # Concrete source-stated consequences must continue to pass.
+        # Concrete source-stated consequences and software-download actions must continue to pass.
+        ("The announcement encourages users to download Tor Browser.", None),
+        ("The announcement encourages users to download Tor Browser via the link.", None),
+        ("The announcement encourages users to download Tor 0.4.9.17.", None),
         ("Clients may crash on malformed cells; see the linked advisory for details.", None),
         ("Operators can read the release notes to assess the changes.", None),
         ("The announcement asks relay operators to upgrade to 0.4.9.16.", None),

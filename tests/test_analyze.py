@@ -2660,3 +2660,36 @@ def test_headline_limits_software_fallback_summary_opener_guard_and_survey_categ
     out_cve_survey = w_cve_survey.analyze(cve_survey)
     assert out_cve_survey["category"] == "security"
     assert out_cve_survey["tags"] == ["security"]
+
+    # Survey-titled post describing an un-CVE'd DNS/IP exposure keeps category="security".
+    leak_survey = item(
+        kind="feed",
+        authority="official",
+        product="tor-browser",
+        url="https://blog.torproject.org/tor-browser-survey-results-dns/",
+        title="Tor Browser survey results",
+        content="Tor Browser sends DNS requests outside Tor, exposing users' IP addresses.",
+        labels=[],
+    )
+    leak_draft = analysis(
+        title="Tor Browser survey results note DNS IP-address exposure",
+        summary="Tor Browser sends DNS requests outside Tor, exposing users' IP addresses.",
+        why_it_matters="Users' IP addresses can be exposed outside Tor.",
+        category="security",
+        tags=["security"],
+        products=["tor-browser"],
+        confidence="confirmed",
+        evidence=["Tor Browser sends DNS requests outside Tor, exposing users' IP addresses."],
+    )
+    w_leak_survey = Analyzer(cfg)
+    w_leak_survey.client = FakeLLM(leak_draft)
+    out_leak = w_leak_survey.analyze(leak_survey)
+    assert out_leak["category"] == "security"
+    assert out_leak["tags"] == ["security"]
+
+    # Default Analyzer(cfg) with editorial_polish=False & metadata_impact_pass=False still normalizes non-vuln surveys.
+    w_default_survey = Analyzer(cfg)
+    w_default_survey.client = FakeLLM(survey_draft)
+    out_default_survey = w_default_survey.analyze(survey_browser)
+    assert out_default_survey["category"] == "feature"
+    assert out_default_survey["tags"] == ["feature"]

@@ -353,7 +353,9 @@ _META_LINK_CTA_RE = re.compile(
     r"|\b(?:respond|reply|submit)\s+(?:via|using|at|through)\s+(?:the|this)\s+link\b"
     r"|\b(?:via|using|through)\s+(?:the|this)\s+link\b"
     r"|\b(?:directs?|points?|invites?|encourages?)\s+(?:readers?|users?|operators?)\s+to\s+"
-    r"(?:read|visit|see|check|view|follow|click|explore|download)\b"
+    r"(?:(?:read|visit|see|check|view|follow|click|explore)\b"
+    r"|download\s+(?:(?:the|this)\s+)?(?:[a-z0-9-]+\s+){0,3}"
+    r"(?:pdf|report|survey(?:\s+report)?|document|paper|whitepaper|findings|results|summary|attachment|slides|ebook|brochure|link)\b)"
     r"|\bread\s+the\s+(?:complete|full)\s+(?:[^.!?\n]{0,40}\s+)?survey\s+report\b"
     r"|\bfor\s+(?:the\s+)?(?:complete|full)\s+findings\s*,\s*methodology\s*,?\s*and\s+recommendations\b"
     r")",
@@ -365,7 +367,9 @@ _CONCRETE_IMPACT_RE = re.compile(
     r"outage\w*|unreachable|corrupt\w*|truncat\w*|exhaust\w*|deanonymiz\w*|vulnerabilit\w*|"
     r"exploit\w*|stall\w*|fail(?:s|ed|ing|ure)?|cannot\s+connect|unable\s+to|evict\w*|"
     r"degrad\w*|overload\w*|hang\w*|deadlock\w*|memory\s+exhaust\w*|"
-    r"upgrade\s+to\s+v?\d+\.\d+"
+    r"upgrade\s+to\s+v?\d+\.\d+|"
+    r"(?:download|install|upgrad(?:e|ing)|updat(?:e|ing))\s+(?:the\s+)?(?:(?:new|latest|updated)\s+)?"
+    r"(?:tor(?:\s+browser)?|arti|tails|orbot|snowflake|webtunnel|lyrebird|oniux)"
     r")\b",
     re.IGNORECASE,
 )

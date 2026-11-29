@@ -1763,6 +1763,21 @@ def test_housekeeping_item_skips_indirect_dep_bumps_and_metrics_guards_preservin
             content="Updates directory authority consensus metrics.",
         ),
         _story_item(
+            kind="gitlab_mr",
+            title="Add EntryGuard metrics helper",
+            content="Tracks internal EntryGuard state transitions.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add internal metrics counter plumbing",
+            content="Records entry-guard selection state.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add CircuitCloseGuard for metrics",
+            content="Prevents a memory leak when circuits close abnormally.",
+        ),
+        _story_item(
             kind="gitlab_issue",
             title="Add CircuitCloseGuard for metrics",
             content="Issue requesting metrics instrumentation.",

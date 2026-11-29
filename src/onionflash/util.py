@@ -1186,7 +1186,7 @@ _METRICS_GUARD_CHORE_RE = re.compile(
 )
 _METRICS_GUARD_PROTECTED_RE = re.compile(
     r"\b(?:"
-    r"entry\s+guard\w*|guard\s+(?:node|relay|selection|set|flag|rotation|fraction)|vanguards?|"
+    r"entry[- ]?guard\w*|guard[- ]?(?:node|relay|selection|set|flag|rotation|fraction)|vanguards?|"
     r"metrics[- ]?port|prometheus|exporter|cli\b|config(?:uration)?\b|torrc|"
     r"circuit\s+build\s+timeout|cbt\b"
     r")\b",
@@ -1370,6 +1370,7 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         item.get("kind") == "gitlab_mr"
         and not has_behavior_change
         and not has_material_signal
+        and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
         and not _METRICS_GUARD_PROTECTED_RE.search(full_text)
         and _METRICS_GUARD_CHORE_RE.search(case_preserved_title)
     ):
