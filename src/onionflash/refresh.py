@@ -22,17 +22,20 @@ from .llm import (
 from .schema import FIELD_LIMITS
 from .util import LIST_ARCHIVE_HOST, _url_host, safe_canonical_url
 
-REFRESH_VERSION = "onionflash-refresh-2"
+REFRESH_VERSION = "onionflash-refresh-3"
 MAX_REFRESHES_PER_RUN = 4
 
 _ADVISORY_ID_RE = re.compile(r"\b(?:TROVE|CVE)-\d{4}-\d+\b", re.IGNORECASE)
 _PROSE_ONLY_FIELDS = frozenset({"title", "summary", "why_it_matters"})
+_LOWERCASE_TITLE_IDENTIFIERS = frozenset({"oniux"})
+_LEADING_LOWERCASE_TOKEN_RE = re.compile(r"[a-z][A-Za-z0-9._:/-]*")
+_IDENTIFIER_SHAPE_RE = re.compile(r"[-_./\d]|::")
 
 REFRESH_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "title": {"type": "string", "minLength": 1, "maxLength": 140},
+        "title": {"type": "string", "minLength": 1, "maxLength": 110},
         "summary": {"type": "string", "minLength": 1, "maxLength": 1200},
         "why_it_matters": {"type": "string", "maxLength": 500},
     },
@@ -47,30 +50,34 @@ A published story has accumulated verified updates or undergone a material statu
 Synthesize `title`, `summary`, and `why_it_matters` into ONE cohesive, up-to-date narrative
 covering both the initial report/event and the verified developments recorded in
 `current_story.updates`, grounded strictly in `packet`:
-- title: Keep `current_story.title` or update it for clarity and `current_story.state` (for
-  example, do not leave stale "requests"/"proposes"/"asks"/"open issue" framing when
-  `current_story.state` is `merged`, `fixed`, `resolved`, or `released` and `packet` supports
-  the settled outcome), while preserving the exact subject, any advisory/vulnerability
-  identifiers (`TROVE-...`, `CVE-...`), required hedges (`reported`, `suspected`, `plausibly`,
-  `may`, `proposed`, `unmerged`), and version qualifiers. Never invent ALL-CAPS shouting or
-  3-part C-Tor version typos.
+- title: Target <= 95 characters with an event-first headline naming the affected Tor software or
+  component, updated for clarity and `current_story.state` (for example, do not leave stale
+  "requests"/"proposes"/"asks"/"open issue" framing when `current_story.state` is `merged`,
+  `fixed`, `resolved`, or `released` and `packet` supports the settled outcome). Start with a
+  capital letter (unless opening with an exact lowercase identifier like `oniux`), use complete
+  grammatical phrasing without dangling clauses, shorten any standalone 40-char commit SHA outside
+  URLs to 8 chars, and use zero tracker openers ("Tor issue...", "Issue asks...", "Open issue...",
+  "Orbot feed item lists..."). Preserve the exact subject, any advisory/vulnerability identifiers
+  (`TROVE-...`, `CVE-...`), required hedges (`reported`, `suspected`, `plausibly`, `may`,
+  `proposed`, `unmerged`), and version qualifiers. Never invent ALL-CAPS shouting or 3-part C-Tor
+  version typos.
 - summary: Write 2-4 clear, complete, punctuated sentences weaving the original event and the
   verified milestones from `current_story.updates` into a cohesive timeline narrative. Preserve
   who did what, explicit stated roles (never infer developer or relay-operator occupations not
   stated in `packet`), lifecycle status, preconditions, version/platform scope, dates, and
-  material maintainer disagreement. Respect `unquoted_content` on mailing-list posts and never
-  present unmerged issues as fixed/removed/resolved unless a merged MR, official release, or
-  explicit packet passage confirms it.
+  material maintainer disagreement. Shorten standalone 40-char commit SHAs outside URLs to 8 chars.
+  Respect `unquoted_content` on mailing-list posts and never present unmerged issues as
+  fixed/removed/resolved unless a merged MR, official release, or explicit packet passage confirms it.
 - why_it_matters: Write 1 concise, complete, punctuated sentence stating the concrete operational,
   security, or user consequence (or explicit reader action) directly supported by unquoted text in
   `packet`, preserving preconditions, hedges, scope, and material disagreement; or return "" when
   no concrete consequence is supported or when all sources are untrusted `community` posts on
   `lists.torproject.org`. Never write generic filler ("improves reliability/security/privacy") or
-  unstated operator advice. When restating an official upgrade notice, preserve the source's own
-  directive phrasing (e.g., "encourages" or "recommends") rather than inventing "advises" or
-  "instructs", and never introduce completed-action verbs ("fixed", "resolved", "removed",
-  "deployed", "shipped") on issue/HackerOne stories unless literally stated in a packet passage
-  or merged MR title.
+  unstated operator advice. Shorten standalone 40-char commit SHAs outside URLs to 8 chars. When
+  restating an official upgrade notice, preserve the source's own directive phrasing (e.g.,
+  "encourages" or "recommends") rather than inventing "advises" or "instructs", and never
+  introduce completed-action verbs ("fixed", "resolved", "removed", "deployed", "shipped") on
+  issue/HackerOne stories unless literally stated in a packet passage or merged MR title.
 
 Return only the JSON object matching REFRESH_SCHEMA, without Markdown or extra prose.
 """
@@ -85,6 +92,11 @@ Rewrite ONLY `title`, `summary`, and `why_it_matters` to eliminate EVERY cited d
 keeping the narrative grounded strictly in `packet` and `current_story.updates`:
 - Fix every unsupported claim, role title, unmerged completion verb, missing hedge/precondition,
   stale open-issue headline vs `current_story.state`, or ungrounded `why_it_matters`.
+- Keep `title` <= 95 characters, event-first naming the affected Tor software or component, starting
+  with a capital letter (unless opening with an exact lowercase identifier like `oniux`), with
+  complete grammatical phrasing and zero dangling clauses or tracker openers ("Tor issue...",
+  "Issue asks...", "Open issue...", "Orbot feed item lists..."). Shorten standalone 40-char commit
+  SHAs outside URLs to 8 chars across all prose fields.
 - If `why_it_matters` lacked exact unquoted packet support, omitted preconditions/hedges, or
   contained unstated operator advice, either rewrite it strictly from unquoted `packet` text
   preserving every qualifier or return "".
@@ -192,14 +204,51 @@ def build_story_refresh_packet(
     return packet, None
 
 
+def _has_disallowed_lowercase_title(title: str, story_payload: dict, packet: dict) -> bool:
+    """Reject headlines starting with a lowercase ASCII letter unless opening with a known or source-verbatim token."""
+    stripped = title.strip()
+    if not stripped or not (stripped[0].isascii() and stripped[0].islower()):
+        return False
+    match = _LEADING_LOWERCASE_TOKEN_RE.match(stripped)
+    if match is None:
+        return True
+    token = match.group(0).rstrip(".,;:")
+    if not token:
+        return True
+    if token in _LOWERCASE_TITLE_IDENTIFIERS:
+        return False
+    if not _IDENTIFIER_SHAPE_RE.search(token):
+        return True
+    token_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])")
+    source_titles = (
+        s.get("title")
+        for group in (packet.get("sources") or (), story_payload.get("sources") or ())
+        for s in group
+        if isinstance(s, dict) and isinstance(s.get("title"), str) and s["title"]
+    )
+    return not any(token_re.search(src_title) for src_title in source_titles)
+
+
 def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) -> dict:
     """Enforce normalization, completeness, advisory-ID, community-impact, and advice invariants."""
+    for key in ("title", "summary", "why_it_matters"):
+        if cleaned[key]:
+            cleaned[key] = llm_mod.shorten_commit_hashes(cleaned[key])
     products = story_payload.get("products") or ()
     for key in ("title", "summary"):
-        if len(cleaned[key]) > FIELD_LIMITS[key]:
+        limit = REFRESH_SCHEMA["properties"][key]["maxLength"] if key == "title" else FIELD_LIMITS[key]
+        if len(cleaned[key]) > limit:
             raise AnalysisError(f"Refresh {key} exceeds public field limit", code="refresh.invalid_output")
         if has_shouting_caps(cleaned[key]) or has_malformed_tor_version(cleaned[key], products):
             raise AnalysisError(f"Refresh {key} failed normalization checks", code="refresh.invalid_output")
+
+    if llm_mod.has_tracker_opener(cleaned["title"]):
+        raise AnalysisError("Refresh title must not open with tracker-log framing", code="refresh.tracker_opener")
+    if _has_disallowed_lowercase_title(cleaned["title"], story_payload, packet):
+        raise AnalysisError(
+            "Refresh title must start with a capital letter or source-verbatim lowercase identifier",
+            code="refresh.lowercase_title",
+        )
 
     if not is_complete_sentence(cleaned["summary"]):
         raise AnalysisError("Refresh summary must be a complete punctuated sentence", code="refresh.incomplete_sentence")
@@ -470,6 +519,7 @@ def refresh_story(
         "mode": "story",
         "packet": packet,
         "payload": {"editorial_kind": primary_kind},
+        "prior_state": story_payload.get("state"),
     }
 
     def _final_holds(cand_public: dict) -> list[str]:
