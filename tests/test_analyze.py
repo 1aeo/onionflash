@@ -2933,6 +2933,45 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         neg_unauth_dos_trove,
     ) == "normal"
 
+    mixed_neg_pos_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42307",
+        title="TROVE-2026-037: Relay protocol state issue",
+        content="Severity: low. Unauthenticated attackers cannot induce packet reordering, but can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-037: Relay protocol state issue", priority="normal"),
+        mixed_neg_pos_trove,
+    ) == "high"
+
+    mixed_dos_neg_crash_pos_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42308",
+        title="TROVE-2026-038: Relay state bug",
+        content="Severity: low. Unauthenticated attackers cannot induce denial-of-service, but can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-038: Relay state bug", priority="normal"),
+        mixed_dos_neg_crash_pos_trove,
+    ) == "high"
+
+    neg_with_pos_unauth_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42309",
+        title="TROVE-2026-039: Relay privilege check bug",
+        content="Unauthenticated attackers do not need credentials to crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-039: Relay privilege check bug", priority="normal"),
+        neg_with_pos_unauth_trove,
+    ) == "high"
+
     # An unqualified draft headline ("Tor relays crash") must not override experimental-only
     # or test-only restrictions in the summary and grounded source.
     assert normalize_priority(

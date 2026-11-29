@@ -815,10 +815,10 @@ _NEGATED_TROVE_PREFIX_RE = re.compile(
     r"(?:"
     r"non-\s*$"
     r"|(?:\b(?:no|not(?:\s+an?)?|without|zero|none|lacks?|neither|nor|never|cannot|can't)\b|\b\w+n't)"
-    r"(?:\s+(?:allow(?:s|ing)?|enabl(?:e|es|ing)|caus(?:e|es|ing)|trigger(?:s|ing)?|lead\s+to|result\s+in|execut(?:e|es|ing)|yield(?:s|ing)?|permit(?:s|ting)?|possib\w+|known|confirmed|observed|vulnerable\s+to))?"
+    r"(?:\s+(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|lead\s+to|result\s+in|execut(?:e|es|ed|ing)|yield(?:s|ing)?|permit(?:s|ted|ting)?|possib\w+|known|confirmed|observed|vulnerable\s+to))?"
     r"(?:\s+(?:an?|the|any|known|practical|direct|remote|further|other|additional)){0,3}\s*$"
     r"|\b(?:no|not|without|neither|never|cannot|can't|\w+n't)\b[^.!?\n;,]{0,50}\b(?:or|nor)\s+"
-    r"(?:allow(?:s|ing)?|enabl(?:e|es|ing)|caus(?:e|es|ing)|trigger(?:s|ing)?|execut(?:e|es|ing)|(?:an?|the)\s+)?$"
+    r"(?:allow(?:s|ing)?|enabl(?:e|es|ing)|caus(?:e|es|ing)|induc(?:e|es|ing)|trigger(?:s|ing)?|execut(?:e|es|ing)|(?:an?|the)\s+)?$"
     r")",
     re.IGNORECASE,
 )
@@ -826,22 +826,40 @@ _NEGATED_TROVE_INNER_RE = re.compile(
     r"(?:"
     r"\bwithout\s+(?:allowing|enabling|causing|inducing|triggering|leading\s+to|resulting\s+in|executing|"
     r"(?:any\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*))"
-    r"|\b(?:cannot|can't|unable\s+to|never|impossible)\b[^.!?\n]{0,30}"
-    r"\b(?:allow|enable|cause|induce|trigger|execute|crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code)"
-    r"|\b(?:not|no|\w+n't)\b\s+(?:allow(?:s|ing)?|enabl(?:e|es|ing)|caus(?:e|es|ing)|induc(?:e|es|ing)|trigger(?:s|ing)?|execut(?:e|es|ing)|possible|"
+    r"|\b(?:cannot|can't|unable\s+to|never|impossible)\b[^.!?\n;,]{0,30}"
+    r"\b(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code)"
+    r"|\b(?:not|no|\w+n't)\b\s+(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|possible|"
     r"(?:an?\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*))"
-    r"|\b(?:neither|nor)\b[^.!?\n]{0,30}\b(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)"
+    r"|\b(?:neither|nor)\b[^.!?\n;,]{0,30}\b(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)"
     r")",
+    re.IGNORECASE,
+)
+_NEGATED_TROVE_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:cannot|can't|unable\s+to|never|do(?:es)?\s+not|did\s+not|will\s+not|won't|"
+    r"would\s+not|wouldn't|could\s+not|couldn't|may\s+not|might\s+not|"
+    r"(?:is|are|was|were)\s+not|\w+n't)\s+"
+    r"(?!only\b|just\b|merely\b|simply\b)"
+    r"(?:(?:directly|remotely|easily|actually|successfully)\s+)?"
+    r"(?:be\s+)?(?:used\s+to\s+|exploited\s+to\s+)?"
+    r"(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|lead(?:\s+to)?|result(?:\s+in)?|"
+    r"(?:an?\s+|the\s+|any\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code))"
+    r")"
+    r"(?:(?![.!?\n;]|\b(?:but|yet|however|though|instead|while)\b).)*",
     re.IGNORECASE,
 )
 
 
 def _has_positive_trove_high_signal(text: str) -> bool:
     """Return whether `text` contains an un-negated high/critical severity, unauthenticated DoS/crash, or RCE cue."""
-    for match in _TROVE_HIGH_OR_UNAUTH_RE.finditer(text):
-        if _NEGATED_TROVE_INNER_RE.search(match.group(0)):
+    # Neutralize negated attack/impact sub-clauses up to a contrasting conjunction so earlier
+    # negated predicates (e.g. "cannot induce packet reordering, but can crash") do not poison later impacts.
+    scoped_text = _NEGATED_TROVE_CLAUSE_RE.sub(" ", text)
+    for match in _TROVE_HIGH_OR_UNAUTH_RE.finditer(scoped_text):
+        trailing_clause = re.split(r"[.!?\n;,]|\b(?:but|yet|however)\b", match.group(0), flags=re.IGNORECASE)[-1]
+        if _NEGATED_TROVE_INNER_RE.search(trailing_clause):
             continue
-        window = text[max(0, match.start() - 60) : match.start()]
+        window = scoped_text[max(0, match.start() - 60) : match.start()]
         clause_prefix = re.split(r"[.!?\n;,]|\bbut\b", window, flags=re.IGNORECASE)[-1]
         if not _NEGATED_TROVE_PREFIX_RE.search(clause_prefix):
             return True
