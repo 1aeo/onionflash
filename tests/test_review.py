@@ -1821,3 +1821,56 @@ def test_review_llm_thinking_budget_and_multisource_developing_prompts():
     for prompt in (sys_norm, ground_norm):
         assert 'state is "developing"' in prompt
         assert 'upstream_state="opened"' in prompt
+
+
+def test_final_holds_and_prompts_allow_confirmed_on_official_psa_and_clamp_other_project_sender():
+    """Allow confirmed confidence on official [PSA] posts while keeping non-[PSA] project-sender and hackerone reported."""
+    psa_url = "https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/message/PSA99/"
+    base_unit = {
+        "id": "S1",
+        "url": psa_url,
+        "kind": "feed",
+        "authority": "project-sender",
+        "sender_domain": "torproject.org",
+        "title": "[tor-relays] [PSA] Relay operators should upgrade to 0.4.9.17",
+        "official_psa": True,
+        "passages": [{"id": "S1:P1", "text": "Relay operators should upgrade to Tor 0.4.9.17."}],
+    }
+    cand = _candidate(
+        title="Tor asks relay operators to upgrade to 0.4.9.17",
+        summary="A Tor Project PSA asks relay operators to upgrade to Tor 0.4.9.17.",
+        why_it_matters="",
+        confidence="confirmed",
+        state="developing",
+    )
+    assert review.final_holds(cand, {"packet": {"sources": [base_unit]}, "payload": {"editorial_kind": "feed"}}) == []
+
+    for bad_unit in (
+        {**base_unit, "title": "[tor-relays] Relay operators note", "official_psa": False},
+        {**base_unit, "title": "[tor-relays] Re: [PSA] Relay operators should upgrade", "official_psa": False},
+        {**base_unit, "sender_domain": "example.org", "official_psa": False},
+        {**base_unit, "title": "[tor-relays] [PSA] Suspected mirror compromise"},
+    ):
+        assert "confirmed_source" in review.final_holds(
+            cand, {"packet": {"sources": [bad_unit]}, "payload": {"editorial_kind": "feed"}}
+        )
+
+    h1_unit = {
+        "id": "S1",
+        "url": "https://hackerone.com/reports/555123",
+        "kind": "hackerone",
+        "authority": "hackerone",
+        "title": "Disclosed report",
+        "passages": [{"id": "S1:P1", "text": "Disclosed HackerOne report."}],
+    }
+    assert "confirmed_source" in review.final_holds(
+        cand, {"packet": {"sources": [h1_unit]}, "payload": {"editorial_kind": "hackerone"}}
+    )
+    assert "release_state" in review.final_holds(
+        {**cand, "confidence": "reported", "state": "released"},
+        {"packet": {"sources": [h1_unit]}, "payload": {"editorial_kind": "hackerone"}},
+    )
+    assert review.final_holds(
+        {**cand, "confidence": "reported", "state": "resolved"},
+        {"packet": {"sources": [h1_unit]}, "payload": {"editorial_kind": "hackerone"}},
+    ) == []

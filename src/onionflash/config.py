@@ -143,7 +143,7 @@ _SOURCE_DEFAULTS = {
 }
 _SOURCE_KEYS = {
     "id", "name", "url", "website_url", "alert_format", "publish",
-    "gitlab_project", "max_pages", "max_items", *_SOURCE_DEFAULTS,
+    "gitlab_project", "hackerone_team", "max_pages", "max_items", *_SOURCE_DEFAULTS,
 }
 
 
@@ -438,6 +438,9 @@ def load_config(path: str | Path) -> dict:
             or any(ord(c) < 32 or ord(c) == 127 for c in source["name"])
         ):
             raise ValueError("Invalid source name")
+        if source.get("kind") == "hackerone":
+            source.setdefault("authority", "hackerone")
+            source.setdefault("url", "https://hackerone.com/graphql")
         for key, default in _SOURCE_DEFAULTS.items():
             source.setdefault(key, copy.deepcopy(default))
         alert_format = source.get("alert_format", "")
@@ -451,10 +454,18 @@ def load_config(path: str | Path) -> dict:
                 raise ValueError("source.publish must be a boolean")
             if source["kind"] != "feed":
                 raise ValueError("Consensus alert sources require kind = 'feed'")
-        if not isinstance(source["kind"], str) or source["kind"] not in {"feed", "tag", "gitlab_issue", "gitlab_mr", "metrics_timeline"}:
+        if not isinstance(source["kind"], str) or source["kind"] not in {"feed", "tag", "gitlab_issue", "gitlab_mr", "metrics_timeline", "hackerone"}:
             raise ValueError("Unsupported source kind")
         if not isinstance(source["authority"], str) or source["authority"] not in {"official", "community", "development", "telemetry", "hackerone"}:
             raise ValueError("Unsupported source authority")
+        if "hackerone_team" in source and source["kind"] != "hackerone":
+            raise ValueError("hackerone_team requires kind = 'hackerone'")
+        if source["kind"] == "hackerone":
+            if source["authority"] not in {"hackerone", "development"}:
+                raise ValueError("HackerOne sources require authority = 'hackerone' or 'development'")
+            team = source.get("hackerone_team")
+            if not isinstance(team, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", team):
+                raise ValueError("HackerOne sources require a valid hackerone_team")
         if not isinstance(source["product"], str) or source["product"] not in PRODUCTS:
             raise ValueError("Unsupported source product")
         if not isinstance(source["enabled"], bool) or not _check_range(source["interval_seconds"], 30, 604800):
@@ -467,8 +478,12 @@ def load_config(path: str | Path) -> dict:
         source["url"] = canonical_url(raw_url)
         if "website_url" in source:
             source["website_url"] = canonical_url(source["website_url"])
-        if source["kind"] == "metrics_timeline" or alert_format == "consensus":
-            label = "Timeline" if source["kind"] == "metrics_timeline" else "Consensus"
+        if source["kind"] in {"metrics_timeline", "hackerone"} or alert_format == "consensus":
+            label = (
+                "Timeline" if source["kind"] == "metrics_timeline"
+                else "HackerOne" if source["kind"] == "hackerone"
+                else "Consensus"
+            )
             if "website_url" not in source:
                 raise ValueError(f"{label} sources need website_url")
             website = urlsplit(source["website_url"])

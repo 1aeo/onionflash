@@ -2518,3 +2518,308 @@ def test_cli_refresh_list_and_guarded_retry(tmp_path, capsys):
     assert "eligible" in rejected_inelig["error"].lower()
     with Store(db_path) as store:
         assert store.db.execute("SELECT status FROM story_refreshes WHERE story_id=?", (settled["id"],)).fetchone()[0] == "refreshed"
+
+
+def _h1_node(
+    report_id: int,
+    *,
+    title: str = "Relay descriptor parser crash",
+    url: str | None = None,
+    disclosed_at: str = "2026-11-08T10:00:00Z",
+    activity_at: str = "2026-11-09T12:00:00Z",
+    severity: str = "high",
+    substate: str = "resolved",
+    cve_ids: list[str] | None = None,
+    summary: str = "A crafted descriptor triggers a daemon crash.",
+    disclosed: bool = True,
+):
+    return {
+        "id": f"doc-{report_id}",
+        "severity_rating": severity,
+        "cve_ids": ["CVE-2026-4444"] if cve_ids is None else cve_ids,
+        "latest_disclosable_activity_at": activity_at,
+        "disclosed": disclosed,
+        "report": {
+            "id": str(report_id),
+            "title": title,
+            "url": url or f"https://hackerone.com/reports/{report_id}",
+            "disclosed_at": disclosed_at,
+            "substate": substate,
+            "report_generated_content": {"hacktivity_summary": summary},
+        },
+    }
+
+
+def test_hackerone_source_config_validation_and_defaults(tmp_path):
+    """Validate kind='hackerone' source defaults, hackerone_team syntax, and website_url checks."""
+    minimal = write_toml(
+        tmp_path / "min",
+        '[[sources]]\nid = "h1-tor"\nkind = "hackerone"\nhackerone_team = "torproject"\n'
+        'website_url = "https://hackerone.com/torproject/hacktivity"\n',
+        with_source=False,
+    )
+    cfg = load_config(minimal)
+    [src] = cfg["sources"]
+    assert src["kind"] == "hackerone"
+    assert src["authority"] == "hackerone"
+    assert src["url"] == "https://hackerone.com/graphql"
+    assert src["hackerone_team"] == "torproject"
+    assert src["website_url"] == "https://hackerone.com/torproject/hacktivity"
+
+    for idx, bad in enumerate((
+        '[[sources]]\nid = "h1"\nkind = "hackerone"\nwebsite_url = "https://hackerone.com/torproject"\n',
+        '[[sources]]\nid = "h1"\nkind = "hackerone"\nhackerone_team = "TorProject"\nwebsite_url = "https://hackerone.com/torproject"\n',
+        '[[sources]]\nid = "h1"\nkind = "hackerone"\nhackerone_team = "bad.team"\nwebsite_url = "https://hackerone.com/torproject"\n',
+        f'[[sources]]\nid = "h1"\nkind = "hackerone"\nhackerone_team = "{"a" * 65}"\nwebsite_url = "https://hackerone.com/torproject"\n',
+        '[[sources]]\nid = "h1"\nkind = "hackerone"\nhackerone_team = "torproject"\n',
+        '[[sources]]\nid = "h1"\nkind = "hackerone"\nhackerone_team = "torproject"\nwebsite_url = "https://hackerone.com/"\n',
+        '[[sources]]\nid = "h1"\nkind = "hackerone"\nhackerone_team = "torproject"\nwebsite_url = "https://hackerone.com/torproject?x=1"\n',
+        '[[sources]]\nid = "h1"\nkind = "hackerone"\nhackerone_team = "torproject"\nauthority = "official"\nwebsite_url = "https://hackerone.com/torproject"\n',
+        '[[sources]]\nid = "h1"\nkind = "hackerone"\nhackerone_team = "torproject"\nauthority = "community"\nwebsite_url = "https://hackerone.com/torproject"\n',
+        '[[sources]]\nid = "f"\nurl = "https://example.org/feed.xml"\nhackerone_team = "torproject"\n',
+    )):
+        with pytest.raises(ValueError):
+            load_config(write_toml(tmp_path / f"bad_{idx}", bad, with_source=False))
+
+
+def test_hackerone_collector_graphql_pagination_watermarks_and_errors():
+    """Collect disclosed HackerOne reports via GraphQL, validate URLs/dates, and surface errors."""
+    h1_src = source(
+        id="h1-tor",
+        kind="hackerone",
+        authority="hackerone",
+        hackerone_team="torproject",
+        url="https://hackerone.com/graphql",
+        website_url="https://hackerone.com/torproject/hacktivity",
+        max_pages=2,
+        max_items=30,
+    )
+    requests_seen: list[tuple[str, str, dict]] = []
+
+    def _make_transport():
+        def _handle(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            requests_seen.append((request.method, str(request.url), body))
+            offset = body["variables"]["from"]
+            if offset == 0:
+                nodes = [
+                    _h1_node(
+                        100001 + i,
+                        title=f"Report #{i} <tag>",
+                        activity_at="2026-11-09T12:00:00Z",
+                        disclosed_at="2026-11-01T10:00:00Z",
+                        cve_ids=["CVE-2026-1111"] if i == 0 else [],
+                    )
+                    for i in range(25)
+                ]
+                return httpx.Response(200, json={"data": {"search": {"total_count": 28, "nodes": nodes}}})
+            nodes = [
+                _h1_node(200001, title="Future activity", activity_at="2026-12-01T00:00:00Z", disclosed_at="2026-11-09T09:00:00Z"),
+                _h1_node(200002, title="Spoofed host", url="https://evil.example/reports/200002"),
+                _h1_node(200003, title="Query URL", url="https://hackerone.com/reports/200003?foo=bar"),
+                _h1_node(200004, title="Undisclosed", disclosed=False),
+                _h1_node(200005, title="Stale old disclosure", disclosed_at="2026-09-01T00:00:00Z", activity_at="2026-09-01T00:00:00Z"),
+            ]
+            return httpx.Response(200, json={"data": {"search": {"total_count": 28, "nodes": nodes}}})
+
+        return httpx.MockTransport(_handle)
+
+    with HttpClient(DEFAULTS["http"], transport=_make_transport(), resolver=public_dns) as client:
+        res = collect_source(client, h1_src, {}, DEFAULTS["collection"], "2026-11-10T12:00:00Z")
+
+    assert len(requests_seen) == 2
+    assert requests_seen[0][0] == "POST" and requests_seen[0][1] == "https://hackerone.com/graphql"
+    assert requests_seen[0][2]["operationName"] == "HacktivitySearchQuery"
+    assert requests_seen[0][2]["variables"] == {
+        "queryString": 'team_handle:"torproject" AND disclosed:true',
+        "size": 25,
+        "from": 0,
+        "sort": {"field": "latest_disclosable_activity_at", "direction": "DESC"},
+    }
+    assert requests_seen[1][2]["variables"]["from"] == 25
+    assert len(res["items"]) == 26
+    first = res["items"][0]
+    assert first["kind"] == "hackerone"
+    assert first["authority"] == "hackerone"
+    assert first["url"] == "https://hackerone.com/reports/100001"
+    assert first["title"] == "Report #0 <tag>"
+    assert first["published_at"] == "2026-11-01T10:00:00Z"
+    assert first["updated_at"] == "2026-11-09T12:00:00Z"
+    assert first["labels"] == ["hackerone", "severity::high"]
+    assert "Disclosed HackerOne report (torproject): https://hackerone.com/reports/100001" in first["content"]
+    assert "Severity: high" in first["content"]
+    assert "State: resolved" in first["content"]
+    assert "CVE: CVE-2026-1111" in first["content"]
+    assert "Summary: A crafted descriptor triggers a daemon crash." in first["content"]
+    assert "CVE:" not in res["items"][1]["content"]
+    capped = res["items"][-1]
+    assert capped["url"] == "https://hackerone.com/reports/200001"
+    assert capped["updated_at"] == "2026-11-10T12:00:00Z"
+    assert res["watermark"] == "2026-11-10T11:45:00Z"
+
+    # Watermark stops pagination before fetching older pages.
+    wm_calls = []
+
+    def _wm_transport(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        wm_calls.append(body["variables"]["from"])
+        return httpx.Response(200, json={"data": {"search": {"total_count": 50, "nodes": [
+            _h1_node(300001, disclosed_at="2026-11-10T11:50:00Z", activity_at="2026-11-10T11:50:00Z"),
+            _h1_node(300002, disclosed_at="2026-11-10T10:00:00Z", activity_at="2026-11-10T10:00:00Z"),
+        ]}}})
+
+    with HttpClient(DEFAULTS["http"], transport=httpx.MockTransport(_wm_transport), resolver=public_dns) as client:
+        wm_res = collect_source(client, h1_src, {"watermark": "2026-11-10T11:45:00Z"}, DEFAULTS["collection"], "2026-11-10T12:00:00Z")
+    assert wm_calls == [0] and [it["url"] for it in wm_res["items"]] == ["https://hackerone.com/reports/300001"]
+
+    # GraphQL errors on page 1 leave watermark None; errors on page 2 preserve partial items and resume cursor.
+    def _fail_page1(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"errors": [{"message": "rate limited"}]})
+
+    with HttpClient(DEFAULTS["http"], transport=httpx.MockTransport(_fail_page1), resolver=public_dns) as client:
+        with pytest.raises(CollectionError, match="GraphQL") as caught_p1:
+            collect_source(client, h1_src, {}, DEFAULTS["collection"], "2026-11-10T12:00:00Z")
+    assert caught_p1.value.items == [] and caught_p1.value.watermark is None and caught_p1.value.catching_up is False
+
+    def _fail_page2(request: httpx.Request) -> httpx.Response:
+        offset = json.loads(request.content)["variables"]["from"]
+        if offset == 0:
+            return httpx.Response(200, json={"data": {"search": {"total_count": 40, "nodes": [_h1_node(400001 + i) for i in range(25)]}}})
+        return httpx.Response(200, json={"errors": [{"message": "rate limited"}]})
+
+    with HttpClient(DEFAULTS["http"], transport=httpx.MockTransport(_fail_page2), resolver=public_dns) as client:
+        with pytest.raises(CollectionError, match="GraphQL") as caught:
+            collect_source(client, h1_src, {}, DEFAULTS["collection"], "2026-11-10T12:00:00Z")
+    assert len(caught.value.items) == 25 and caught.value.catching_up is False
+    assert json.loads(caught.value.watermark)["offset"] == 25
+
+    # Private DNS resolution is blocked at connect time by HttpClient SSRF policy.
+    with HttpClient(DEFAULTS["http"], transport=httpx.MockTransport(lambda _r: httpx.Response(200)), resolver=lambda *_a: [(2, 1, 6, "", ("127.0.0.1", 443))]) as client:
+        with pytest.raises(CollectionError, match="not permitted"):
+            collect_source(client, h1_src, {}, DEFAULTS["collection"], "2026-11-10T12:00:00Z")
+
+
+def test_hackerone_store_state_binds_hackerone_team(tmp_path):
+    """Store.source and Store.health reset HackerOne state when hackerone_team changes."""
+    with Store(tmp_path / "test.db") as store:
+        tor_src = source(
+            id="h1-team",
+            kind="hackerone",
+            authority="hackerone",
+            hackerone_team="torproject",
+            url="https://hackerone.com/graphql",
+            website_url="https://hackerone.com/torproject/hacktivity",
+        )
+        initial = store.source(tor_src)
+        assert initial["url"] == "https://hackerone.com/graphql#team=torproject"
+        assert initial["watermark"] is None
+        assert initial["last_success"] is None
+        store.source_success(
+            tor_src,
+            {"watermark": "2026-11-10T11:00:00Z", "etag": None, "last_modified": None, "active_url": tor_src["url"]},
+            "2026-11-10T11:05:00Z",
+        )
+        preserved = store.source(tor_src)
+        assert preserved["watermark"] == "2026-11-10T11:00:00Z"
+        assert preserved["last_success"] == "2026-11-10T11:05:00Z"
+        health_ok = store.health([tor_src], 900, "2026-11-10T11:06:00Z")[0]
+        assert health_ok["last_success"] == "2026-11-10T11:05:00Z" and health_ok["stale"] is False
+
+        switched_src = {
+            **tor_src,
+            "hackerone_team": "otherteam",
+            "website_url": "https://hackerone.com/otherteam/hacktivity",
+        }
+        reset = store.source(switched_src)
+        assert reset["url"] == "https://hackerone.com/graphql#team=otherteam"
+        assert reset["watermark"] is None
+        assert reset["last_success"] is None
+        health_reset = store.health([switched_src], 900, "2026-11-10T11:06:00Z")[0]
+        assert health_reset["last_success"] is None and health_reset["stale"] is True
+
+
+def test_hackerone_collector_preserves_scan_progress_and_watermarks(tmp_path):
+    """Resume HackerOne pagination across max_pages and max_items cutoffs before advancing watermark."""
+    with Store(tmp_path / "test.db") as store:
+        h1_pages = source(
+            id="h1-tor",
+            kind="hackerone",
+            authority="hackerone",
+            hackerone_team="torproject",
+            url="https://hackerone.com/graphql",
+            website_url="https://hackerone.com/torproject/hacktivity",
+            max_pages=1,
+            max_items=50,
+        )
+        nodes_30 = [_h1_node(500001 + i, activity_at="2026-11-10T10:30:00Z") for i in range(30)]
+        offsets_seen: list[int] = []
+
+        def _handle_pages(request: httpx.Request) -> httpx.Response:
+            offset = json.loads(request.content)["variables"]["from"]
+            offsets_seen.append(offset)
+            return httpx.Response(
+                200,
+                json={"data": {"search": {"total_count": 30, "nodes": nodes_30[offset:offset + 25]}}},
+            )
+
+        with HttpClient(DEFAULTS["http"], transport=httpx.MockTransport(_handle_pages), resolver=public_dns) as client:
+            with pytest.raises(CollectionError, match="catching up") as poll1_err:
+                collect_source(client, h1_pages, store.source(h1_pages), DEFAULTS["collection"], "2026-11-10T11:02:00Z")
+            assert poll1_err.value.catching_up is True
+            assert len(poll1_err.value.items) == 25
+            store.source_failure(
+                h1_pages,
+                str(poll1_err.value),
+                DEFAULTS["collection"],
+                "2026-11-10T11:02:00Z",
+                watermark=poll1_err.value.watermark,
+                catching_up=poll1_err.value.catching_up,
+            )
+
+            res2 = collect_source(client, h1_pages, store.source(h1_pages), DEFAULTS["collection"], "2026-11-10T11:10:00Z")
+        assert offsets_seen == [0, 25]
+        assert len(res2["items"]) == 5
+        # Head watermark stays anchored to Poll 1 (11:02 - 900s = 10:47), not Poll 2 (10:55).
+        assert res2["watermark"] == "2026-11-10T10:47:00Z"
+        store.source_success(h1_pages, res2, "2026-11-10T11:10:00Z")
+        assert store.source(h1_pages)["watermark"] == "2026-11-10T10:47:00Z"
+
+        # A report disclosed at 10:50:00Z (after 10:47:00Z, before Poll 2's 10:55:00Z overlap) is caught on Poll 3.
+        later_nodes = [_h1_node(500999, activity_at="2026-11-10T10:50:00Z"), *nodes_30]
+        with HttpClient(
+            DEFAULTS["http"],
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json={"data": {"search": {"total_count": 31, "nodes": later_nodes[:25]}}})
+            ),
+            resolver=public_dns,
+        ) as client:
+            res3 = collect_source(client, h1_pages, store.source(h1_pages), DEFAULTS["collection"], "2026-11-10T11:15:00Z")
+        assert [i["url"] for i in res3["items"]] == ["https://hackerone.com/reports/500999"]
+        assert res3["watermark"] == "2026-11-10T11:00:00Z"
+
+        # Mid-page max_items cutoff resumes from the consumed node offset rather than re-fetching from 0.
+        h1_items = {**h1_pages, "id": "h1-items", "max_pages": 4, "max_items": 10}
+        nodes_15 = [_h1_node(600001 + i, activity_at="2026-11-10T10:40:00Z") for i in range(15)]
+        item_offsets: list[int] = []
+
+        def _handle_items(request: httpx.Request) -> httpx.Response:
+            offset = json.loads(request.content)["variables"]["from"]
+            item_offsets.append(offset)
+            return httpx.Response(
+                200,
+                json={"data": {"search": {"total_count": 15, "nodes": nodes_15[offset:offset + 25]}}},
+            )
+
+        with HttpClient(DEFAULTS["http"], transport=httpx.MockTransport(_handle_items), resolver=public_dns) as client:
+            with pytest.raises(CollectionError, match="catching up") as mid_err:
+                collect_source(client, h1_items, {}, DEFAULTS["collection"], "2026-11-10T11:25:00Z")
+            assert mid_err.value.catching_up is True and len(mid_err.value.items) == 10
+            mid_cursor = json.loads(mid_err.value.watermark)
+            assert mid_cursor["offset"] == 10 and mid_cursor["head_watermark"] == "2026-11-10T11:10:00Z"
+
+            res_tail = collect_source(
+                client, h1_items, {"watermark": mid_err.value.watermark}, DEFAULTS["collection"], "2026-11-10T11:30:00Z"
+            )
+        assert item_offsets == [0, 10]
+        assert len(res_tail["items"]) == 5
+        assert res_tail["watermark"] == "2026-11-10T11:10:00Z"

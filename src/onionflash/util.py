@@ -406,6 +406,8 @@ def is_hackerone_item(item: dict) -> bool:
         return True
     if item.get("authority") == "community":
         return False
+    if item.get("kind") == "hackerone":
+        return True
     host = _url_host(item.get("url"))
     if host == "hackerone.com" or host.endswith(".hackerone.com"):
         return True
@@ -857,7 +859,7 @@ def story_cluster(item: dict) -> str:
             ver_match = _GITHUB_BASE_VERSION_RE.search(tag) or _GITHUB_BASE_VERSION_RE.search(title)
             if ver_match:
                 return f"prerelease:github:{owner_repo.lower()}:{ver_match.group(1)}"
-    return "url:" + digest(item_identity(item)) if item.get("kind") == "feed" else item_cluster(item)
+    return "url:" + digest(item_identity(item)) if item.get("kind") in {"feed", "hackerone"} else item_cluster(item)
 
 
 def gitlab_refs(item: dict) -> tuple[list[str], list[str]]:
@@ -1089,6 +1091,23 @@ def is_official_release_announcement(item: dict) -> bool:
     return item_cluster(probe).startswith("release:")
 
 
+_PSA_TAG_RE = re.compile(r"\[PSA\]", re.I)
+
+
+def is_official_psa_announcement(item: dict) -> bool:
+    """Return whether `item` is a verified @torproject.org non-reply `[PSA]` mailing-list announcement."""
+    if (
+        not isinstance(item, dict)
+        or item.get("kind") != "feed"
+        or item.get("authority") != "project-sender"
+        or str(item.get("sender_domain") or "").strip().lower() != "torproject.org"
+    ):
+        return False
+    title = str(item.get("title") or "")
+    _, is_reply = _strip_subject_prefixes(title)
+    return bool(_PSA_TAG_RE.search(title) and not is_reply)
+
+
 def is_torproject_new_thread(item: dict) -> bool:
     """Return whether `item` opens a new mailing-list thread from an official or @torproject.org sender."""
     if not isinstance(item, dict) or _url_host(item.get("url")) != LIST_ARCHIVE_HOST:
@@ -1193,8 +1212,10 @@ def _source_body_text(source: dict) -> str:
 
 
 def should_confirm_official_feed(source: dict) -> bool:
-    """Return whether `source` is an official non-tag, non-prerelease, non-reply, non-hedged announcement feed."""
-    if not isinstance(source, dict) or source.get("authority") != "official" or source.get("kind") != "feed":
+    """Return whether `source` is an official (or Tor Project `[PSA]`) non-tag, non-prerelease, non-reply, non-hedged announcement feed."""
+    if not isinstance(source, dict) or source.get("kind") != "feed":
+        return False
+    if not (source.get("authority") == "official" or is_official_psa_announcement(source)):
         return False
     if is_github_prerelease_item(source):
         return False
