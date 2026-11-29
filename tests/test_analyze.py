@@ -3063,6 +3063,19 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         not_only_possible_rce_trove,
     ) == "high"
 
+    not_yet_possible_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42317",
+        title="TROVE-2026-047: Hardening parser follow-up",
+        content="Severity: low. Remote code execution is not yet possible.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-047: Hardening parser follow-up", priority="normal"),
+        not_yet_possible_rce_trove,
+    ) == "normal"
+
     # An unqualified draft headline ("Tor relays crash") must not override experimental-only
     # or test-only restrictions in the summary and grounded source.
     assert normalize_priority(

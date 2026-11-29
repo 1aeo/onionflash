@@ -839,13 +839,13 @@ _NEGATED_TROVE_CLAUSE_RE = re.compile(
     r"\b(?:cannot|can't|unable\s+to|never|do(?:es)?\s+not|did\s+not|will\s+not|won't|"
     r"would\s+not|wouldn't|could\s+not|couldn't|may\s+not|might\s+not|"
     r"(?:is|are|was|were)\s+not|\w+n't)\s+"
-    r"(?!only\b|just\b|merely\b|simply\b)"
-    r"(?:(?:directly|remotely|easily|actually|successfully)\s+)?"
+    r"(?!only\b|just\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)"
+    r"(?:(?:directly|remotely|easily|actually|successfully|yet)\s+)?"
     r"(?:be\s+)?(?:used\s+to\s+|exploited\s+to\s+)?"
     r"(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|lead(?:\s+to)?|result(?:\s+in)?|"
     r"(?:an?\s+|the\s+|any\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code))"
     r")"
-    r"(?:(?![.!?\n;]|,\s*(?:but|yet|however|though|instead|while)\b|\b(?:but|yet|however|though|instead|while)\b).)*",
+    r"(?:(?![.!?\n;]|,\s*(?:but|yet|however|though|instead|while)\b|\b(?:but|however|though|instead|while)\b).)*",
     re.IGNORECASE,
 )
 _IMPACT_CUE_RE = re.compile(
@@ -853,7 +853,7 @@ _IMPACT_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _RIGHT_NEGATION_RE = re.compile(
-    r"^\s*(?:(?:is|are|was|were)\s+(?:(?:not|never|no\s+longer)\s+"
+    r"^\s*(?:(?:is|are|was|were)\s+(?:(?:still|currently|presently)\s+)?(?:(?:not|never|no\s+longer)\s+"
     r"(?:(?:(?!only\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)\w+ly|yet|even|considered)\s+){0,2}"
     r"(?:possible|feasible|reachable|exploitable|triggered|caused|induced|reproducible)\b|impossible\b)"
     r"|(?:cannot|can't)\s+(?:(?:(?!only\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)\w+ly|yet|even)\s+){0,2}"
@@ -875,7 +875,7 @@ def _has_positive_trove_high_signal(text: str) -> bool:
     scoped_text = _NEGATED_TROVE_CLAUSE_RE.sub(" ", text)
     for match in _TROVE_HIGH_OR_UNAUTH_RE.finditer(scoped_text):
         clauses = re.split(
-            r"[.!?\n;]|\b(?:but|yet|however|though|whereas|while|even\s+for)\b|,(?!\s*(?:like|and|or)\b)",
+            r"[.!?\n;]|\b(?:but|however|though|whereas|while|even\s+for)\b|,(?!\s*(?:like|and|or)\b)",
             match.group(0),
             flags=re.IGNORECASE,
         )
@@ -883,8 +883,8 @@ def _has_positive_trove_high_signal(text: str) -> bool:
         if any(_NEGATED_TROVE_INNER_RE.search(c) for c in impact_clauses):
             continue
         trailing = re.split(
-            r"[.!?\n;,]|\b(?:but|yet|however|though|whereas|while)\b",
-            scoped_text[match.end() : match.end() + 45],
+            r"[.!?\n;,]|\b(?:but|however|though|whereas|while)\b",
+            scoped_text[match.end() : match.end() + 64],
             flags=re.IGNORECASE,
         )[0]
         if _RIGHT_NEGATION_RE.match(trailing):
