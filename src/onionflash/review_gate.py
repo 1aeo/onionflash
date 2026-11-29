@@ -1832,6 +1832,7 @@ def _deterministic_skip(config, store, row, item, observed, *, existing=candidat
 _OLD_ISSUE_MATERIAL_RE = re.compile(
     r"(?:"
     r"(?<!\w)![0-9]+\b"
+    r"|/-/commit/[0-9a-f]{7,}\b"
     r"|\b(?:"
     r"fix(?:ed|es|ing)?|patch(?:ed|es|ing)?|merge(?:d|s|ing)?|"
     r"commit\s+[0-9a-f]{7,}|mr\s*!?\d+|"

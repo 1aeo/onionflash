@@ -4020,6 +4020,21 @@ def test_zombie_issue_materiality_gate_skips_non_material_comments_and_keeps_mat
     row_mr = pending(store, mr_url_it, at=collected, ready=collected)
     assert run(cfg, store, row_mr, Writer(), Reviewer(verdict()), collected)["status"] == "published"
 
+    commit_url_it = {
+        **non_material,
+        "id": "zombie-commit-url",
+        "url": issues + "31014",
+        "public_comments": [make_note(
+            81,
+            "Landed in https://gitlab.torproject.org/tpo/core/tor/-/commit/abcdef1234 today.",
+            author="nickm",
+            created_at=recent_note_at,
+            url=issues + "31014",
+        )],
+    }
+    row_commit = pending(store, commit_url_it, at=collected, ready=collected)
+    assert run(cfg, store, row_commit, Writer(), Reviewer(verdict()), collected)["status"] == "published"
+
     issue_url_it = {
         **non_material,
         "id": "zombie-issue-url",

@@ -98,9 +98,11 @@ def test_housekeeping_filters_showcase_comment_cleanup_changelogs_and_narrow_tod
 
     protected = [
         _item(title="Add Arti showcase", content="Demonstrates Tor 1.2.3 release."),
+        _item(title="Add Arti showcase", content="Releasing Arti 2.0 this week."),
         _item(title="Add Arti release showcase", content="Documents upcoming changes."),
         _item(title="Add Arti showcase", content="Demonstrates wire protocol handshake."),
         _item(title="Add Arti showcase", content="Covers security advisory mitigations."),
+        _item(title="Update Rust crate clap to v4.6.8", content="Includes important bugfixes for CLI parsing."),
         _item(title="chanmgr: Fix the channel selection TODOs (bugfix)"),
         _item(title="chanmgr: Fix the channel selection TODOs", content="Fixes crash in channel selection."),
         _item(title="chanmgr: Fix the channel selection TODOs", content="Changes wire protocol behavior."),
@@ -108,7 +110,7 @@ def test_housekeeping_filters_showcase_comment_cleanup_changelogs_and_narrow_tod
         _item(title="chanmgr: Fix the channel selection TODOs", labels=["Security"]),
         _item(title="tor-circmgr: clean up comments", content="Changes the default circuit timeout."),
         _item(title="tor-circmgr: clean up comments", content="Updates wire protocol negotiation."),
-        _item(title="tor-circmgr: clean up comments", content="Bug fix for circuit stall."),
+        _item(title="tor-circmgr: clean up comments", content="Bug fixes for circuit stall."),
         _item(title="forward-port 0.4.9.12 through 0.4.9.17 changelogs", content="Changes the default relay timeout."),
     ]
     for safe_item in protected:

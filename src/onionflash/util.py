@@ -1372,7 +1372,7 @@ _INDIRECT_DEP_BUMP_RE = re.compile(
     re.I,
 )
 _DEP_BUMP_RUNTIME_FIX_RE = re.compile(
-    r"\b(?:bug\s*fix|runtime\s+fix|memory\s+leak|leak(?:s|ing)?|race\s+condition|"
+    r"\b(?:bug\s*fix(?:es)?|runtime\s+fix|memory\s+leak|leak(?:s|ing)?|race\s+condition|"
     r"timeout|hang(?:s|ing)?|stall(?:s|ing)?|fail(?:s|ed|ing|ure)?|broken|"
     r"fix(?:es|ed|ing)?\s+(?:a\s+)?(?:bug|crash|issue|handshake|tls|connection))\b",
     re.I,
@@ -1594,7 +1594,7 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         not has_behavior_change
         and not has_material_signal
         and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
-        and not re.search(r"\brelease(?:d|s|ing)?\b", full_text, re.I)
+        and not re.search(r"\breleas(?:e[ds]?|ing)\b", full_text, re.I)
         and _DOC_SHOWCASE_RE.search(cleaned_title)
     ):
         return "skipped.gate.housekeeping", "Routine documentation showcase item"
