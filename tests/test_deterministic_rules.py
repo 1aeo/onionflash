@@ -1660,3 +1660,134 @@ def test_housekeeping_item_skips_test_and_internal_todo_chores_preserving_guards
     ]
     for item_obj in non_skips:
         assert is_housekeeping_item(item_obj) is None
+
+
+def test_housekeeping_item_skips_indirect_dep_bumps_and_metrics_guards_preserving_safety():
+    """Skip routine indirect dep bumps and internal metrics-guard MRs while protecting real fixes and guards."""
+    dep_skips = [
+        _story_item(
+            kind="gitlab_mr",
+            upstream_state="merged",
+            url="https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/merge_requests/520",
+            title="build: bumps indirect golang.org/x/sys",
+            content="Updates indirect Go module version in go.mod.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            upstream_state="merged",
+            url="https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/3301",
+            title="bump smallvec (indirect)",
+            content="Updates Cargo.lock for indirect crate revision.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            upstream_state="merged",
+            url="https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/3302",
+            title="deps: bump serde from 1.0.210 to 1.0.215",
+            content="Routine version alignment in Cargo.lock.",
+        ),
+    ]
+    for dep_item in dep_skips:
+        assert is_housekeeping_item(dep_item) == ("skipped.gate.housekeeping", "Routine non-security dependency update")
+
+    metrics_skips = [
+        _story_item(
+            kind="gitlab_mr",
+            upstream_state="merged",
+            url="https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/3303",
+            title="Add CircuitCloseGuard for metrics",
+            content="Adds an internal Drop guard helper to record circuit close counters.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            upstream_state="merged",
+            url="https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/3304",
+            title="tor-circmgr: Add internal metrics counter plumbing",
+            content="Internal instrumentation helper without user-facing changes.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            upstream_state="merged",
+            url="https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/3305",
+            title="Add Drop guard for channel metrics",
+            content="Tracks internal channel lifecycle counts in helper structs.",
+        ),
+    ]
+    for m_item in metrics_skips:
+        assert is_housekeeping_item(m_item) == (
+            "skipped.gate.housekeeping",
+            "Routine internal metrics instrumentation item",
+        )
+
+    protected = [
+        # Dependency bump with security / runtime fix / behavior change must NOT skip.
+        _story_item(
+            kind="gitlab_mr",
+            title="deps: bump rustls from 0.23.10 to 0.23.18",
+            content="Addresses RUSTSEC-2026-0099 TLS handshake bug.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="bump tokio from 1.40.0 to 1.41.0",
+            content="Fixes memory leak in circuit task scheduler.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="bump openssl from 3.3.0 to 3.4.0",
+            content="Enables TLS 1.3 post-quantum key exchange by default.",
+        ),
+        # Metrics/guard MRs touching runtime panics, entry guards, Prometheus/MetricsPort, CLI/config, or issues must NOT skip.
+        _story_item(
+            kind="gitlab_mr",
+            title="Add CircuitCloseGuard for metrics",
+            content="Prevents panic on double-drop during circuit shutdown.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add guard selection metrics helper",
+            content="Instruments entry guard selection rotation counts.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add CircuitCloseGuard for metrics",
+            content="Exposes new MetricsPort prometheus exporter gauge.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add internal metrics counter plumbing",
+            content="Adds new torrc configuration option for circuit metrics.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add metrics gauge for consensus voting",
+            content="Updates directory authority consensus metrics.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add EntryGuard metrics helper",
+            content="Tracks internal EntryGuard state transitions.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add internal metrics counter plumbing",
+            content="Records entry-guard selection state.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add CircuitCloseGuard for metrics",
+            content="Prevents a memory leak when circuits close abnormally.",
+        ),
+        _story_item(
+            kind="gitlab_issue",
+            title="Add CircuitCloseGuard for metrics",
+            content="Issue requesting metrics instrumentation.",
+        ),
+        _story_item(
+            kind="gitlab_mr",
+            title="Add CircuitCloseGuard for metrics",
+            content="Internal instrumentation.",
+            public_comments=[make_note(body="Wait, does this affect circuit close order?")],
+        ),
+    ]
+    for safe_item in protected:
+        assert is_housekeeping_item(safe_item) is None

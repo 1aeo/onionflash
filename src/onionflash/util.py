@@ -1156,6 +1156,42 @@ _DEPENDENCY_CHORE_RE = re.compile(
     r")",
     re.I,
 )
+_INDIRECT_DEP_BUMP_RE = re.compile(
+    r"(?:"
+    r"\bbumps?\s+indirect\b"
+    r"|\bbump(?:s|ing)?\s+(?:[a-z0-9_./@-]+\s+){1,4}\(indirect\)"
+    r"|^(?:[a-z0-9_./-]+:\s+)?(?:bump|update|upgrade)\s+indirect\s+(?:go\s+modules?|dependencies|deps|crates?|packages?)\b"
+    r"|^(?:[a-z0-9_./-]+:\s+)?(?:bump|update|upgrade)\s+[a-z0-9_./@-]+(?:\s+(?:crate|module|package|dep(?:endency)?))?\s+"
+    r"from\s+v?\d+\.\d+[^\s]*\s+to\s+v?\d+\.\d+[^\s]*\b"
+    r")",
+    re.I,
+)
+_DEP_BUMP_RUNTIME_FIX_RE = re.compile(
+    r"\b(?:bug\s*fix|runtime\s+fix|memory\s+leak|leak(?:s|ing)?|race\s+condition|"
+    r"timeout|hang(?:s|ing)?|stall(?:s|ing)?|fail(?:s|ed|ing|ure)?|broken|"
+    r"fix(?:es|ed|ing)?\s+(?:a\s+)?(?:bug|crash|issue|handshake|tls|connection))\b",
+    re.I,
+)
+_METRICS_GUARD_CHORE_RE = re.compile(
+    r"^(?:[a-z0-9_./-]+:\s+)?"
+    r"(?:add|introduce|use|refactor|clean\s*up|implement|update|remove)\s+"
+    r"(?:an?\s+)?(?:internal\s+)?"
+    r"(?:"
+    r"(?-i:[A-Z][A-Za-z0-9]*Guard)\b.*\bmetrics?\b"
+    r"|(?:metrics?[- ]guard|drop[- ]guard)\b.*\bmetrics?\b"
+    r"|\bmetrics?\b.*\b(?:drop[- ]guard|metrics?[- ]guard)\b"
+    r"|metrics?\s+(?:counter|gauge|histogram|guard|plumbing|instrumentation)\b"
+    r")",
+    re.I,
+)
+_METRICS_GUARD_PROTECTED_RE = re.compile(
+    r"\b(?:"
+    r"entry[- ]?guard\w*|guard[- ]?(?:node|relay|selection|set|flag|rotation|fraction)|vanguards?|"
+    r"metrics[- ]?port|prometheus|exporter|cli\b|config(?:uration)?\b|torrc|"
+    r"circuit\s+build\s+timeout|cbt\b"
+    r")\b",
+    re.I,
+)
 _CI_PIPELINE_CHORE_RE = re.compile(
     r"(?:"
     r"\bgoreleaser\s+job\b"
@@ -1316,11 +1352,34 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
     has_behavior_change = bool(
         _HOUSEKEEPING_BEHAVIOR_CHANGE_RE.search(full_text) or _TITLE_COMPOUND_CHANGE_RE.search(cleaned_title)
     )
+    has_material_signal = bool(_INTERNAL_CLEANUP_MATERIAL_SIGNAL_RE.search(full_text))
+    if (
+        not has_behavior_change
+        and not has_material_signal
+        and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
+        and _INDIRECT_DEP_BUMP_RE.search(cleaned_title)
+    ):
+        return "skipped.gate.housekeeping", "Routine non-security dependency update"
+    case_preserved_title = re.sub(
+        r"^(?:\s*(?:re|fwd?)\s*:\s*|\s*\[[^\]]+\]\s*)+",
+        "",
+        str(item.get("title") or ""),
+        flags=re.I,
+    ).strip()
+    if (
+        item.get("kind") == "gitlab_mr"
+        and not has_behavior_change
+        and not has_material_signal
+        and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
+        and not _METRICS_GUARD_PROTECTED_RE.search(full_text)
+        and _METRICS_GUARD_CHORE_RE.search(case_preserved_title)
+    ):
+        return "skipped.gate.housekeeping", "Routine internal metrics instrumentation item"
     if not has_behavior_change and _TEST_CHORE_RE.search(cleaned_title):
         return "skipped.gate.housekeeping", "Routine test suite housekeeping item"
     if (
         not has_behavior_change
-        and not _INTERNAL_CLEANUP_MATERIAL_SIGNAL_RE.search(full_text)
+        and not has_material_signal
         and _INTERNAL_CLEANUP_RE.search(cleaned_title)
     ):
         return "skipped.gate.housekeeping", "Routine internal refactor or TODO cleanup item"

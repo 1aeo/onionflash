@@ -1427,7 +1427,11 @@ def test_editorial_polish_pass_thread_root_label_normalization_and_fallback(monk
         mp.setattr(analyze, "POLISH_PROMPT", analyze.POLISH_PROMPT + "\nExtra polish note.")
         assert _cache_key_for() != story_key and _cache_key_for(previous=_prior_story()) == upd_key
     with monkeypatch.context() as mp:
-        mp.setitem(analyze.POLISH_SCHEMA["properties"]["title"], "maxLength", 139)
+        mp.setitem(
+            analyze.POLISH_SCHEMA["properties"]["title"],
+            "maxLength",
+            analyze.POLISH_SCHEMA["properties"]["title"]["maxLength"] - 1,
+        )
         assert _cache_key_for() != story_key and _cache_key_for(previous=_prior_story()) == upd_key
 
 
@@ -2498,3 +2502,220 @@ def test_polish_completed_action_excuses_dependency_behavior_and_accepts_source_
         "why_it_matters": "",
     })
     assert w_req.analyze(open_req)["title"] == open_req_draft["title"]
+
+
+def test_headline_limits_software_fallback_summary_opener_guard_and_survey_category_guard(monkeypatch):
+    """Enforce 110-char writer title limit, software-named fallback, tracker summary guard, and survey category guard."""
+    from onionflash.schema import FIELD_LIMITS
+
+    assert analyze.SCHEMA["properties"]["title"]["maxLength"] == 110
+    assert analyze.POLISH_SCHEMA["properties"]["title"]["maxLength"] == 110
+    assert FIELD_LIMITS["title"] == 180
+
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["llm"].update(base_url="https://llm.example/v1")
+    monkeypatch.setenv(cfg["llm"]["api_key_env"], "test-key")
+
+    # 1. Selector fallback prefers non-tracker title, non-tracker summary, and software-named headline.
+    ev = "Snowflake proxy connections stall during WebRTC ICE restarts."
+    src = item(
+        kind="gitlab_issue",
+        product="snowflake",
+        url="https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/issues/999",
+        title="WebRTC ICE restart stall",
+        content=ev,
+        labels=[],
+    )
+    cand_tracker_sum = analysis(
+        title="Snowflake WebRTC ICE restart stall",
+        summary="A GitLab issue opened by alice reports WebRTC ICE restart stalls.",
+        why_it_matters="",
+        products=["snowflake"],
+        evidence=[ev],
+    )
+    cand_no_sw = analysis(
+        title="WebRTC ICE restart stall reported",
+        summary="Snowflake proxy connections stall during WebRTC ICE restarts.",
+        why_it_matters="",
+        products=["snowflake"],
+        evidence=[ev],
+    )
+    cand_best = analysis(
+        title="Snowflake proxy connections stall on WebRTC ICE restart",
+        summary="Snowflake proxy connections stall during WebRTC ICE restarts.",
+        why_it_matters="",
+        products=["snowflake"],
+        evidence=[ev],
+    )
+    w_fb = Analyzer(cfg, best_of=3, editorial_polish=False, metadata_impact_pass=False)
+    w_fb.client = FakeLLM(cand_tracker_sum, cand_no_sw, cand_best, {"unexpected": "selector"})
+    assert w_fb.analyze(src)["title"] == cand_best["title"]
+
+    w_sw_fb = Analyzer(cfg, best_of=2, editorial_polish=False, metadata_impact_pass=False)
+    w_sw_fb.client = FakeLLM(cand_no_sw, cand_best, {"unexpected": "selector"})
+    assert w_sw_fb.analyze(src)["title"] == cand_best["title"]
+
+    # 2. Polish introducing a tracker summary opener falls back cleanly to pre-polish draft.
+    clean_draft = analysis(
+        title="Snowflake proxy stalls on ICE restart",
+        summary="Snowflake proxy connections stall during WebRTC ICE restarts.",
+        why_it_matters="",
+        products=["snowflake"],
+        evidence=[ev],
+    )
+    bad_summary_polish = {
+        "title": "Snowflake proxy stalls on ICE restart",
+        "summary": "A GitLab issue opened by alice reports Snowflake proxy connections stall.",
+        "why_it_matters": "",
+    }
+    w_sum = Analyzer(cfg, editorial_polish=True)
+    w_sum.client = FakeLLM(clean_draft, bad_summary_polish)
+    assert w_sum.analyze(src)["summary"] == clean_draft["summary"]
+
+    # 3. Non-vulnerability survey/census guard reclassifies security->feature (client software) or network.
+    survey_browser = item(
+        kind="feed",
+        authority="official",
+        product="tor-browser",
+        url="https://blog.torproject.org/tor-browser-user-survey-2026/",
+        title="Tor Browser User Survey 2026",
+        content="The annual survey asks how users bypass censorship with Tor Browser.",
+        labels=[],
+    )
+    survey_draft = analysis(
+        title="Tor Browser launches 2026 user survey",
+        summary="The Tor Project launched its 2026 Tor Browser user survey.",
+        why_it_matters="",
+        category="security",
+        tags=["security", "feature"],
+        products=["tor-browser"],
+        confidence="confirmed",
+        evidence=["The annual survey asks how users bypass censorship with Tor Browser."],
+    )
+    w_survey = Analyzer(cfg, editorial_polish=True)
+    w_survey.client = FakeLLM(survey_draft, {
+        "title": survey_draft["title"],
+        "summary": survey_draft["summary"],
+        "why_it_matters": "",
+    })
+    out_browser = w_survey.analyze(survey_browser)
+    assert out_browser["category"] == "feature"
+    assert out_browser["tags"] == ["feature"]
+
+    census_net = item(
+        kind="feed",
+        authority="official",
+        product="tor",
+        url="https://blog.torproject.org/tor-network-census-2026/",
+        title="Tor Network Census Report 2026",
+        content="The 2026 census report summarizes relay capacity and bridge adoption.",
+        labels=[],
+    )
+    census_draft = analysis(
+        title="Tor Project publishes 2026 network census report",
+        summary="The 2026 Tor network census report summarizes relay capacity and bridge adoption.",
+        why_it_matters="",
+        category="security",
+        tags=["security"],
+        products=["tor"],
+        confidence="confirmed",
+        evidence=["The 2026 census report summarizes relay capacity and bridge adoption."],
+    )
+    w_census = Analyzer(cfg, editorial_polish=True)
+    w_census.client = FakeLLM(census_draft, {
+        "title": census_draft["title"],
+        "summary": census_draft["summary"],
+        "why_it_matters": "",
+    })
+    out_census = w_census.analyze(census_net)
+    assert out_census["category"] == "network"
+    assert out_census["tags"] == ["network"]
+
+    # Survey mentioning a real CVE keeps category="security".
+    cve_survey = item(
+        kind="feed",
+        authority="official",
+        product="tor-browser",
+        url="https://blog.torproject.org/survey-results-cve-2026-7777/",
+        title="Tor Browser Survey Results on CVE-2026-7777",
+        content="Survey results document user exposure to CVE-2026-7777.",
+        labels=[],
+    )
+    cve_draft = analysis(
+        title="Tor Browser survey results track CVE-2026-7777",
+        summary="Survey results document user exposure to CVE-2026-7777.",
+        why_it_matters="",
+        category="security",
+        tags=["security"],
+        products=["tor-browser"],
+        confidence="confirmed",
+        evidence=["Survey results document user exposure to CVE-2026-7777."],
+    )
+    w_cve_survey = Analyzer(cfg, editorial_polish=True)
+    w_cve_survey.client = FakeLLM(cve_draft, {
+        "title": cve_draft["title"],
+        "summary": cve_draft["summary"],
+        "why_it_matters": "",
+    })
+    out_cve_survey = w_cve_survey.analyze(cve_survey)
+    assert out_cve_survey["category"] == "security"
+    assert out_cve_survey["tags"] == ["security"]
+
+    # Survey-titled post describing an un-CVE'd DNS/IP exposure keeps category="security".
+    leak_survey = item(
+        kind="feed",
+        authority="official",
+        product="tor-browser",
+        url="https://blog.torproject.org/tor-browser-survey-results-dns/",
+        title="Tor Browser survey results",
+        content="Tor Browser sends DNS requests outside Tor, exposing users' IP addresses.",
+        labels=[],
+    )
+    leak_draft = analysis(
+        title="Tor Browser survey results note DNS IP-address exposure",
+        summary="Tor Browser sends DNS requests outside Tor, exposing users' IP addresses.",
+        why_it_matters="Users' IP addresses can be exposed outside Tor.",
+        category="security",
+        tags=["security"],
+        products=["tor-browser"],
+        confidence="confirmed",
+        evidence=["Tor Browser sends DNS requests outside Tor, exposing users' IP addresses."],
+    )
+    w_leak_survey = Analyzer(cfg)
+    w_leak_survey.client = FakeLLM(leak_draft)
+    out_leak = w_leak_survey.analyze(leak_survey)
+    assert out_leak["category"] == "security"
+    assert out_leak["tags"] == ["security"]
+
+    # Default Analyzer(cfg) with editorial_polish=False & metadata_impact_pass=False still normalizes non-vuln surveys.
+    w_default_survey = Analyzer(cfg)
+    w_default_survey.client = FakeLLM(survey_draft)
+    out_default_survey = w_default_survey.analyze(survey_browser)
+    assert out_default_survey["category"] == "feature"
+    assert out_default_survey["tags"] == ["feature"]
+
+    # Survey stating "expose users' preferences" (not IP/identity/keys) is still treated as non-vulnerability survey.
+    prefs_survey = item(
+        kind="feed",
+        authority="official",
+        product="tor-browser",
+        url="https://blog.torproject.org/tor-browser-survey-preferences/",
+        title="Tor Browser survey results",
+        content="The survey results expose users' preferences for Tor Browser features.",
+        labels=[],
+    )
+    prefs_draft = analysis(
+        title="Tor Browser survey results summarize user preferences",
+        summary="The survey results expose users' preferences for Tor Browser features.",
+        why_it_matters="",
+        category="security",
+        tags=["security"],
+        products=["tor-browser"],
+        confidence="confirmed",
+        evidence=["The survey results expose users' preferences for Tor Browser features."],
+    )
+    w_prefs = Analyzer(cfg)
+    w_prefs.client = FakeLLM(prefs_draft)
+    out_prefs = w_prefs.analyze(prefs_survey)
+    assert out_prefs["category"] == "feature"
+    assert out_prefs["tags"] == ["feature"]

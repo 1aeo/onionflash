@@ -352,7 +352,12 @@ _META_LINK_CTA_RE = re.compile(
     r"|\b(?:complete|fill\s+out|take|participate\s+in)\s+(?:the\s+)?survey\s+(?:via|using|at|through)\s+(?:the|this)\s+link\b"
     r"|\b(?:respond|reply|submit)\s+(?:via|using|at|through)\s+(?:the|this)\s+link\b"
     r"|\b(?:via|using|through)\s+(?:the|this)\s+link\b"
-    r"|\bdirects?\s+readers?\s+to\s+(?:read|visit|see|check|view|follow|click)\b"
+    r"|\b(?:directs?|points?|invites?|encourages?)\s+(?:readers?|users?|operators?)\s+to\s+"
+    r"(?:(?:read|visit|see|check|view|follow|click|explore)\b"
+    r"|download\s+(?:(?:the|this)\s+)?(?:[a-z0-9-]+\s+){0,4}"
+    r"(?:pdf|report|survey(?:\s+report)?|document|paper|whitepaper|findings|results?|summary|attachment|slides|ebook|brochure|link)\b)"
+    r"|\bread\s+the\s+(?:complete|full)\s+(?:[^.!?\n]{0,40}\s+)?survey\s+report\b"
+    r"|\bfor\s+(?:the\s+)?(?:complete|full)\s+findings\s*,\s*methodology\s*,?\s*and\s+recommendations\b"
     r")",
     re.IGNORECASE,
 )
@@ -362,7 +367,10 @@ _CONCRETE_IMPACT_RE = re.compile(
     r"outage\w*|unreachable|corrupt\w*|truncat\w*|exhaust\w*|deanonymiz\w*|vulnerabilit\w*|"
     r"exploit\w*|stall\w*|fail(?:s|ed|ing|ure)?|cannot\s+connect|unable\s+to|evict\w*|"
     r"degrad\w*|overload\w*|hang\w*|deadlock\w*|memory\s+exhaust\w*|"
-    r"upgrade\s+to\s+v?\d+\.\d+"
+    r"upgrade\s+to\s+v?\d+\.\d+|"
+    r"(?:download|install|upgrad(?:e|ing)|updat(?:e|ing))\s+(?:the\s+)?(?:(?:new|latest|updated)\s+)?"
+    r"(?:tor(?:\s+browser)?|arti|tails|orbot|snowflake|webtunnel|lyrebird|oniux)"
+    r"(?!\s+(?:[a-z0-9-]+\s+){0,2}(?:survey|report|results?|pdf|findings|paper|document|post|summary|methodology|slides|whitepaper|ebook|brochure|attachment)\b)"
     r")\b",
     re.IGNORECASE,
 )
@@ -405,17 +413,44 @@ _COMMIT_SHA_ALLOWED_PREFIX_RE = re.compile(
     r"(?:^|[\s(`\[@,]|\b(?:commit|revision|rev|at)\s*(?:[:=#]|\s+)?)$",
     re.IGNORECASE,
 )
+_TRACKER_PRODUCT_RE = (
+    r"(?:tor(?:[- ]browser|[- ]project|[- ]spec(?:ification)?)?|arti|tails|snowflake|"
+    r"webtunnel|lyrebird|orbot|oniux|torspec|upstream|gitlab|github)"
+)
 _TRACKER_OPENER_RE = re.compile(
     r"^(?:"
-    r"(?:an?\s+)?(?:opened\s+|open\s+|closed\s+|merged\s+|new\s+)?"
-    r"(?:(?:tor(?:\s+browser|\s+project)?|arti|tails|snowflake|webtunnel|lyrebird|orbot|oniux|torspec)\s+)?"
-    r"(?:gitlab\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)(?:\s+#?\d+)?\s+"
+    r"(?:an?\s+)?(?:opened\s+|open\s+|closed\s+|resolved\s+|merged\s+|new\s+)?"
+    rf"(?:{_TRACKER_PRODUCT_RE}\s+)?"
+    r"(?:gitlab\s+|github\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)(?:\s+#?\d+)?\s+"
     r"(?:reports?|says?|states?|notes?|describes?|requests?|proposes?|flags?|warns?|highlights?|"
-    r"details?|discusses?|asks?|suggests?|raises?|identifies?|opens?|tracks?|alleges?|claims?|announces?)\b"
-    r"|(?:an?\s+)?opened\s+(?:tor(?:\s+browser|\s+project)?|arti|tails|snowflake|webtunnel|lyrebird|orbot|oniux|torspec|gitlab)\s+"
-    r"(?:issue|ticket|merge\s+request|mr)\b"
-    r"|(?:(?:tor(?:\s+browser|\s+project)?|arti|tails|snowflake|webtunnel|lyrebird|orbot|oniux|torspec)\s+)?"
-    r"(?:gitlab\s+)?(?:issue|ticket)\s+#?\d+\s*:"
+    r"details?|discusses?|asks?|suggests?|raises?|identifies?|opens?|tracks?|alleges?|claims?|announces?|"
+    r"by\b|from\b|author(?:ed\s+by)?\b)"
+    rf"|(?:an?\s+)?(?:open|opened|closed|resolved)\s+(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:a\s+)?merged\s+{_TRACKER_PRODUCT_RE}\s+(?:gitlab\s+)?(?:change|commit|patch)\b"
+    rf"|(?:a\s+)?merged\s+(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+)?(?:merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:(?:an?\s+)?(?:open|opened|closed|resolved|merged|new)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?"
+    r"(?:gitlab\s+|github\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)"
+    r"(?:\s+#?\d+)?(?:\s+(?:opened|open|closed|resolved|merged))?\s*:"
+    rf"|(?:(?:the|an?)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?feed\s+item\s+"
+    r"(?:lists?|shows?|records?|notes?|reports?|announces?|mentions?|links?|describes?|:)"
+    r")",
+    re.IGNORECASE,
+)
+_TRACKER_SUMMARY_OPENER_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:a|an|the|this)\s+)?(?:(?:open|opened|closed|resolved|merged|new)\s+)?"
+    rf"(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+|github\s+)?"
+    r"(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)(?:\s+#?\d+)?\s+"
+    r"(?:opened\s+|closed\s+|resolved\s+|merged\s+|filed\s+|submitted\s+|created\s+)?"
+    r"(?:by|from|reports?|says?|states?|notes?|describes?|requests?|proposes?|flags?|warns?|highlights?|"
+    r"details?|discusses?|asks?|suggests?|raises?|identifies?|opens?|tracks?|alleges?|claims?|announces?|"
+    r"investigates?|addresses?)\b"
+    rf"|(?:a|an|the|this)\s+(?:open|opened|closed|resolved)\s+(?:{_TRACKER_PRODUCT_RE}\s+)?"
+    r"(?:gitlab\s+|github\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:a|an|the|this)\s+merged\s+{_TRACKER_PRODUCT_RE}\s+(?:gitlab\s+|github\s+)?(?:change|commit|patch)\b"
+    rf"|(?:a|an|the|this)\s+merged\s+(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+|github\s+)?(?:merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:(?:a|an|the|this)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?feed\s+item\s+"
+    r"(?:lists?|shows?|records?|notes?|reports?|announces?|mentions?|links?|describes?)\b"
     r")",
     re.IGNORECASE,
 )
@@ -444,6 +479,16 @@ def has_tracker_opener(title: str) -> bool:
         return False
     stripped = title.strip()
     return bool(stripped) and bool(_TRACKER_OPENER_RE.match(stripped))
+
+
+def has_tracker_summary_opener(summary: str) -> bool:
+    """Return whether `summary` opens with boilerplate tracker or feed-item phrasing."""
+    if not isinstance(summary, str):
+        return False
+    stripped = summary.strip()
+    return bool(stripped) and (
+        bool(_TRACKER_SUMMARY_OPENER_RE.match(stripped)) or bool(_TRACKER_OPENER_RE.match(stripped))
+    )
 
 
 def _source_item_unquoted_text(source: dict) -> str:
