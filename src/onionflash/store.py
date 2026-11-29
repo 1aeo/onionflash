@@ -481,6 +481,14 @@ def _updated_closed_at(old: dict, item: dict) -> str | None:
     return None
 
 
+def _source_state_key(source: dict) -> str:
+    """Return the persisted `source_state.url` identity key, scoped by `hackerone_team` when configured."""
+    url = source["url"]
+    if source.get("kind") == "hackerone" and isinstance(team := source.get("hackerone_team"), str) and team:
+        return f"{url}#team={team}"
+    return url
+
+
 class Store:
     """SQLite state store for sources, queued items, analyses and published stories."""
 
@@ -609,11 +617,12 @@ class Store:
 
     def source(self, source: dict) -> dict:
         """Load or initialize persistent polling state for a configured source."""
+        state_key = _source_state_key(source)
         row = self.db.execute("SELECT * FROM source_state WHERE id=?", (source["id"],)).fetchone()
-        if row and row["url"] == source["url"]:
+        if row and row["url"] == state_key:
             return dict(row)
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO source_state(id,url) VALUES(?,?)", (source["id"], source["url"]))
+            self.db.execute("INSERT OR REPLACE INTO source_state(id,url) VALUES(?,?)", (source["id"], state_key))
         return dict(self.db.execute("SELECT * FROM source_state WHERE id=?", (source["id"],)).fetchone())
 
     def source_success(self, source: dict, result: dict, observed: str, *, schedule_from: str | None = None) -> None:
@@ -1204,8 +1213,9 @@ class Store:
         for source in sources:
             if not source["enabled"]:
                 continue
+            state_key = _source_state_key(source)
             row = self.db.execute("SELECT url,last_success,error FROM source_state WHERE id=?", (source["id"],)).fetchone()
-            state = dict(row) if row and row["url"] == source["url"] else {"last_success": None, "error": None}
+            state = dict(row) if row and row["url"] == state_key else {"last_success": None, "error": None}
             stale = not state["last_success"] or after(stale_seconds, state["last_success"]) < observed
             result.append({
                 "id": source["id"],

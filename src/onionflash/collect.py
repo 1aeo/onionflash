@@ -5,6 +5,7 @@ from __future__ import annotations
 import calendar
 from collections.abc import Iterable
 import copy
+import json
 import re
 from datetime import datetime, timedelta
 from html import unescape
@@ -15,7 +16,7 @@ import feedparser
 
 from .transport import FetchError, HttpClient
 from .util import (
-    LIST_ARCHIVE_HOST, UTC, after, canonical_url, effective_authority, format_utc,
+    LIST_ARCHIVE_HOST, UTC, after, canonical_json, canonical_url, effective_authority, format_utc,
     github_release_repo_and_tag, is_prerelease_version, is_valid_domain, is_valid_gitlab_user,
     parse_utc, plain_text, safe_canonical_url, timestamp,
 )
@@ -1061,6 +1062,28 @@ def _valid_hackerone_report_url(raw_url: object) -> str | None:
     return canon
 
 
+def _hackerone_resume_state(raw_wm: object, team: str) -> tuple[str, str, int] | None:
+    """Parse an in-progress HackerOne scan cursor `(cutoff, head_watermark, offset)` when team matches."""
+    if not isinstance(raw_wm, str) or not raw_wm.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(raw_wm)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or parsed.get("team") != team:
+        return None
+    cutoff = timestamp(parsed.get("cutoff"), "")
+    head_wm = timestamp(parsed.get("head_watermark"), "")
+    offset = parsed.get("offset")
+    if not cutoff or not head_wm or type(offset) is not int or offset < 0:
+        return None
+    return cutoff, head_wm, offset
+
+
+def _encode_hackerone_cursor(team: str, cutoff: str, head_watermark: str, offset: int) -> str:
+    return canonical_json({"team": team, "cutoff": cutoff, "head_watermark": head_watermark, "offset": offset})
+
+
 def _hackerone(
     client: HttpClient,
     source: dict,
@@ -1082,8 +1105,14 @@ def _hackerone(
     max_items = max(1, int(source.get("max_items") or settings.get("max_items_per_source", 250)))
     lookback_cutoff = after(-lookback_days * 86400, started)
     raw_wm = state.get("watermark")
-    wm_stamp = timestamp(raw_wm, "") if isinstance(raw_wm, str) and raw_wm else ""
-    cutoff = max(lookback_cutoff, wm_stamp) if wm_stamp else lookback_cutoff
+    resumed = _hackerone_resume_state(raw_wm, team)
+    if resumed is not None:
+        cutoff, head_watermark, start_offset = resumed
+    else:
+        wm_stamp = timestamp(raw_wm, "") if isinstance(raw_wm, str) and raw_wm else ""
+        cutoff = max(lookback_cutoff, wm_stamp) if wm_stamp else lookback_cutoff
+        head_watermark = after(-overlap_seconds, started)
+        start_offset = 0
     target_url = request_url or url
     items: list[dict] = []
     item_source = (
@@ -1091,9 +1120,10 @@ def _hackerone(
         if source.get("authority") in {None, "", "community", "development"}
         else source
     )
+    offset = start_offset
 
-    for page_idx in range(max_pages):
-        offset = page_idx * _HACKERONE_PAGE_SIZE
+    for _page_idx in range(max_pages):
+        resume_on_error = _encode_hackerone_cursor(team, cutoff, head_watermark, offset) if offset > start_offset else None
         payload = {
             "operationName": "HacktivitySearchQuery",
             "variables": {
@@ -1112,19 +1142,21 @@ def _hackerone(
                 json_body=payload,
             ).json()
         except FetchError as exc:
-            raise CollectionError(str(exc), items, None) from exc
+            raise CollectionError(str(exc), items, resume_on_error) from exc
         if not isinstance(body, dict):
-            raise CollectionError("HackerOne returned an unexpected response", items, None)
+            raise CollectionError("HackerOne returned an unexpected response", items, resume_on_error)
         if body.get("errors"):
-            raise CollectionError("HackerOne GraphQL returned errors", items, None)
+            raise CollectionError("HackerOne GraphQL returned errors", items, resume_on_error)
         data = body.get("data")
         search = data.get("search") if isinstance(data, dict) else None
         if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
-            raise CollectionError("HackerOne returned an unexpected response", items, None)
+            raise CollectionError("HackerOne returned an unexpected response", items, resume_on_error)
         nodes = search["nodes"]
         total_count = search.get("total_count")
         reached_cutoff = False
-        for node in nodes:
+        consumed = 0
+        for idx, node in enumerate(nodes):
+            consumed = idx + 1
             if not isinstance(node, dict):
                 continue
             if "disclosed" in node and node.get("disclosed") is not True:
@@ -1186,14 +1218,18 @@ def _hackerone(
                 items.append(item)
                 if len(items) >= max_items:
                     break
-        if (
-            len(items) >= max_items
-            or reached_cutoff
-            or len(nodes) < _HACKERONE_PAGE_SIZE
-            or (isinstance(total_count, int) and offset + len(nodes) >= total_count)
-        ):
+        offset += consumed
+        exhausted = (
+            reached_cutoff
+            or (consumed == len(nodes) and len(nodes) < _HACKERONE_PAGE_SIZE)
+            or (isinstance(total_count, int) and offset >= total_count)
+        )
+        if exhausted:
+            return {"items": items, "url": url, "watermark": head_watermark}
+        if len(items) >= max_items:
             break
-    return {"items": items, "url": url, "watermark": after(-overlap_seconds, started)}
+    resume_cursor = _encode_hackerone_cursor(team, cutoff, head_watermark, offset)
+    raise CollectionError("HackerOne scan catching up", items, resume_cursor, catching_up=True)
 
 
 def collect_source(

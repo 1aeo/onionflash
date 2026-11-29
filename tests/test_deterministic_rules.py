@@ -1817,11 +1817,25 @@ def test_official_psa_standing_and_hackerone_kind_downstream_compatibility(tmp_p
     non_psa = {**psa, "title": "[tor-relays] Relay bandwidth observations"}
     psa_reply = {**psa, "title": "[tor-relays] Re: [PSA] Tor Relay Operators: Upgrade to 0.4.9.17"}
     psa_prefix_reply = {**psa, "title": "Re: [tor-relays] [PSA] Upgrade"}
+    psa_aw_reply = {**psa, "title": "[tor-relays] Aw: [PSA] Upgrade"}
+    psa_sv_reply = {**psa, "title": "[tor-relays] Sv: [PSA] Upgrade"}
+    psa_numbered_reply = {**psa, "title": "[tor-relays] Re[2]: [PSA] Upgrade"}
     psa_inner_reply = {**psa, "title": "[PSA] Re: Upgrade"}
     psa_trusted = {**psa, "authority": "trusted-operator", "sender_domain": "1aeo.com"}
     psa_other_domain = {**psa, "sender_domain": "example.org"}
     psa_issue = {**psa, "kind": "gitlab_issue"}
-    for non_qual in (non_psa, psa_reply, psa_prefix_reply, psa_inner_reply, psa_trusted, psa_other_domain, psa_issue):
+    for non_qual in (
+        non_psa,
+        psa_reply,
+        psa_prefix_reply,
+        psa_aw_reply,
+        psa_sv_reply,
+        psa_numbered_reply,
+        psa_inner_reply,
+        psa_trusted,
+        psa_other_domain,
+        psa_issue,
+    ):
         assert is_official_psa_announcement(non_qual) is False
         assert should_confirm_official_feed(non_qual) is False
         assert "confirmed" not in llm.label_limits([non_qual])["confidence"]

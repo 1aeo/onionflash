@@ -1092,7 +1092,6 @@ def is_official_release_announcement(item: dict) -> bool:
 
 
 _PSA_TAG_RE = re.compile(r"\[PSA\]", re.I)
-_PSA_REPLY_RE = re.compile(r"(?:^|\])\s*re:", re.I)
 
 
 def is_official_psa_announcement(item: dict) -> bool:
@@ -1105,7 +1104,8 @@ def is_official_psa_announcement(item: dict) -> bool:
     ):
         return False
     title = str(item.get("title") or "")
-    return bool(_PSA_TAG_RE.search(title) and not _PSA_REPLY_RE.search(title))
+    _, is_reply = _strip_subject_prefixes(title)
+    return bool(_PSA_TAG_RE.search(title) and not is_reply)
 
 
 def is_torproject_new_thread(item: dict) -> bool:
