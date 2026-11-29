@@ -824,13 +824,13 @@ _NEGATED_TROVE_PREFIX_RE = re.compile(
 )
 _NEGATED_TROVE_INNER_RE = re.compile(
     r"(?:"
-    r"\bwithout\s+(?:allowing|enabling|causing|triggering|leading\s+to|resulting\s+in|executing|"
+    r"\bwithout\s+(?:allowing|enabling|causing|inducing|triggering|leading\s+to|resulting\s+in|executing|"
     r"(?:any\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*))"
     r"|\b(?:cannot|can't|unable\s+to|never|impossible)\b[^.!?\n]{0,30}"
-    r"\b(?:allow|enable|cause|trigger|execute|crash\w*|dos|panic\w*|exploit\w*|rce|arbitrary\s+code)"
-    r"|\b(?:not|no|\w+n't)\b\s+(?:allow(?:s|ing)?|enabl(?:e|es|ing)|caus(?:e|es|ing)|trigger(?:s|ing)?|execut(?:e|es|ing)|possible|"
+    r"\b(?:allow|enable|cause|induce|trigger|execute|crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code)"
+    r"|\b(?:not|no|\w+n't)\b\s+(?:allow(?:s|ing)?|enabl(?:e|es|ing)|caus(?:e|es|ing)|induc(?:e|es|ing)|trigger(?:s|ing)?|execut(?:e|es|ing)|possible|"
     r"(?:an?\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*))"
-    r"|\b(?:neither|nor)\b[^.!?\n]{0,30}\b(?:crash\w*|dos|panic\w*|rce|arbitrary\s+code)"
+    r"|\b(?:neither|nor)\b[^.!?\n]{0,30}\b(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)"
     r")",
     re.IGNORECASE,
 )

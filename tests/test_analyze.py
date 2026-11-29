@@ -2916,9 +2916,22 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         labels=["Security"],
     )
     assert normalize_priority(
-        analysis(title="TROVE-2026-035: Unauthenticated attackers can crash Tor relays", priority="normal"),
+        analysis(title="TROVE-2026-035: Relay crash via malformed cell", priority="normal"),
         unauth_no_creds_trove,
     ) == "high"
+
+    neg_unauth_dos_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42306",
+        title="TROVE-2026-036: Minor relay validation note",
+        content="Severity: low. Unauthenticated attackers cannot induce denial-of-service.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-036: Minor relay validation note", priority="normal"),
+        neg_unauth_dos_trove,
+    ) == "normal"
 
     # An unqualified draft headline ("Tor relays crash") must not override experimental-only
     # or test-only restrictions in the summary and grounded source.
