@@ -2693,3 +2693,29 @@ def test_headline_limits_software_fallback_summary_opener_guard_and_survey_categ
     out_default_survey = w_default_survey.analyze(survey_browser)
     assert out_default_survey["category"] == "feature"
     assert out_default_survey["tags"] == ["feature"]
+
+    # Survey stating "expose users' preferences" (not IP/identity/keys) is still treated as non-vulnerability survey.
+    prefs_survey = item(
+        kind="feed",
+        authority="official",
+        product="tor-browser",
+        url="https://blog.torproject.org/tor-browser-survey-preferences/",
+        title="Tor Browser survey results",
+        content="The survey results expose users' preferences for Tor Browser features.",
+        labels=[],
+    )
+    prefs_draft = analysis(
+        title="Tor Browser survey results summarize user preferences",
+        summary="The survey results expose users' preferences for Tor Browser features.",
+        why_it_matters="",
+        category="security",
+        tags=["security"],
+        products=["tor-browser"],
+        confidence="confirmed",
+        evidence=["The survey results expose users' preferences for Tor Browser features."],
+    )
+    w_prefs = Analyzer(cfg)
+    w_prefs.client = FakeLLM(prefs_draft)
+    out_prefs = w_prefs.analyze(prefs_survey)
+    assert out_prefs["category"] == "feature"
+    assert out_prefs["tags"] == ["feature"]

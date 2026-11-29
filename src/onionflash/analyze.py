@@ -956,7 +956,7 @@ _SURVEY_VULN_SIGNAL_RE = re.compile(
     r"auth(?:entication|orization)?[- ]bypass\w*|privilege\s+escalation|"
     r"hijack\w*|spoof\w*|tamper\w*|"
     r"(?:data|dns|ip|traffic|identity|memory|credential|key)?\s*leak(?:s|ed|ing|age)?|"
-    r"expos(?:e|es|ed|ing)\s+(?:[a-z0-9_'’-]+\s+){0,4}(?:ip(?:\s+address(?:es)?)?|identit\w*|traffic|location|keys?|credentials?|metadata|users?)|"
+    r"expos(?:e|es|ed|ing)\s+(?:[a-z0-9_'’-]+\s+){0,4}(?:ip(?:\s+address(?:es)?)?|identit\w*|traffic|location|keys?|credentials?|metadata)|"
     r"security\s+(?:bug|flaw|issue|defect|exposure|risk|incident|advisory|regression)|"
     r"(?:dns|traffic)\s+requests?\s+outside\s+tor"
     r")\b"

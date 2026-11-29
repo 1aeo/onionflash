@@ -354,8 +354,8 @@ _META_LINK_CTA_RE = re.compile(
     r"|\b(?:via|using|through)\s+(?:the|this)\s+link\b"
     r"|\b(?:directs?|points?|invites?|encourages?)\s+(?:readers?|users?|operators?)\s+to\s+"
     r"(?:(?:read|visit|see|check|view|follow|click|explore)\b"
-    r"|download\s+(?:(?:the|this)\s+)?(?:[a-z0-9-]+\s+){0,3}"
-    r"(?:pdf|report|survey(?:\s+report)?|document|paper|whitepaper|findings|results|summary|attachment|slides|ebook|brochure|link)\b)"
+    r"|download\s+(?:(?:the|this)\s+)?(?:[a-z0-9-]+\s+){0,4}"
+    r"(?:pdf|report|survey(?:\s+report)?|document|paper|whitepaper|findings|results?|summary|attachment|slides|ebook|brochure|link)\b)"
     r"|\bread\s+the\s+(?:complete|full)\s+(?:[^.!?\n]{0,40}\s+)?survey\s+report\b"
     r"|\bfor\s+(?:the\s+)?(?:complete|full)\s+findings\s*,\s*methodology\s*,?\s*and\s+recommendations\b"
     r")",
@@ -370,6 +370,7 @@ _CONCRETE_IMPACT_RE = re.compile(
     r"upgrade\s+to\s+v?\d+\.\d+|"
     r"(?:download|install|upgrad(?:e|ing)|updat(?:e|ing))\s+(?:the\s+)?(?:(?:new|latest|updated)\s+)?"
     r"(?:tor(?:\s+browser)?|arti|tails|orbot|snowflake|webtunnel|lyrebird|oniux)"
+    r"(?!\s+(?:[a-z0-9-]+\s+){0,2}(?:survey|report|results?|pdf|findings|paper|document|post|summary|methodology|slides|whitepaper|ebook|brochure|attachment)\b)"
     r")\b",
     re.IGNORECASE,
 )

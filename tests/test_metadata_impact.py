@@ -37,6 +37,8 @@ from onionflash.util import is_dirauth_category_story, should_confirm_official_f
         ("The article points readers to explore the findings.", "filler_impact"),
         ("The post invites readers to download the PDF.", "filler_impact"),
         ("The announcement encourages readers to download the full survey report.", "filler_impact"),
+        ("The announcement encourages users to download Tor Browser survey results via the link.", "filler_impact"),
+        ("The announcement encourages users to download Tor Browser survey results.", "filler_impact"),
         ("The summary encourages readers to visit the project page.", "filler_impact"),
         ("Readers can read the complete 2026 survey report online.", "filler_impact"),
         ("See the post for full findings, methodology, and recommendations.", "filler_impact"),
