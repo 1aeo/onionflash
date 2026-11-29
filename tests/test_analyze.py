@@ -2963,6 +2963,58 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         released_exp_only,
     ) == "normal"
 
+    # Negated default-build impact claims keep experimental failures capped, whereas affirmative default impact stays uncapped.
+    for negated_default in (
+        "No default builds are affected; crash occurs only with experimental mode enabled.",
+        "Experimental mode crash: default builds are not affected.",
+        "This experimental feature crash does not affect default builds.",
+    ):
+        assert normalize_priority(
+            analysis(title="Experimental feature crash report", priority="critical"),
+            item(kind="issue", title="Experimental crash", content=negated_default, labels=[]),
+        ) == "normal"
+
+    assert normalize_priority(
+        analysis(title="Tor bug affects default builds and experimental mode", priority="critical"),
+        item(
+            kind="issue",
+            title="Relay crash in default and experimental mode",
+            content="Default builds are affected alongside experimental mode.",
+            labels=[],
+        ),
+    ) == "critical"
+
+    # Experimental-only reproduction of a production crash stays capped, whereas non-restricted reproduction stays uncapped.
+    assert normalize_priority(
+        analysis(title="Tor experimental mode crash reproduction", priority="critical"),
+        item(
+            kind="issue",
+            title="Reproduced crash in experimental mode",
+            content="Maintainers reproduced the production crash only with the non-default experimental mode enabled. Default builds are unaffected.",
+            labels=[],
+        ),
+    ) == "normal"
+    assert normalize_priority(
+        analysis(title="Tor unit test reproduces production crash", priority="critical"),
+        item(
+            kind="issue",
+            title="Unit test reproduces production crash",
+            content="A unit test reproduces the production crash.",
+            labels=[],
+        ),
+    ) == "critical"
+
+    # Explicit default-setting runtime failure remains uncapped even when experimental mode is also mentioned.
+    assert normalize_priority(
+        analysis(title="Tor clients crash with default settings", priority="critical"),
+        item(
+            kind="issue",
+            title="Tor clients crash with default settings",
+            content="Tor clients crash with default settings. The experimental mode is also affected.",
+            labels=[],
+        ),
+    ) == "critical"
+
     # 4. Analyzer applies normalize_priority across default and metadata/polish paths.
     cfg = copy.deepcopy(DEFAULTS)
     cfg["llm"].update(base_url="https://llm.example/v1")

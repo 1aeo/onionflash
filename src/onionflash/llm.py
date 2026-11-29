@@ -691,9 +691,19 @@ _NON_DEFAULT_EXPERIMENTAL_RE = re.compile(
 _SEVERE_GLOBAL_IMPACT_RE = re.compile(
     r"\b(?:"
     r"actively\s+exploited|active\s+attacks?|in\s+the\s+wild|"
-    r"network[- ]wide\s+outage|directory[- ]authority\s+key\s+compromise|"
-    r"default\s+(?:builds?|configs?|configurations?)\s+(?:are\s+)?affected"
+    r"network[- ]wide\s+outage|directory[- ]authority\s+key\s+compromise"
     r")\b",
+    re.IGNORECASE,
+)
+_DEFAULT_BUILDS_AFFECTED_RE = re.compile(
+    r"\b(?:"
+    r"default\s+(?:builds?|configs?|configurations?|settings?)\s+(?:are\s+|remain\s+)?affected"
+    r"|affect(?:s|ed|ing)?\s+default\s+(?:builds?|configs?|configurations?|settings?)"
+    r")\b",
+    re.IGNORECASE,
+)
+_NEGATED_DEFAULT_IMPACT_PREFIX_RE = re.compile(
+    r"(?:\b(?:no|not|without|never|neither|nor|none|zero)\b|\b\w+n't)\s*$",
     re.IGNORECASE,
 )
 _REPRODUCED_PROD_CRASH_RE = re.compile(
@@ -750,26 +760,30 @@ def _has_positive_security_release_signal(text: str) -> bool:
     return False
 
 
-def _has_default_production_impact(text: str) -> bool:
-    """Return whether `text` states production/released impact not scoped to tests or non-default experimental mode."""
-    if _SEVERE_GLOBAL_IMPACT_RE.search(text) or _REPRODUCED_PROD_CRASH_RE.search(text):
-        return True
-    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
-        sent = sentence.strip()
-        if not sent or _TEST_MENTION_RE.search(sent) or _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
-            continue
-        if _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(sent):
+def _has_positive_default_builds_affected(sentence: str) -> bool:
+    """Return whether `sentence` affirmatively states default builds/configs are affected."""
+    for match in _DEFAULT_BUILDS_AFFECTED_RE.finditer(sentence):
+        clause_prefix = re.split(r"[;,]|\bbut\b", sentence[: match.start()], flags=re.IGNORECASE)[-1]
+        if not _NEGATED_DEFAULT_IMPACT_PREFIX_RE.search(clause_prefix):
             return True
     return False
 
 
-def _has_non_test_runtime_failure(text: str) -> bool:
-    """Return whether `text` states a production/default or non-test runtime crash/failure outside test/experimental sentences."""
-    if _SEVERE_GLOBAL_IMPACT_RE.search(text) or _REPRODUCED_PROD_CRASH_RE.search(text):
+def _has_default_production_impact(text: str) -> bool:
+    """Return whether `text` states production/default-setting impact not scoped to tests or non-default experimental mode."""
+    if _SEVERE_GLOBAL_IMPACT_RE.search(text):
         return True
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
         sent = sentence.strip()
-        if not sent or _TEST_MENTION_RE.search(sent) or _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
+        if not sent:
+            continue
+        if _has_positive_default_builds_affected(sent):
+            return True
+        if _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
+            continue
+        if _REPRODUCED_PROD_CRASH_RE.search(sent):
+            return True
+        if _TEST_MENTION_RE.search(sent):
             continue
         if _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(sent) or _RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE.search(sent):
             return True
@@ -812,7 +826,6 @@ def normalize_priority(draft: dict, source: dict) -> str:
     combined = f"{draft_text}\n{source_text}".strip()
 
     has_default_prod_impact = _has_default_production_impact(combined)
-    has_non_test_runtime = _has_non_test_runtime_failure(combined)
     is_official_sec_release = any(
         (is_official_release_announcement(src) or src.get("mandatory_news_rule") == "release_announcement")
         and src.get("authority") == "official"
@@ -838,7 +851,7 @@ def normalize_priority(draft: dict, source: dict) -> str:
         for src in sources
     )
 
-    is_test_only = bool(_TEST_ONLY_FAILURE_RE.search(combined)) and not has_non_test_runtime and not (
+    is_test_only = bool(_TEST_ONLY_FAILURE_RE.search(combined)) and not has_default_prod_impact and not (
         is_official_sec_release or is_qualifying_trove or is_official_sec_psa
     )
     is_non_default_exp = bool(_NON_DEFAULT_EXPERIMENTAL_RE.search(combined)) and not has_default_prod_impact and not (
