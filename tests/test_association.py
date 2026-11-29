@@ -1624,3 +1624,67 @@ def test_cross_repo_cve_trove_and_dirauth_incident_related_and_routing(context):
     assert review_gate._can_route(
         prep_moria["candidate"], prep_moria, verdict("approve", same_story=moria_old_ip["id"]), moria_old_ip["id"],
     ) is False
+
+
+def test_dirauth_auth_list_excludes_address_and_key_edits_in_auth_dirs_inc(context):
+    """Emit `auth_list` only for authority additions/retirements, never for address or key edits to `auth_dirs.inc`."""
+    cfg, store = context
+    now_at = "2026-11-10T12:00:00Z"
+
+    assert candidate.dirauth_topics("Remove maatuska obsolete IPv6 address from auth_dirs.inc") == {"address"}
+    assert candidate.dirauth_topics("Remove maatuska old signing key from auth_dirs.inc") == {"key"}
+    assert candidate.dirauth_topics("Retire maatuska from auth_dirs.inc") == {"auth_list"}
+    assert candidate.dirauth_topics("Remove maatuska from default authority list") == {"auth_list"}
+
+    addr_story = seed_source_story(
+        store,
+        item(
+            product="tor",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42999",
+            title="Remove maatuska obsolete IPv6 address from auth_dirs.inc",
+            content="Removes maatuska obsolete IPv6 address from auth_dirs.inc.",
+            published_at="2026-11-08T00:00:00Z",
+            updated_at="2026-11-08T00:00:00Z",
+        ),
+        draft=analysis(
+            title="Remove maatuska obsolete IPv6 address from auth_dirs.inc",
+            summary="Removes maatuska obsolete IPv6 address from auth_dirs.inc.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["Removes maatuska obsolete IPv6 address from auth_dirs.inc."],
+        ),
+        at="2026-11-08T00:00:00Z",
+    )
+
+    retire_item = item(
+        product="arti",
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/2999",
+        title="Retire maatuska from default directory authority list",
+        content="Retires maatuska from Arti default directory authority list.",
+        published_at=now_at,
+        updated_at=now_at,
+    )
+    retire_row = pending(store, retire_item, now_at)
+    rel = dict(candidate.related(store.db, retire_row, retire_item))
+    assert rel.get(addr_story["id"]) == "shared authority"
+    assert candidate.shared_dirauth_event(
+        candidate._item_search_text(retire_item),
+        addr_story["title"] + "\n" + addr_story["summary"],
+        item=retire_item,
+        target=addr_story,
+    ) is None
+
+    prep_retire = store.prepare_candidate(
+        retire_row,
+        analysis(
+            title="Retire maatuska from default directory authority list",
+            summary="Retires maatuska from Arti default directory authority list.",
+            why_it_matters="",
+            products=["arti"],
+            evidence=["Retires maatuska from Arti default directory authority list."],
+        ),
+        now_at,
+    )
+    assert review_gate._can_route(
+        prep_retire["candidate"], prep_retire, verdict("approve", same_story=addr_story["id"]), addr_story["id"],
+    ) is False

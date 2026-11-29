@@ -1574,7 +1574,8 @@ def test_graphql_issue_lifecycle_sync_transitions_and_prioritizes_developing_sto
     saved_closed = json.loads(queued["payload"])
     assert saved_closed["upstream_state"] == "closed"
     assert saved_closed["closed_at"] == t_close
-    assert saved_closed["updated_at"] == t_close
+    assert saved_closed["lifecycle_observed_at"] == t_close
+    assert saved_closed["updated_at"] == DATE
 
     # Same closed state/closedAt on next poll is a no-op (no duplicate re-queue).
     t_next = "2026-11-10T12:01:00Z"
@@ -1591,8 +1592,9 @@ def test_graphql_issue_lifecycle_sync_transitions_and_prioritizes_developing_sto
     assert resolved_story["state"] == "resolved" and resolved_story["updates"][-1]["at"] == t_close
     assert [c["story_id"] for c in store.refresh_candidates(limit=5)] == [story_id]
 
-    # 3) Reopening a closed issue via GraphQL transitions upstream_state back to opened and clears closed_at.
-    t_reopen = "2026-11-11T09:00:00Z"
+    # 3) Reopening a closed issue at 09:05 does not overwrite updated_at, so a 09:00 REST description edit is retained.
+    t_edit = "2026-11-11T09:00:00Z"
+    t_reopen = "2026-11-11T09:05:00Z"
     monkeypatch.setattr(comments, "now_iso", lambda: t_reopen)
     reopen_resp = gql_notes_response([], as_dict=True)
     reopen_resp["data"]["project"]["issue"].update(state="opened", closedAt=None)
@@ -1602,7 +1604,45 @@ def test_graphql_issue_lifecycle_sync_transitions_and_prioritizes_developing_sto
     reopened_payload = json.loads(reopened_row["payload"])
     assert reopened_payload["upstream_state"] == "opened"
     assert "closed_at" not in reopened_payload
-    assert reopened_payload["updated_at"] == t_reopen
+    assert reopened_payload["lifecycle_observed_at"] == t_reopen
+    assert reopened_payload["updated_at"] == DATE
+
+    rest_reopened = _issue(
+        title="Investigating relay descriptor stall",
+        content="Edited 09:00 description: stall reproduced with updated guard descriptor parser.",
+        upstream_state="opened",
+        published_at=DATE,
+        updated_at=t_edit,
+    )
+    merged_rest = merge_cached_comments(store, rest_reopened, issue_source(), "2026-11-11T09:06:00Z")
+    assert store.ingest(merged_rest, "2026-11-11T09:06:00Z") is True
+    after_rest = json.loads(store.pending(1, "2026-11-11T09:06:00Z")[0]["payload"])
+    assert after_rest["content"] == rest_reopened["content"]
+    assert after_rest["updated_at"] == t_edit
+
+    # Similarly, a close observed without closedAt at 09:05 keeps updated_at so a 09:00 REST description edit is retained.
+    t_close_edit = "2026-11-11T10:00:00Z"
+    t_close_check = "2026-11-11T10:05:00Z"
+    monkeypatch.setattr(comments, "now_iso", lambda: t_close_check)
+    close_nots_resp = gql_notes_response([], as_dict=True)
+    close_nots_resp["data"]["project"]["issue"].update(state="closed", closedAt=None)
+    assert enrich_with_client(cfg, store, FakeClient([Response(200, json.dumps(close_nots_resp).encode(), {}, ENDPOINT)]), t_close_check)["changed"] == 1
+    closed_nots_payload = json.loads(store.pending(1, t_close_check)[0]["payload"])
+    assert closed_nots_payload["lifecycle_observed_at"] == t_close_check
+    assert closed_nots_payload["updated_at"] == t_edit
+    rest_closed_edit = _issue(
+        title="Investigating relay descriptor stall",
+        content="Edited 10:00 closing description: patch verified on canary relays.",
+        upstream_state="closed",
+        closed_at=t_close_edit,
+        published_at=DATE,
+        updated_at=t_close_edit,
+    )
+    assert store.ingest(merge_cached_comments(store, rest_closed_edit, issue_source(), "2026-11-11T10:06:00Z"), "2026-11-11T10:06:00Z") is True
+    after_close_rest = json.loads(store.pending(1, "2026-11-11T10:06:00Z")[0]["payload"])
+    assert after_close_rest["content"] == rest_closed_edit["content"]
+    assert after_close_rest["closed_at"] == t_close_edit
+    assert after_close_rest["updated_at"] == t_close_edit
 
     # 4) _candidates prioritizes published developing stories ahead of fixed stories without clobbering rotation_cursor.
     _limits(monkeypatch, MAX_ISSUES_PER_RUN=2, MAX_ISSUES_PER_SOURCE=2, INTERVAL_SECONDS=30)

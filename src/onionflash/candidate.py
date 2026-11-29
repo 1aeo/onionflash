@@ -14,7 +14,7 @@ from .comments import analysis_context, budget_unchanged_note_ids, note_key, pri
 from .llm import is_quoted_list_post, strip_unreleased_tag, unquoted_mail_text, unquoted_text
 from .schema import SEMANTIC_FIELDS, UPDATE_FIELDS
 from .util import (
-    DIRAUTH_NICKNAME_RE, _PRODUCT_NAMES, _RELEASE_MENTION, _url_host, after, cve_ids, digest,
+    DIRAUTH_NICKNAMES, DIRAUTH_NICKNAME_RE, _PRODUCT_NAMES, _RELEASE_MENTION, _url_host, after, cve_ids, digest,
     duplicate_issue_refs, gitlab_refs, gitlab_url_variants, is_github_prerelease_item,
     is_literal_tag_stub_story, is_protected_duplicate_issue, item_cluster, item_identity,
     item_pt_family, normalize_evidence, plain_text, release_mentions, safe_canonical_url,
@@ -662,8 +662,15 @@ _DIRAUTH_LIST_TARGET_RE = re.compile(
     r"\b(?:auth_dirs\.inc|(?:dirauth|directory\s+authorit\w*|default\s+authorit\w*|authority)\s+list|default\s+(?:directory\s+)?authorit\w*)\b",
     re.I,
 )
-_DIRAUTH_LIST_ACTION_RE = re.compile(
-    r"\b(?:add(?:s|ed|ing)?(?!\s+(?:ip|ipv[46]|address|orport|dirport)\b)|remov\w*|retir\w*|drop(?:s|ped|ping)?|decommission\w*)\b",
+_DIRAUTH_NON_MEMBER_NOUN = (
+    r"(?:ip\b|ipv[46]\b|address(?:es)?\b|(?:or|dir)?ports?\b|ports?\b|keys?\b|v3ident\b|cert(?:ificate)?s?\b)"
+)
+_DIRAUTH_LIST_MEMBERSHIP_RE = re.compile(
+    rf"\b(?:add(?:s|ed|ing)?|remov(?:e|es|ed|ing)|retir(?:e|es|ed|ing)|drop(?:s|ped|ping)?|decommission\w*)\s+"
+    rf"(?:the\s+)?(?:(?:new|old|retired|former|compromised|untrusted|directory|bridge|tor)\s+){{0,3}}"
+    rf"(?:(?:{'|'.join(DIRAUTH_NICKNAMES)})(?!'s\b)(?!\s+(?:[a-z0-9_-]+\s+){{0,2}}{_DIRAUTH_NON_MEMBER_NOUN})"
+    rf"|(?:(?:directory|bridge)\s+)?authorit(?:y|ies)(?!'s\b)(?!\s+(?:[a-z0-9_-]+\s+){{0,3}}{_DIRAUTH_NON_MEMBER_NOUN})"
+    rf"|dirauths?(?!'s\b)(?!\s+(?:[a-z0-9_-]+\s+){{0,2}}{_DIRAUTH_NON_MEMBER_NOUN}))",
     re.I,
 )
 
@@ -681,7 +688,7 @@ def dirauth_topics(text: str) -> set[str]:
         topics.add("address")
     if _DIRAUTH_KEY_TOPIC_RE.search(text):
         topics.add("key")
-    if _DIRAUTH_LIST_TARGET_RE.search(text) and _DIRAUTH_LIST_ACTION_RE.search(text):
+    if _DIRAUTH_LIST_TARGET_RE.search(text) and _DIRAUTH_LIST_MEMBERSHIP_RE.search(text):
         topics.add("auth_list")
     return topics
 
@@ -1230,7 +1237,11 @@ def prepare(
                 *(note_edits.get(nid, max(fallback_edit_at, c["published_at"]))
                   if (nid := note_key(c["id"].removeprefix(item["id"] + ":"))) in changed_ids else c["published_at"]
                   for c in comments),
-                *([item["updated_at"]] if state_changed else []),
+                *([d for d in (
+                    item["updated_at"],
+                    item.get("closed_at") if item.get("upstream_state") == "closed" else None,
+                    item.get("lifecycle_observed_at"),
+                ) if isinstance(d, str) and d] if state_changed else []),
             ]
             if not dates and changed_ids and not body_changed:
                 dates = [note_edits.get(nid, fallback_edit_at) for nid in changed_ids]

@@ -1068,14 +1068,14 @@ def _compose(
                 result["closed_at"] = closed_at
             else:
                 result.pop("closed_at", None)
-            result["updated_at"] = max(result.get("updated_at") or "", closed_at or checked)
+            result["lifecycle_observed_at"] = closed_at or checked
         elif closed_at and closed_at != result.get("closed_at"):
             result["closed_at"] = closed_at
-            result["updated_at"] = max(result.get("updated_at") or "", closed_at)
+            result["lifecycle_observed_at"] = closed_at
     elif fetched_state == "opened" and result.get("upstream_state") == "closed":
         result["upstream_state"] = "opened"
         result.pop("closed_at", None)
-        result["updated_at"] = max(result.get("updated_at") or "", checked)
+        result["lifecycle_observed_at"] = checked
     if result.get("authority") == "development":
         result["authority"] = effective_authority(result, dirauth_users, tor_core_users)
     elif (
