@@ -499,7 +499,8 @@ _CODE_FILE_EXTENSIONS = frozenset({
     "dylib", "dll", "exe",
 })
 _NON_HANDLE_HEAD_WORDS = frozenset({
-    "tor", "arti", "snowflake", "orbot", "tails", "webtunnel", "oniux", "ooni", "onionoo",
+    "tor", "arti", "snowflake", "orbot", "tails", "webtunnel", "lyrebird", "obfs4", "obfs4proxy",
+    "meek", "conjure", "shadow", "stem", "nyx", "oniux", "ooni", "ooniprobe", "onionoo",
     "torspec", "openssl", "libressl", "boringssl", "wolfssl", "mbedtls", "gnutls", "rustls",
     "nss", "firefox", "gecko", "chromium", "webkit", "noscript", "nginx", "apache", "haproxy",
     "unbound", "caddy", "envoy", "linux", "openbsd", "windows", "android", "macos", "freebsd",
@@ -810,6 +811,33 @@ _TROVE_HIGH_OR_UNAUTH_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_NEGATED_TROVE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"non-\s*$"
+    r"|(?:\b(?:no|not(?:\s+an?)?|without|zero|none|lacks?|neither|nor|never|cannot|can't)\b|\b\w+n't)"
+    r"(?:\s+(?:allow(?:s|ing)?|enabl(?:e|es|ing)|caus(?:e|es|ing)|trigger(?:s|ing)?|lead\s+to|result\s+in|execut(?:e|es|ing)|yield(?:s|ing)?|permit(?:s|ting)?|possib\w+|known|confirmed|observed|vulnerable\s+to))?"
+    r"(?:\s+(?:an?|the|any|known|practical|direct|remote|further|other|additional)){0,3}\s*$"
+    r"|\b(?:no|not|without|neither|never|cannot|can't|\w+n't)\b[^.!?\n;,]{0,50}\b(?:or|nor)\s+"
+    r"(?:allow(?:s|ing)?|enabl(?:e|es|ing)|caus(?:e|es|ing)|trigger(?:s|ing)?|execut(?:e|es|ing)|(?:an?|the)\s+)?$"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATED_TROVE_INNER_RE = re.compile(
+    r"\b(?:no|not|never|neither|nor|cannot|can't|unable\s+to|without|impossible)\b|\b\w+n't\b",
+    re.IGNORECASE,
+)
+
+
+def _has_positive_trove_high_signal(text: str) -> bool:
+    """Return whether `text` contains an un-negated high/critical severity, unauthenticated DoS/crash, or RCE cue."""
+    for match in _TROVE_HIGH_OR_UNAUTH_RE.finditer(text):
+        if _NEGATED_TROVE_INNER_RE.search(match.group(0)):
+            continue
+        window = text[max(0, match.start() - 60) : match.start()]
+        clause_prefix = re.split(r"[.!?\n;,]|\bbut\b", window, flags=re.IGNORECASE)[-1]
+        if not _NEGATED_TROVE_PREFIX_RE.search(clause_prefix):
+            return True
+    return False
 _OFFICIAL_PSA_CUE_RE = re.compile(
     r"\[psa\]|\bpsa\b|\bemergency\b|\bsecurity\s+(?:psa|notice|advisory|alert|bulletin|warning)\b",
     re.IGNORECASE,
@@ -834,10 +862,15 @@ def normalize_priority(draft: dict, source: dict) -> str:
         for k in ("title", "summary", "why_it_matters")
         if isinstance(draft, dict) and draft.get(k)
     )
+    draft_body_text = "\n".join(
+        str(draft.get(k) or "")
+        for k in ("summary", "why_it_matters")
+        if isinstance(draft, dict) and draft.get(k)
+    )
     source_text = _unquoted_source_text(source) if isinstance(source, dict) else ""
     combined = f"{draft_text}\n{source_text}".strip()
 
-    has_default_prod_impact = _has_default_production_impact(combined)
+    has_default_prod_impact = _has_default_production_impact(source_text or draft_body_text)
     is_official_sec_release = any(
         (is_official_release_announcement(src) or src.get("mandatory_news_rule") == "release_announcement")
         and src.get("authority") == "official"
@@ -848,7 +881,7 @@ def normalize_priority(draft: dict, source: dict) -> str:
         (is_trove_item(src) or (src.get("mandatory_news_rule") == "trove" and src.get("authority") != "community"))
         and (
             bool(folded_labels(src) & {"severity::high", "severity::critical", "high", "critical"})
-            or bool(_TROVE_HIGH_OR_UNAUTH_RE.search(f"{_source_item_unquoted_text(src)}\n{draft_text}"))
+            or _has_positive_trove_high_signal(f"{_source_item_unquoted_text(src)}\n{draft_text}")
         )
         for src in sources
     )

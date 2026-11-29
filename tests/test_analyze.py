@@ -2874,6 +2874,68 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
     )
     assert normalize_priority(analysis(title="TROVE-2026-032: Minor log sanitization issue", priority="normal"), low_trove) == "normal"
 
+    # Negated RCE/code-execution wording on low-severity TROVE items must not elevate to high.
+    for negated_rce in (
+        "Low severity bug. This issue does not allow remote code execution.",
+        "Low severity parser bug with no RCE impact.",
+        "Low severity flaw; this is not an RCE vulnerability.",
+        "Unauthenticated users cannot execute arbitrary code; local log leakage only.",
+    ):
+        negated_trove = item(
+            kind="gitlab_issue",
+            authority="tor-core",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42303",
+            title="TROVE-2026-033: Minor parsing flaw",
+            content=negated_rce,
+            labels=["Security", "Severity::low"],
+        )
+        assert normalize_priority(
+            analysis(title="TROVE-2026-033: Minor parsing flaw", summary=negated_rce, priority="normal"),
+            negated_trove,
+        ) == "normal"
+
+    pos_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42304",
+        title="TROVE-2026-034: Relay parsing flaw",
+        content="This issue allows remote code execution in deployed relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-034: Tor relay flaw enables RCE", priority="normal"),
+        pos_rce_trove,
+    ) == "high"
+
+    # An unqualified draft headline ("Tor relays crash") must not override experimental-only
+    # or test-only restrictions in the summary and grounded source.
+    assert normalize_priority(
+        analysis(
+            title="Tor relays crash",
+            summary="Relays crash only when the non-default experimental mode is enabled.",
+            priority="high",
+        ),
+        item(
+            kind="issue",
+            title="Experimental mode relay crash",
+            content="Relays crash only when the non-default experimental mode is enabled. Default builds are unaffected.",
+            labels=[],
+        ),
+    ) == "normal"
+    assert normalize_priority(
+        analysis(
+            title="Tor relays crash",
+            summary="The chutney test suite crashes during CI runs.",
+            priority="high",
+        ),
+        item(
+            kind="issue",
+            title="CI chutney test failure",
+            content="Relays crash only during chutney test runs in CI.",
+            labels=[],
+        ),
+    ) == "normal"
+
     cve_with_test = item(
         kind="feed",
         authority="official",
@@ -3200,6 +3262,14 @@ def test_redundant_impact_detection_and_headline_craft_hygiene(monkeypatch):
         "Orbot 17.9.9-BETA-2 fixes split-tunnel leak on Android",
         "Tails 7.0 fixes network isolation bug",
         "WebTunnel nginx websocket handshake stalls",
+        "Lyrebird fixes obfs4 handshake failures",
+        "Obfs4proxy updates pluggable transport config",
+        "Meek updates domain-fronting headers",
+        "Conjure handles registration retries cleanly",
+        "Shadow simulates relay bandwidth metrics",
+        "Stem parses consensus microdescriptors",
+        "Nyx displays relay circuit metrics",
+        "OONIprobe adds WebTunnel reachability check",
         "Oniux isolates Tor client processes",
         "oniux isolates Tor client processes",
         "OONI probe measures bridge reachability",
