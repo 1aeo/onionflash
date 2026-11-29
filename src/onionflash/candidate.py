@@ -665,12 +665,14 @@ _DIRAUTH_LIST_TARGET_RE = re.compile(
 _DIRAUTH_NON_MEMBER_NOUN = (
     r"(?:ip\b|ipv[46]\b|address(?:es)?\b|(?:or|dir)?ports?\b|ports?\b|keys?\b|v3ident\b|cert(?:ificate)?s?\b)"
 )
+_DIRAUTH_LIST_PREPOSITION = r"(?:after|amid|because|due|following|for|from|in|on|over|to|under|with|without)"
+_DIRAUTH_MODIFIER_WORD = rf"(?:(?!{_DIRAUTH_LIST_PREPOSITION}\b)[a-z0-9_'-]+\s+)"
 _DIRAUTH_LIST_MEMBERSHIP_RE = re.compile(
     rf"\b(?:add(?:s|ed|ing)?|remov(?:e|es|ed|ing)|retir(?:e|es|ed|ing)|drop(?:s|ped|ping)?|decommission\w*)\s+"
     rf"(?:the\s+)?(?:(?:new|old|retired|former|compromised|untrusted|directory|bridge|tor)\s+){{0,3}}"
-    rf"(?:(?:{'|'.join(DIRAUTH_NICKNAMES)})(?!'s\b)(?!\s+(?:[a-z0-9_-]+\s+){{0,2}}{_DIRAUTH_NON_MEMBER_NOUN})"
-    rf"|(?:(?:directory|bridge)\s+)?authorit(?:y|ies)(?!'s\b)(?!\s+(?:[a-z0-9_-]+\s+){{0,3}}{_DIRAUTH_NON_MEMBER_NOUN})"
-    rf"|dirauths?(?!'s\b)(?!\s+(?:[a-z0-9_-]+\s+){{0,2}}{_DIRAUTH_NON_MEMBER_NOUN}))",
+    rf"(?:(?:{'|'.join(DIRAUTH_NICKNAMES)})(?!'s\b)(?!\s+{_DIRAUTH_MODIFIER_WORD}{{0,2}}{_DIRAUTH_NON_MEMBER_NOUN})"
+    rf"|(?:(?:directory|bridge)\s+)?authorit(?:y|ies)(?!'s\b)(?!\s+{_DIRAUTH_MODIFIER_WORD}{{0,3}}{_DIRAUTH_NON_MEMBER_NOUN})"
+    rf"|dirauths?(?!'s\b)(?!\s+{_DIRAUTH_MODIFIER_WORD}{{0,2}}{_DIRAUTH_NON_MEMBER_NOUN}))",
     re.I,
 )
 

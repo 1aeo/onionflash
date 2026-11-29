@@ -1118,6 +1118,14 @@ def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=N
     if not current:
         return item
     seeded_item = {**item, **({"dirauth_notes": old["dirauth_notes"]} if "dirauth_notes" in old else {})}
+    if (
+        isinstance(old.get("lifecycle_observed_at"), str)
+        and old["lifecycle_observed_at"]
+        and old.get("upstream_state") == item.get("upstream_state")
+    ):
+        seeded_item["lifecycle_observed_at"] = old["lifecycle_observed_at"]
+    else:
+        seeded_item.pop("lifecycle_observed_at", None)
     return _compose(
         seeded_item,
         old["public_comments"],

@@ -1615,10 +1615,23 @@ def test_graphql_issue_lifecycle_sync_transitions_and_prioritizes_developing_sto
         updated_at=t_edit,
     )
     merged_rest = merge_cached_comments(store, rest_reopened, issue_source(), "2026-11-11T09:06:00Z")
+    assert merged_rest["lifecycle_observed_at"] == t_reopen
     assert store.ingest(merged_rest, "2026-11-11T09:06:00Z") is True
     after_rest = json.loads(store.pending(1, "2026-11-11T09:06:00Z")[0]["payload"])
     assert after_rest["content"] == rest_reopened["content"]
     assert after_rest["updated_at"] == t_edit
+    assert after_rest["lifecycle_observed_at"] == t_reopen
+
+    # When REST reports a different upstream_state, merge_cached_comments drops stale lifecycle_observed_at.
+    rest_state_diff = _issue(
+        title="Investigating relay descriptor stall",
+        content="Issue closed via REST.",
+        upstream_state="closed",
+        closed_at="2026-11-11T09:10:00Z",
+        published_at=DATE,
+        updated_at="2026-11-11T09:10:00Z",
+    )
+    assert "lifecycle_observed_at" not in merge_cached_comments(store, rest_state_diff, issue_source(), "2026-11-11T09:11:00Z")
 
     # Similarly, a close observed without closedAt at 09:05 keeps updated_at so a 09:00 REST description edit is retained.
     t_close_edit = "2026-11-11T10:00:00Z"

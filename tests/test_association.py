@@ -1634,6 +1634,7 @@ def test_dirauth_auth_list_excludes_address_and_key_edits_in_auth_dirs_inc(conte
     assert candidate.dirauth_topics("Remove maatuska obsolete IPv6 address from auth_dirs.inc") == {"address"}
     assert candidate.dirauth_topics("Remove maatuska old signing key from auth_dirs.inc") == {"key"}
     assert candidate.dirauth_topics("Retire maatuska from auth_dirs.inc") == {"auth_list"}
+    assert candidate.dirauth_topics("Retire maatuska after key compromise (auth_dirs.inc)") == {"key", "auth_list"}
     assert candidate.dirauth_topics("Remove maatuska from default authority list") == {"auth_list"}
 
     addr_story = seed_source_story(
