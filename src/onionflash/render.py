@@ -23,7 +23,7 @@ from .schema import (
     STORY_ID_RE,
     UPDATE_CHARS,
 )
-from .util import format_utc as _iso, parse_utc as _date, safe_canonical_url, software_from_sources
+from .util import format_utc as _iso, infer_story_products, parse_utc as _date, safe_canonical_url
 
 ASSET_FILES = {"style.css": "text/css; charset=utf-8", "mark.svg": "image/svg+xml"}
 ATOM_NS = "http://www.w3.org/2005/Atom"
@@ -136,11 +136,16 @@ def prepare_story(story: dict, *, editorial: dict | None = None, allow_empty_sou
     tags = list(dict.fromkeys(tag for tag in [category, *story.get("tags", [])] if isinstance(tag, str) and tag in CATEGORIES))
     published = _date(story.get("published_at"))
     updated = max(published, _date(story.get("updated_at")))
-    explicit_products = list(dict.fromkeys(product for product in story.get("products", []) if isinstance(product, str) and product in PRODUCTS))
     products = (
-        explicit_products
+        list(dict.fromkeys(product for product in story.get("products", []) if isinstance(product, str) and product in PRODUCTS))
         if story.get("origin") == "network-health"
-        else list(dict.fromkeys([*explicit_products, *software_from_sources(sources)]))
+        else infer_story_products(
+            story.get("products", []),
+            sources=sources,
+            title=title,
+            summary=summary,
+            drop_network_fallback=False,
+        )
     )
     public = {
         "id": story_id, "title": title, "summary": summary,

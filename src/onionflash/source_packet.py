@@ -29,6 +29,10 @@ def source_fingerprint(item: dict) -> str:
         extra["tag_enriched"] = True
     if kind := tag_enrichment_kind(item):
         extra["tag_enrichment_kind"] = kind
+    if item.get("prerelease") is True:
+        extra["prerelease"] = True
+    if item.get("github_bare_tag") is True:
+        extra["github_bare_tag"] = True
     return digest({**{key: item.get(key) for key in BASE_SOURCE_FIELDS},
                    **{opt: item[opt] for opt in OPTIONAL_SOURCE_FIELDS if item.get(opt)},
                    **extra})
@@ -250,10 +254,14 @@ def build_packet(
             "url": canonical_url(item["url"]), "title": item["title"], "snapshot": snapshot,
             **{opt: item[opt] for opt in OPTIONAL_SOURCE_FIELDS if isinstance(item.get(opt), str) and item[opt]},
         }
-        if item.get("kind") == "tag" and item.get("tag_enriched") is True:
+        if item.get("tag_enriched") is True:
             unit["tag_enriched"] = True
             if kind := tag_enrichment_kind(item):
                 unit["tag_enrichment_kind"] = kind
+        if item.get("prerelease") is True:
+            unit["prerelease"] = True
+        if item.get("github_bare_tag") is True:
+            unit["github_bare_tag"] = True
         if rule is not None:
             unit["mandatory_news_rule"] = rule
         if item.get("closed_at"):

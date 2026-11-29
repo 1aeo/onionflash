@@ -435,10 +435,14 @@ def item_hash_fields(item: dict, *, include_sender_domain: bool = True) -> dict:
         fields["sender_domain"] = item["sender_domain"]
     if item.get("public_comments"):
         fields["public_comments"] = analysis_context(item)[1]
-    if item.get("kind") == "tag" and item.get("tag_enriched") is True:
+    if item.get("tag_enriched") is True:
         fields["tag_enriched"] = True
         if kind := tag_enrichment_kind(item):
             fields["tag_enrichment_kind"] = kind
+    if item.get("prerelease") is True:
+        fields["prerelease"] = True
+    if item.get("github_bare_tag") is True:
+        fields["github_bare_tag"] = True
     return fields
 
 
@@ -657,6 +661,82 @@ class Store:
         with self.db:
             self.db.execute(f"UPDATE source_state SET {assignments} WHERE id=?", (*fields.values(), source["id"]))
 
+    def unenriched_tag_items(self, source_id: str, since: str) -> list[dict]:
+        """Return stored `kind == 'tag'` item payloads for `source_id` updated on/after `since`, rotated by attempt count."""
+        rows = self.db.execute(
+            """SELECT CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload_blob
+               FROM items
+               WHERE source_id=?
+                 AND CASE
+                     WHEN typeof(payload)='text' AND json_valid(payload) AND json_type(payload)='object'
+                     THEN json_extract(payload, '$.kind')='tag'
+                          AND json_extract(payload, '$.tag_enriched') IS NOT 1
+                          AND json_extract(payload, '$.tag_enrich_checked') IS NOT 1
+                          AND json_type(payload, '$.updated_at')='text'
+                          AND json_extract(payload, '$.updated_at')>=?
+                     ELSE 0
+                 END
+               ORDER BY
+                 COALESCE(CAST(json_extract(payload, '$.tag_enrich_attempts') AS INTEGER), 0) ASC,
+                 COALESCE(json_extract(payload, '$.tag_enrich_last_attempt_at'), '') ASC,
+                 last_seen DESC,
+                 id""",
+            (source_id, since),
+        ).fetchall()
+        found: list[dict] = []
+        for row in rows:
+            payload = saved_object(row["payload_blob"])
+            if not isinstance(payload, dict):
+                continue
+            if (
+                payload.get("kind") == "tag"
+                and payload.get("tag_enriched") is not True
+                and payload.get("tag_enrich_checked") is not True
+                and isinstance(payload.get("updated_at"), str)
+                and payload["updated_at"] >= since
+            ):
+                found.append(payload)
+        return found
+
+    def _update_pending_tag_flags(self, item_ids: Iterable[str], updater) -> int:
+        ids = list(dict.fromkeys(iid for iid in item_ids if isinstance(iid, str) and iid))
+        if not ids:
+            return 0
+        updated = 0
+        with self.db:
+            for item_id in ids:
+                row = self.db.execute(
+                    "SELECT CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload_blob FROM items WHERE id=?",
+                    (item_id,),
+                ).fetchone()
+                payload = saved_object(row["payload_blob"]) if row is not None else None
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("kind") == "tag"
+                    and payload.get("tag_enriched") is not True
+                    and payload.get("tag_enrich_checked") is not True
+                ):
+                    marked = updater(payload)
+                    self.db.execute(
+                        "UPDATE items SET payload=? WHERE id=?",
+                        (json.dumps(marked, ensure_ascii=False), item_id),
+                    )
+                    updated += 1
+        return updated
+
+    def mark_tag_enrich_checked(self, item_ids: Iterable[str]) -> int:
+        """Mark checked unenrichable tag payloads in place without altering status or content hashes."""
+        return self._update_pending_tag_flags(item_ids, lambda payload: {**payload, "tag_enrich_checked": True})
+
+    def mark_tag_enrich_failed(self, item_ids: Iterable[str], attempted_at: str) -> int:
+        """Record a retryable failed enrichment attempt so later unenriched tags rotate ahead on future polls."""
+        def _bump(payload: dict) -> dict:
+            raw_attempts = payload.get("tag_enrich_attempts")
+            attempts = raw_attempts if isinstance(raw_attempts, int) and raw_attempts >= 0 else 0
+            return {**payload, "tag_enrich_attempts": attempts + 1, "tag_enrich_last_attempt_at": attempted_at}
+
+        return self._update_pending_tag_flags(item_ids, _bump)
+
     def ingest(
         self,
         item: dict,
@@ -668,6 +748,7 @@ class Store:
         """Store a new or updated source item and return whether it was queued."""
         item_id = digest(item_identity(item))[:24]
         item["id"] = item_id
+        gh_enrich_failed = bool(item.pop("_github_enrichment_failed", False))
         content_hash = item_hash(item)
         cluster = item_cluster(item)
         check_requested = (item.get("kind") == "gitlab_issue" and "comments_source_key" not in item
@@ -679,6 +760,14 @@ class Store:
         ).fetchone()
         if row is not None:
             old = saved_object(row["payload"])
+            if (
+                gh_enrich_failed
+                and isinstance(old, dict)
+                and (_is_compacted_saved_item(self.db, item_id, row, old) or _valid_saved_item(old))
+                and item.get("updated_at") == old.get("updated_at")
+                and (old.get("tag_enriched") is True or old.get("prerelease") is True)
+            ):
+                return False
             requested = "SELECT 1 FROM comment_cache WHERE item_id=? AND (failures>0 OR next_fetch_at<=checked_at)"
             if _is_compacted_saved_item(self.db, item_id, row, old):
                 body = item.get("source_content", item.get("content"))

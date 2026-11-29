@@ -21,7 +21,7 @@ import traceback
 
 from . import __version__, candidate as candidate_mod, decisions, doctor, editorial, refresh, registry, rejection, review, review_gate
 from .analyze import AnalysisError, Analyzer, cache_key
-from .collect import CollectionError, collect_source
+from .collect import CollectionError, collect_source, enrich_stored_gitlab_tags_with_retries
 from .comments import RUN_BUDGET_SECONDS as COMMENTS_BUDGET, enrich_comments, merge_cached_comments, status as comments_status
 from .config import enabled_consensus_sources, load_config
 from .llm import CompletionDeferred
@@ -283,7 +283,7 @@ def _classify_pending_row(
                 )
                 return "done", {"status": status_out, "cache_hit": False}
             return "skip", None
-        if item_payload.get("kind") == "tag":
+        if item_payload.get("kind") == "tag" and item_payload.get("tag_enriched") is not True:
             return ("ready", row) if execute_gates else ("skip", None)
         job, saved_draft, _saved_prepared, saved_record, same_source = review_gate._saved_job(
             store, row, run_config
@@ -881,6 +881,32 @@ def run(config: dict, store: Store) -> dict:
                     try:
                         result = collect_source(client, source, state, run_collection, observed)
                         received = record_items(source, result["items"])
+                        if (
+                            source.get("kind") == "tag"
+                            and not getattr(client, "deadline_reached", False)
+                            and (client.deadline is None or time.monotonic() < client.deadline)
+                        ):
+                            since = after(-run_collection["lookback_days"] * 86400, observed)
+                            pending_tags = store.unenriched_tag_items(source["id"], since)
+                            collected_ids = {it.get("id") for it in result["items"] if isinstance(it, dict)}
+                            to_enrich = (
+                                [it for it in pending_tags if it.get("id") not in collected_ids]
+                                if result["items"]
+                                else pending_tags
+                            )
+                            if to_enrich:
+                                try:
+                                    upgraded, checked_ids, failed_ids = enrich_stored_gitlab_tags_with_retries(
+                                        client, result.get("url") or source["url"], to_enrich, run_collection
+                                    )
+                                    if upgraded:
+                                        record_items(source, upgraded)
+                                    if checked_ids:
+                                        store.mark_tag_enrich_checked(checked_ids)
+                                    if failed_ids:
+                                        store.mark_tag_enrich_failed(failed_ids, observed)
+                                except Exception:
+                                    pass
                         report["entries_skipped"] += result.get("skipped", 0)
                         store.source_success(source, result, received, schedule_from=observed)
                         report["sources_ok"] += 1

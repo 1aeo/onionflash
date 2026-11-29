@@ -15,9 +15,10 @@ from .llm import is_quoted_list_post, strip_unreleased_tag, unquoted_mail_text, 
 from .schema import SEMANTIC_FIELDS, UPDATE_FIELDS
 from .util import (
     DIRAUTH_NICKNAME_RE, _PRODUCT_NAMES, _RELEASE_MENTION, _url_host, after, cve_ids, digest,
-    duplicate_issue_refs, gitlab_refs, gitlab_url_variants, is_protected_duplicate_issue,
-    item_cluster, item_identity, item_pt_family, normalize_evidence, plain_text, release_mentions,
-    safe_canonical_url, saved_object, story_cluster, thread_subject, trove_ids,
+    duplicate_issue_refs, gitlab_refs, gitlab_url_variants, is_github_prerelease_item,
+    is_literal_tag_stub_story, is_protected_duplicate_issue, item_cluster, item_identity,
+    item_pt_family, normalize_evidence, plain_text, release_mentions, safe_canonical_url,
+    saved_object, story_cluster, thread_subject, trove_ids,
 )
 
 
@@ -203,6 +204,8 @@ def relation(previous: dict | None, item: dict, db=None) -> str:
     if item_kind == "tag":
         if item.get("id") == writer:
             return "own"
+        if item.get("tag_enriched") is True and is_literal_tag_stub_story(previous):
+            return "upgrade"
         if previous.get("state") in {"tagged", "released"}:
             return "update" if item.get("tag_enriched") is True else "citation"
         return "update"
@@ -307,7 +310,9 @@ def own_update_input(db, row: dict, item: dict, *, existing=_UNSET) -> tuple[str
     previous = json.loads(existing["payload"])
     writer, _, _ = writer_info(previous, db)
     mode = _mode(previous, item, db)
-    if row["id"] == writer and item.get("kind") == "tag":
+    if row["id"] == writer and item.get("kind") == "tag" and not (
+        item.get("tag_enriched") is True and is_literal_tag_stub_story(previous)
+    ):
         return "skip", item
     if mode == "story":
         return "story", item
@@ -565,6 +570,8 @@ def associate(db, row: dict) -> tuple[dict | None, str | None]:
             public = saved_object(legacy["payload"].encode("utf-8") if isinstance(legacy["payload"], str) else legacy["payload"])
             if isinstance(public, dict) and story_cites_item(public, item.get("id"), item.get("url")):
                 return legacy, "source"
+        cluster = story_cluster(item)
+    elif isinstance(item, dict) and is_github_prerelease_item(item) and editorial.retired(db, cluster_key=cluster) is None:
         cluster = story_cluster(item)
     matched, how = _lookup_story(db, cluster_key=cluster)
     if matched is not None and (not release_tag or how == "alias" or tagged_or_released(matched)):
