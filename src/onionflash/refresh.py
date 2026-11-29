@@ -504,7 +504,6 @@ def refresh_story(
     try:
         refreshed_fields = refresher.synthesize(story_payload, packet)
         candidate_raw = {**copy.deepcopy(story_payload), **refreshed_fields}
-        llm_mod.normalize_priority(candidate_raw, packet)
         refreshed_public = render.prepare_story(
             candidate_raw,
             editorial=editorial.public_metadata(store.db, story_id),
@@ -642,7 +641,6 @@ def refresh_story(
         try:
             repaired_fields = refresher.repair(story_payload, refreshed_fields, synthetic_review, packet)
             repaired_raw = {**copy.deepcopy(story_payload), **repaired_fields}
-            llm_mod.normalize_priority(repaired_raw, packet)
             repaired_public = render.prepare_story(
                 repaired_raw,
                 editorial=editorial.public_metadata(store.db, story_id),
@@ -717,7 +715,6 @@ def refresh_story(
             return _record_verdict_rejection(verdict, refreshed_public)
         try:
             repaired_public = review_mod.apply_repair(refreshed_public, raw_repair, update=False)
-            llm_mod.normalize_priority(repaired_public, packet)
             checked_prose = _check_prose_invariants(
                 {k: repaired_public[k] for k in _PROSE_ONLY_FIELDS},
                 story_payload,

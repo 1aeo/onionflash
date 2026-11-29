@@ -2887,6 +2887,56 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         cve_with_test,
     ) == "high"
 
+    # Negated security release wording must not trigger the high-priority security floor.
+    for negated_content in (
+        "Tor 0.4.9.16 is now available. This release contains no security fixes.",
+        "Tor 0.4.9.16 is now available. This is not a security release; it only updates packaging.",
+        "Tor 0.4.9.16 released without security fixes, updating build scripts.",
+    ):
+        negated_rel = item(
+            kind="feed",
+            authority="official",
+            url="https://blog.torproject.org/tor-0-4-9-16/",
+            title="New Release: Tor 0.4.9.16",
+            content=negated_content,
+            labels=[],
+        )
+        assert normalize_priority(
+            analysis(title="Tor 0.4.9.16 released with packaging updates", priority="normal"),
+            negated_rel,
+        ) == "normal"
+
+    positive_rel = item(
+        kind="feed",
+        authority="official",
+        url="https://blog.torproject.org/tor-0-4-9-17/",
+        title="New Release: Tor 0.4.9.17",
+        content="Tor 0.4.9.17 is now available. This release contains security fixes for relays.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Tor 0.4.9.17 released with relay fixes", priority="normal"),
+        positive_rel,
+    ) == "high"
+
+    # Production crash that also mentions a reproducing unit test must not be capped as test-only.
+    prod_crash_with_unit_test = item(
+        kind="issue",
+        authority="official",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/issues/41150",
+        title="All released Tor relays crash on startup",
+        content="All released Tor relays crash on startup with default settings. A unit test fails with the same stack trace.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Tor relays crash on startup with default settings", priority="critical"),
+        prod_crash_with_unit_test,
+    ) == "critical"
+    assert normalize_priority(
+        analysis(title="Tor relays crash on startup with default settings", priority="high"),
+        prod_crash_with_unit_test,
+    ) == "high"
+
     # 4. Analyzer applies normalize_priority across default and metadata/polish paths.
     cfg = copy.deepcopy(DEFAULTS)
     cfg["llm"].update(base_url="https://llm.example/v1")
@@ -3081,6 +3131,12 @@ def test_redundant_impact_detection_and_headline_craft_hygiene(monkeypatch):
         "hs_address_is_valid rejects malformed v3 addresses",
         "TROVE-2026-025: Conflux LINK bug can crash relays",
         "CVE-2026-1234 client vulnerability patched",
+        "connection.rs: reject malformed relay cells",
+        "connection.rs fixes relay parsing",
+        "tortls.c fixes certificate validation",
+        "main.go updates Snowflake broker",
+        "Cargo.toml adds metric feature",
+        "README.md clarifies relay setup",
     ):
         assert has_handle_led_title(good_title) is False
 
@@ -3129,3 +3185,22 @@ def test_redundant_impact_detection_and_headline_craft_hygiene(monkeypatch):
     )
     pol_out = w_pol_handle.analyze(mr_src)
     assert pol_out["title"] == "Arti merge adds CircuitCloseGuard for circuit-close metrics"
+
+    # Single-pass analyze() (both polish and metadata_impact disabled) clears redundant why_it_matters
+    # while keeping distinct grounded why_it_matters unchanged.
+    w_single = Analyzer(cfg)
+    w_single.client = FakeLLM(
+        {
+            **draft_with_wim,
+            "why_it_matters": "Tor Browser 16.0 fixes a WebRTC IP leak affecting macOS and Windows users.",
+        }
+    )
+    single_clr = w_single.analyze(src)
+    assert single_clr["why_it_matters"] == ""
+    assert w_single.clears == 1
+
+    w_single_keep = Analyzer(cfg)
+    w_single_keep.client = FakeLLM(draft_with_wim)
+    single_keep = w_single_keep.analyze(src)
+    assert single_keep["why_it_matters"] == draft_with_wim["why_it_matters"]
+    assert w_single_keep.clears == 0

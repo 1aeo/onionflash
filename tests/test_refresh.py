@@ -972,7 +972,8 @@ def test_refresh_headline_backtick_stripping_handle_rejection_and_priority_calib
         )
         assert res_ok["title"] == allowed_title
 
-    # 3. refresh_story preserves calibrated priority floor/cap rules on the verified candidate.
+    # 3. refresh_story preserves existing stored priority unchanged across review and commit
+    # (Store.commit_story_refresh is strictly prose-only).
     with Store(tmp_path / "refresh_prio.sqlite3") as store:
         test_item = item(
             kind="gitlab_issue",
@@ -1027,4 +1028,5 @@ def test_refresh_headline_backtick_stripping_handle_rejection_and_priority_calib
 
         out = refresh.refresh_story(store, cand, _TestRefresher(), _PrioCaptureReviewer(), LATER)
         assert out["status"] == "refreshed"
-        assert seen_priorities == ["normal"]
+        assert seen_priorities == ["critical"]
+        assert store.stories()[0]["priority"] == "critical"

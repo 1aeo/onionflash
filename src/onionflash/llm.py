@@ -589,7 +589,9 @@ def has_handle_led_title(title: str) -> bool:
     if dom_match := _DOMAIN_HANDLE_HEAD_RE.match(stripped):
         domain = dom_match.group("domain").lower()
         tld = domain.rsplit(".", 1)[-1]
-        if not tld.isdigit() and re.fullmatch(r"[a-z]{2,6}", tld) and tld not in _CODE_FILE_EXTENSIONS:
+        if tld in _CODE_FILE_EXTENSIONS:
+            return False
+        if not tld.isdigit() and re.fullmatch(r"[a-z]{2,6}", tld):
             return True
     tok_match = _HANDLE_HEAD_TOKEN_RE.match(stripped)
     if tok_match is None:
@@ -692,8 +694,23 @@ _PRODUCTION_DEPLOYMENT_IMPACT_RE = re.compile(
     r"deployed\s+(?:relays?|bridges?|infrastructure|authorities?|tor\b)|"
     r"actively\s+exploited|active\s+attacks?|in\s+the\s+wild|"
     r"network[- ]wide\s+outage|directory[- ]authority\s+key\s+compromise|"
-    r"default\s+(?:builds?|configs?|configurations?)\s+(?:are\s+)?affected"
+    r"default\s+(?:builds?|configs?|configurations?)\s+(?:are\s+)?affected|"
+    r"(?:all\s+)?released\s+(?:tor(?:\s+browser)?|arti|snowflake|webtunnel|lyrebird|orbot|tails)\b"
+    r"[^.!?\n]{0,60}\b(?:crash\w*|panic\w*|dos|ddos|outage\w*|rce|vulnerabilit\w*|exploit\w*|unreachab\w*)|"
+    r"reproduc(?:e|es|ed|ing)\s+(?:the\s+)?(?:production|live|relay|client|startup|reported)\s+"
+    r"(?:crash|bug|failure|dos|issue)|"
+    r"same\s+stack\s+trace"
     r")\b",
+    re.IGNORECASE,
+)
+_RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE = re.compile(
+    r"\b(?:relays?|bridges?|authorities|dirauths?|clients?|servers?|browsers?)\s+"
+    r"(?:crash\w*|panic\w*|hang\w*|stall\w*|oom|fail\w*\s+(?:on|at)\s+startup)\b"
+    r"|(?<!not\s)(?<!non-)\bwith\s+default\s+(?:settings?|configs?|configurations?)\b",
+    re.IGNORECASE,
+)
+_TEST_MENTION_RE = re.compile(
+    r"(?:^|[\s(/`])(?:\.text|unit|tls|chutney|ci|integration|build|self)[- ]tests?\b|\btest\s+suites?\b|\btest[- ]only\b",
     re.IGNORECASE,
 )
 _SECURITY_RELEASE_SIGNAL_RE = re.compile(
@@ -703,6 +720,38 @@ _SECURITY_RELEASE_SIGNAL_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_NEGATED_SECURITY_PREFIX_RE = re.compile(
+    r"(?:"
+    r"non-\s*$"
+    r"|\b(?:no|not(?:\s+an?)?|without|zero|none|lacks?|neither|nor|never)\s+"
+    r"(?:(?:known|new|reported|outstanding|other|additional)\s+){0,2}$"
+    r"|\b(?:no|not|without|neither|never)\b[^.!?\n;,]{0,40}\b(?:or|nor)\s+$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_positive_security_release_signal(text: str) -> bool:
+    """Return whether `text` contains an un-negated security release, vulnerability, or advisory cue."""
+    for match in _SECURITY_RELEASE_SIGNAL_RE.finditer(text):
+        window = text[max(0, match.start() - 60) : match.start()]
+        clause_prefix = re.split(r"[.!?\n;,]|\bbut\b", window, flags=re.IGNORECASE)[-1]
+        if not _NEGATED_SECURITY_PREFIX_RE.search(clause_prefix):
+            return True
+    return False
+
+
+def _has_non_test_runtime_failure(text: str) -> bool:
+    """Return whether `text` states a production/default or non-test runtime crash/failure outside test/experimental sentences."""
+    if _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(text):
+        return True
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        sent = sentence.strip()
+        if not sent or _TEST_MENTION_RE.search(sent) or _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
+            continue
+        if _RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE.search(sent):
+            return True
+    return False
 _TROVE_HIGH_OR_UNAUTH_RE = re.compile(
     r"(?:"
     r"\b(?:severity|rated|impact|risk)\s*(?::|is|of|=)?\s*(?:high|critical)\b"
@@ -740,11 +789,12 @@ def normalize_priority(draft: dict, source: dict) -> str:
     source_text = _unquoted_source_text(source) if isinstance(source, dict) else ""
     combined = f"{draft_text}\n{source_text}".strip()
 
-    has_prod_impact = bool(_PRODUCTION_DEPLOYMENT_IMPACT_RE.search(combined))
+    has_default_prod_impact = bool(_PRODUCTION_DEPLOYMENT_IMPACT_RE.search(combined))
+    has_non_test_runtime = _has_non_test_runtime_failure(combined)
     is_official_sec_release = any(
         (is_official_release_announcement(src) or src.get("mandatory_news_rule") == "release_announcement")
         and src.get("authority") == "official"
-        and _SECURITY_RELEASE_SIGNAL_RE.search(f"{_source_item_unquoted_text(src)}\n{draft_text}")
+        and _has_positive_security_release_signal(f"{_source_item_unquoted_text(src)}\n{draft_text}")
         for src in sources
     )
     is_qualifying_trove = any(
@@ -766,10 +816,10 @@ def normalize_priority(draft: dict, source: dict) -> str:
         for src in sources
     )
 
-    is_test_only = bool(_TEST_ONLY_FAILURE_RE.search(combined)) and not has_prod_impact and not (
+    is_test_only = bool(_TEST_ONLY_FAILURE_RE.search(combined)) and not has_non_test_runtime and not (
         is_official_sec_release or is_qualifying_trove or is_official_sec_psa
     )
-    is_non_default_exp = bool(_NON_DEFAULT_EXPERIMENTAL_RE.search(combined)) and not has_prod_impact and not (
+    is_non_default_exp = bool(_NON_DEFAULT_EXPERIMENTAL_RE.search(combined)) and not has_default_prod_impact and not (
         is_official_sec_release or is_qualifying_trove or is_official_sec_psa
     )
 

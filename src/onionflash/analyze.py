@@ -1715,6 +1715,20 @@ class Analyzer(CompletionClient):
                             self.clears = int(self.clears or (result["why_it_matters"] != polish_stated.strip()))
             _normalize_non_vuln_survey_labels(result, source, schema)
             _normalize_priority_label(result, source, schema)
+            if result.get("why_it_matters"):
+                products = result.get("products") or [source.get("product", "")]
+                resolved_wim, wim_stated = self._resolve_non_redundant_impact(
+                    str(result["why_it_matters"]),
+                    "",
+                    result["summary"],
+                    source,
+                    products,
+                )
+                if resolved_wim != result["why_it_matters"]:
+                    result["why_it_matters"] = resolved_wim
+                    if wim_stated:
+                        with self._state_lock:
+                            self.clears = 1
         return result
 
 
