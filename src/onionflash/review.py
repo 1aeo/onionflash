@@ -20,7 +20,7 @@ from .util import (
     is_trove_item, normalize_evidence, strict_json,
 )
 
-REVIEW_VERSION = "onionflash-review-22"
+REVIEW_VERSION = "onionflash-review-23"
 CRITERIA = ("source_support", "actor_and_action", "status", "uncertainty_attribution",
             "scope_timing", "operational_advice", "technical_details", "news_value", "new_information")
 EDITORIAL_CRITERIA = frozenset({"news_value", "new_information"})
@@ -137,6 +137,10 @@ stronger certainty.
 Evaluate every criterion separately (no average score); any defect you plan to revise,
 hold or skip MUST fail its criterion below before verdict:
 source_support: every factual assertion is stated or faithfully paraphrased in the packet.
+Source packet metadata upstream_state="closed" on a gitlab_issue source or
+upstream_state="merged" on a gitlab_mr source directly supports stating in title, summary, or
+why_it_matters that that specific issue is closed or that merge request is merged for
+source_support (even if passage bodies only say "Done").
 Inspect EVERY source S1..Sn in packet.sources (including trailing metrics_timeline or
 changelog sources) before emitting "approve" or "skip": if the candidate omits material
 facts added in S2..Sn, FAIL source_support and return "revise" to include them (never
@@ -210,7 +214,9 @@ open checklist does not negate an explicit official release statement. Fail stat
 summary states an open issue's requested change as completed (removed, fixed, resolved) without a
 merged MR or release; conversely, fail status if summary or why_it_matters on a merged gitlab_mr
 describes the reverted or merged change as "is requested" or "proposed". Do not fail status merely
-because state is developing.
+because state is "developing", especially on multi-source stories where one issue is closed or one
+MR is merged while another packet issue remains open (upstream_state="opened") or follow-up
+operator/ecosystem steps remain pending.
 uncertainty_attribution: keep plausible/suspected/reported qualifiers in headline, body
 and why_it_matters; a community report or public comment on an official host is not
 project confirmation, and observations, outages, overload, counters or missing responses
@@ -574,7 +580,7 @@ publishes this exact update.
 SPECIALIST_PROMPTS = {
     "grounding_status": """
 SPECIALIST VERIFICATION FOCUS (grounding_status — validate all 9 criteria; focus on source_support, status, uncertainty_attribution, technical_details):
-- FIRST verify candidate.confidence, candidate.state, candidate.category, and candidate.tags against packet.sources kinds: a gitlab_issue (even closed and mentioning a release version in comments) NEVER supports introducing confidence="confirmed", state="released", category="release", or tag "release" (though in latest_update mode prior_story's already-confirmed or already-released labels may be retained unchanged); a gitlab_mr alone NEVER supports introducing state="released" or category="release". Whenever a gitlab_issue-only packet has confidence="confirmed" or state="released" or category="release" or "release" in tags, FAIL status and uncertainty_attribution and revise those labels (or hold). Treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue / gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even if passage bodies only say "Done". Fail status and source_support whenever a merged gitlab_mr (in summary or why_it_matters) describes the reverted or merged change itself as "is requested" or "proposed", OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Also fail status or uncertainty_attribution if an unconfirmed user comment is treated as confirming resolution or completed action.
+- FIRST verify candidate.confidence, candidate.state, candidate.category, and candidate.tags against packet.sources kinds: a gitlab_issue (even closed and mentioning a release version in comments) NEVER supports introducing confidence="confirmed", state="released", category="release", or tag "release" (though in latest_update mode prior_story's already-confirmed or already-released labels may be retained unchanged); a gitlab_mr alone NEVER supports introducing state="released" or category="release". Whenever a gitlab_issue-only packet has confidence="confirmed" or state="released" or category="release" or "release" in tags, FAIL status and uncertainty_attribution and revise those labels (or hold). Treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue / gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even if passage bodies only say "Done". Do not fail status merely because state is "developing", especially on multi-source stories where one issue is closed or one MR is merged while another packet issue remains open (upstream_state="opened") or follow-up operator/ecosystem steps remain pending. Fail status and source_support whenever a merged gitlab_mr (in summary or why_it_matters) describes the reverted or merged change itself as "is requested" or "proposed", OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Also fail status or uncertainty_attribution if an unconfirmed user comment is treated as confirming resolution or completed action.
 - Verify every factual claim, precondition, opt-in/experimental requirement, and maintainer narrowing or disagreement across title, summary, and why_it_matters independently (or updates[-1].text in latest_update mode): NEVER excuse missing attribution, hedges, non-default/experimental preconditions, or maintainer disputes in why_it_matters just because summary already included them. When why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact, FAIL source_support and uncertainty_attribution and revise (why_it_matters: "" or add exact preconditions and attribution) or hold. Also fail when a built-in software list is turned into operators' "intended configuration".
 - Verify technical_details and completeness: fail source_support/technical_details on ALL-CAPS shouting, nonexistent 3-part C-Tor version typos (e.g. 0.4.17), or (in standalone story mode) an incomplete why_it_matters fragment lacking terminal sentence punctuation (e.g. trailing "<= 0.4.8.x", trailing comma, or unpunctuated heading/chat).
 - Do NOT false-alarm on brief/plain supported summaries, empty why_it_matters (""), faithful attributed impacts ("The report says...", "The announcement asks..."), supported impacts repeating concrete consequences already in summary, or faithful hedged operational/mechanism consequences preserving material qualifiers and preconditions (e.g. "may experience..." with experimental features — reserve "generic recap" strictly for bland release/feature listings without an explicitly stated consequence or reader action).
@@ -652,11 +658,27 @@ class ReviewLimitReached(ReviewError):
 
 
 OUTPUT_TOKENS = 2200  # room for every criterion and a repair
+THINKING_OUTPUT_TOKENS = 8192
+THINKING_RESPONSE_BYTES = 131072
 
 
 def _llm(config: dict) -> dict:
     """The writer's endpoint and transport policy, timeout included, with the review model."""
-    return {**config["llm"], "model": config["review"]["model"] or config["llm"]["model"], "max_output_tokens": OUTPUT_TOKENS}
+    llm_cfg = config["llm"]
+    thinking = bool(llm_cfg.get("enable_thinking"))
+    max_tokens = (
+        max(int(llm_cfg.get("max_output_tokens", 0)), THINKING_OUTPUT_TOKENS)
+        if thinking
+        else OUTPUT_TOKENS
+    )
+    out = {
+        **llm_cfg,
+        "model": config["review"]["model"] or llm_cfg["model"],
+        "max_output_tokens": max_tokens,
+    }
+    if thinking:
+        out["max_response_bytes"] = max(int(llm_cfg.get("max_response_bytes", 0)), THINKING_RESPONSE_BYTES)
+    return out
 
 
 def policy_hash(config: dict) -> str:
@@ -985,6 +1007,7 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
         raise ReviewError("Review same_story is not listed in coverage")
 
     failed = set()
+    criteria_out: dict[str, dict] = {}
     for criterion, check in result["criteria"].items():
         if (not isinstance(check, dict) or set(check) != set(CHECK["properties"])
                 or check["outcome"] not in ("pass", "fail", "insufficient")):
@@ -992,9 +1015,9 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
         _text(check["reason"], CHECK["properties"]["reason"]["maxLength"])
         values = check["source_refs"]
         if (not isinstance(values, list) or len(values) > 12
-                or any(not isinstance(v, str) or v not in refs for v in values)
-                or len(set(values)) != len(values)):
+                or any(not isinstance(v, str) or v not in refs for v in values)):
             raise ReviewError("Review cites an unknown or invalid source reference")
+        criteria_out[criterion] = {**check, "source_refs": list(dict.fromkeys(values))}
         if check["outcome"] != "pass":
             failed.add(criterion)
     verdict, repair = result["verdict"], result["repair"]
@@ -1002,7 +1025,7 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
     if verdict == "approve":
         if failed:
             raise InconsistentReview()
-        if repair is not None or not result["criteria"]["source_support"]["source_refs"]:
+        if repair is not None or not criteria_out["source_support"]["source_refs"]:
             raise ReviewError("Review approval requires all criteria to pass without edits")
     elif not failed:
         proposal = None
@@ -1048,7 +1071,7 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
                 repair["why_it_matters"] = ""
     elif repair is not None:
         raise ReviewError("Only a revise verdict can propose repair")
-    return {**result, "same_story": same_story, "repair": repair}
+    return {**result, "criteria": criteria_out, "same_story": same_story, "repair": repair}
 
 
 def validate_review(result: dict, packet: dict, *, update: bool = False, coverage: dict | None = None) -> dict:
