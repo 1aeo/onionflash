@@ -13,6 +13,7 @@ from onionflash.llm import (
     AnalysisError,
     CompletionDeferred,
     has_tracker_opener,
+    has_tracker_summary_opener,
     is_incomplete_or_filler_impact,
     label_limits,
     shorten_commit_hashes,
@@ -33,6 +34,11 @@ from onionflash.util import is_dirauth_category_story, should_confirm_official_f
         ("Relay operators can respond using the link.", "filler_impact"),
         ("More details are available via the link.", "filler_impact"),
         ("The post directs readers to read the full survey report for details.", "filler_impact"),
+        ("The article points readers to explore the findings.", "filler_impact"),
+        ("The post invites readers to download the PDF.", "filler_impact"),
+        ("The summary encourages readers to visit the project page.", "filler_impact"),
+        ("Readers can read the complete 2026 survey report online.", "filler_impact"),
+        ("See the post for full findings, methodology, and recommendations.", "filler_impact"),
         # Concrete source-stated consequences must continue to pass.
         ("Clients may crash on malformed cells; see the linked advisory for details.", None),
         ("Operators can read the release notes to assess the changes.", None),
@@ -78,15 +84,57 @@ def test_shorten_commit_hashes_preserves_urls_fingerprints_and_evidence():
         ("GitLab issue reports relay startup crash", True),
         ("A Tor merge request proposes removing legacy code", True),
         ("Tor issue #41500: consensus vote serialization fails", True),
+        ("Issue asks whether relays should enforce strict TLS", True),
+        ("Issue proposes removing legacy circuit padding", True),
+        ("Issue reports startup assertion on malformed descriptor", True),
+        ("Issue by alice investigates descriptor upload stall", True),
+        ("Issue author alice flags relay memory leak", True),
+        ("Tor issue: consensus vote serialization fails", True),
+        ("Arti issue: guard selection stalls on bootstrap", True),
+        ("Tor Browser issue closed: WebRTC IP leak on macOS", True),
+        ("Orbot issue resolved: split tunnel bypass on Android", True),
+        ("Snowflake issue opened: broker offer queue backlog", True),
+        ("Open issue on consensus vote serialization", True),
+        ("Closed issue on relay startup crash", True),
+        ("Merged Tor change drops legacy circuit code", True),
+        ("Merged Arti commit fixes PoW queue overflow", True),
+        ("Merged Snowflake patch updates broker timeout", True),
+        ("Orbot feed item lists 17.9.9-BETA-2 prerelease", True),
+        ("Upstream feed item shows v2.10.1 tag", True),
+        ("Tor feed item records 0.4.9.17 release", True),
         ("Tor consensus votes over 16 MB truncated before signing", False),
         ("OpenSSL 4.x fallback reported on custom Tor builds", False),
         ("Tor Browser 16.0 fixes security vulnerabilities", False),
         ("Directory authority maatuska plans dual-stack migration", False),
+        ("Orbot 17.9.9-BETA-2 fixes split-tunnel leak on Android", False),
+        ("Snowflake broker handles closed WebRTC channels cleanly", False),
     ],
 )
 def test_has_tracker_opener(title, expected):
     """Detect boilerplate tracker openers while passing direct event-first headlines."""
     assert has_tracker_opener(title) is expected
+
+
+@pytest.mark.parametrize(
+    "summary,expected",
+    [
+        ("A GitLab issue opened by alice reports a consensus vote crash.", True),
+        ("An opened Tor Browser issue reports a WebRTC IP leak.", True),
+        ("A closed Arti issue tracked circuit build timeouts.", True),
+        ("A merged Tor MR by bob drops legacy circuit handling.", True),
+        ("The feed item lists Orbot 17.9.9-BETA-2.", True),
+        ("An upstream feed item shows v2.10.1.", True),
+        ("Tor issue reports consensus vote truncation over 16 MB.", True),
+        ("Tor 0.4.9.17 fixes a relay crash during consensus voting.", False),
+        ("The upstream Tor feed lists the tag “tor-0.4.9.17”.", False),
+        ("A Conflux bug can crash relays under malformed cells.", False),
+        ("A disclosed HackerOne report describes a descriptor parser crash.", False),
+        ("The Tor Project launched a 2026 Tor Browser user survey.", False),
+    ],
+)
+def test_has_tracker_summary_opener(summary, expected):
+    """Detect boilerplate tracker and feed-item summary openers while passing clean prose."""
+    assert has_tracker_summary_opener(summary) is expected
 
 
 def test_dirauth_category_story_extended_rules_and_negative_checks():

@@ -338,6 +338,8 @@ def test_review_prompts_cover_multisource_badge_repair_and_preverdict_check():
     assert "helper function extractions or moves" in review.SYSTEM_PROMPT
     assert "mock/dummy test" in review.SPECIALIST_PROMPTS["novelty_news"]
     assert "scaffold prep" in review.NEWS_TIEBREAK_PROMPT
+    assert "metrics-guard" in review.NEWS_TIEBREAK_PROMPT
+    assert "indirect dependency" in review.NEWS_TIEBREAK_PROMPT
     assert "inconsistent" in review.INCONSISTENT_VERDICT.lower()
     assert "tag_enriched" in review.SYSTEM_PROMPT and "tag_enriched" in review.UPDATE_SYSTEM_PROMPT
     assert "prior_story" in review.UPDATE_SYSTEM_PROMPT
