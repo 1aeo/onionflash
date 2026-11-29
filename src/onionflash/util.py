@@ -762,7 +762,7 @@ _PRERELEASE_TITLE_PHRASE_RE = re.compile(
     r"|\b(?:pre[- ]?releases?|release[- ]?candidates?)\b",
     re.I,
 )
-_GITHUB_BASE_VERSION_RE = re.compile(r"(?<![^\W_]|\.)v?(\d+(?:\.\d+)+)")
+_GITHUB_BASE_VERSION_RE = re.compile(r"(?<![^\W_]|\.)v?(\d+(?:\.\d+)+)", re.I)
 
 
 def github_release_repo_and_tag(url: object) -> tuple[str, str] | None:

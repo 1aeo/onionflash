@@ -637,7 +637,7 @@ def test_github_failed_lookup_preserves_existing_enrichment_on_unchanged_revisio
             rel_api: collect.FetchError("temporary API outage"),
         })
         second = collect._feed(fail_client, _orbot_source(), feed_url, {}, _feed_settings(), DATE)
-        assert second["items"][0].get("_github_enrichment_failed") is True
+        assert second["items"][0].get("_tag_enrichment_failed") is True
         assert st.ingest(second["items"][0], DATE) is False
 
         row = st.db.execute("SELECT payload FROM items WHERE id=?", (item_id,)).fetchone()
@@ -646,7 +646,7 @@ def test_github_failed_lookup_preserves_existing_enrichment_on_unchanged_revisio
         assert stored["prerelease"] is True
         assert stored["tag_enriched"] is True
         assert "Fixes crash on Android 15." in stored["content"]
-        assert "_github_enrichment_failed" not in stored
+        assert "_tag_enrichment_failed" not in stored
 
 
 def test_mixed_packet_prerelease_and_issue_excludes_released_and_retired_key_precedence(tmp_path):
@@ -891,3 +891,63 @@ def test_gitlab_stored_tag_failure_rotation_prevents_starvation(tmp_path):
         )
         assert [u["title"] for u in upgraded2] == ["arti-v4.0.2"]
         assert upgraded2[0]["tag_enriched"] is True
+
+
+def test_uppercase_v_prerelease_cluster_and_gitlab_tags_api_failure_preservation(tmp_path):
+    """Cluster uppercase V-prefixed prereleases identically and keep stored GitLab tag notes on tags API failures."""
+    for ver in ("V1.2.3-RC1", "V1.2.3-RC2"):
+        assert util.story_cluster({
+            "url": f"https://github.com/guardianproject/orbot-android/releases/tag/{ver}",
+            "title": ver,
+            "kind": "feed",
+            "authority": "official",
+        }) == "prerelease:github:guardianproject/orbot-android:1.2.3"
+
+    feed_url = "https://gitlab.torproject.org/tpo/core/arti/-/tags"
+    tags_api = "https://gitlab.torproject.org/api/v4/projects/tpo%2Fcore%2Farti/repository/tags?per_page=15"
+    tag_source = {
+        "id": "arti-tags",
+        "kind": "tag",
+        "product": "arti",
+        "authority": "official",
+        "url": feed_url,
+        "max_items": 10,
+    }
+    atom_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Tags</title>
+  <entry>
+    <id>tag:gitlab,2026:arti-v4.1.0</id>
+    <link rel="alternate" type="text/html" href="https://gitlab.torproject.org/tpo/core/arti/-/tags/arti-v4.1.0"/>
+    <title>arti-v4.1.0</title>
+    <updated>2026-11-12T10:00:00Z</updated>
+    <content type="text">arti-v4.1.0</content>
+  </entry>
+</feed>
+""".encode("utf-8")
+
+    with store_mod.Store(tmp_path / "gl_preserve.sqlite3") as st:
+        ok_client = _FakeRouteClient({
+            feed_url: _FakeHttpResponse(feed_url, atom_xml),
+            tags_api: _FakeHttpResponse(tags_api, json.dumps([
+                {"name": "arti-v4.1.0", "message": "Release arti 4.1.0", "release": {"description": "Fixes relay guard selection."}},
+            ]).encode("utf-8")),
+        })
+        first = collect._feed(ok_client, tag_source, feed_url, {}, _feed_settings(), DATE)
+        assert st.ingest(first["items"][0], DATE) is True
+        item_id = first["items"][0]["id"]
+
+        fail_client = _FakeRouteClient({
+            feed_url: _FakeHttpResponse(feed_url, atom_xml),
+            tags_api: collect.FetchError("temporary tags API outage", status=503, retryable=True),
+        })
+        second = collect._feed(fail_client, tag_source, feed_url, {}, _feed_settings(), DATE)
+        assert second["items"][0].get("_tag_enrichment_failed") is True
+        assert st.ingest(second["items"][0], DATE) is False
+
+        row = st.db.execute("SELECT payload FROM items WHERE id=?", (item_id,)).fetchone()
+        assert row is not None
+        stored = json.loads(row["payload"])
+        assert stored["tag_enriched"] is True
+        assert "Fixes relay guard selection." in stored["content"]
+        assert "_tag_enrichment_failed" not in stored

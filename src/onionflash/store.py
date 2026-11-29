@@ -748,7 +748,7 @@ class Store:
         """Store a new or updated source item and return whether it was queued."""
         item_id = digest(item_identity(item))[:24]
         item["id"] = item_id
-        gh_enrich_failed = bool(item.pop("_github_enrichment_failed", False))
+        tag_enrich_failed = bool(item.pop("_tag_enrichment_failed", False))
         content_hash = item_hash(item)
         cluster = item_cluster(item)
         check_requested = (item.get("kind") == "gitlab_issue" and "comments_source_key" not in item
@@ -761,7 +761,7 @@ class Store:
         if row is not None:
             old = saved_object(row["payload"])
             if (
-                gh_enrich_failed
+                tag_enrich_failed
                 and isinstance(old, dict)
                 and (_is_compacted_saved_item(self.db, item_id, row, old) or _valid_saved_item(old))
                 and item.get("updated_at") == old.get("updated_at")

@@ -400,6 +400,12 @@ def _gitlab_item_tag_ref(item: dict, project_path: str) -> str | None:
     return ref or None
 
 
+def _mark_gitlab_enrichment_failed(items: list[dict], project_path: str) -> None:
+    for item in items:
+        if _gitlab_item_tag_ref(item, project_path):
+            item["_tag_enrichment_failed"] = True
+
+
 def _enrich_gitlab_tags_with_outcomes(
     client: HttpClient,
     feed_url: str,
@@ -408,7 +414,7 @@ def _enrich_gitlab_tags_with_outcomes(
     *,
     allow_direct_tag_lookup: bool = False,
 ) -> dict[int, str]:
-    """Fail-soft enrich GitLab tag items and return per-index outcomes (`enriched` | `checked_empty`)."""
+    """Fail-soft enrich GitLab tag items and return per-index outcomes (`enriched` | `checked_empty` | `retry`)."""
     project_path = _gitlab_tags_project_path(feed_url)
     if project_path is None or not items:
         return {}
@@ -417,8 +423,10 @@ def _enrich_gitlab_tags_with_outcomes(
     try:
         tags_raw = client.request("GET", tags_api).json()
     except (FetchError, ValueError, TypeError, AttributeError):
+        _mark_gitlab_enrichment_failed(items, project_path)
         return {}
     if not isinstance(tags_raw, list) or not tags_raw:
+        _mark_gitlab_enrichment_failed(items, project_path)
         return {}
     tag_page_complete = len(tags_raw) < 15
     tags = [entry for entry in tags_raw if isinstance(entry, dict) and isinstance(entry.get("name"), str)]
@@ -439,6 +447,7 @@ def _enrich_gitlab_tags_with_outcomes(
             tag_obj = matched[1]
         else:
             if not allow_direct_tag_lookup or api_calls >= _MAX_TAG_COMPARE_CALLS:
+                item["_tag_enrichment_failed"] = True
                 continue
             direct_url = f"https://{_GITLAB_HOST}/api/v4/projects/{encoded_project}/repository/tags/{quote(tag_ref, safe='')}"
             api_calls += 1
@@ -446,9 +455,11 @@ def _enrich_gitlab_tags_with_outcomes(
                 direct_raw = client.request("GET", direct_url).json()
             except (FetchError, ValueError, TypeError, AttributeError):
                 outcomes[idx] = "retry"
+                item["_tag_enrichment_failed"] = True
                 continue
             if not isinstance(direct_raw, dict) or not isinstance(direct_raw.get("name"), str) or not direct_raw["name"]:
                 outcomes[idx] = "retry"
+                item["_tag_enrichment_failed"] = True
                 continue
             tag_idx, tag_obj = None, direct_raw
 
@@ -475,6 +486,7 @@ def _enrich_gitlab_tags_with_outcomes(
                 continue
 
         if api_calls >= _MAX_TAG_COMPARE_CALLS:
+            item["_tag_enrichment_failed"] = True
             continue
         if tag_idx is not None:
             prev_name = _preceding_tag_name(tags, tag_idx, tag_name)
@@ -485,6 +497,7 @@ def _enrich_gitlab_tags_with_outcomes(
                 outcomes[idx] = "checked_empty"
             elif tag_idx is None:
                 outcomes[idx] = "retry"
+                item["_tag_enrichment_failed"] = True
             continue
         compare_url = (
             f"https://{_GITLAB_HOST}/api/v4/projects/{encoded_project}/repository/compare"
@@ -495,13 +508,16 @@ def _enrich_gitlab_tags_with_outcomes(
             cmp_data = client.request("GET", compare_url).json()
         except (FetchError, ValueError, TypeError, AttributeError):
             outcomes[idx] = "retry"
+            item["_tag_enrichment_failed"] = True
             continue
         if not isinstance(cmp_data, dict):
             outcomes[idx] = "retry"
+            item["_tag_enrichment_failed"] = True
             continue
         commits = cmp_data.get("commits")
         if not isinstance(commits, list):
             outcomes[idx] = "retry"
+            item["_tag_enrichment_failed"] = True
             continue
         titles: list[str] = []
         seen_titles: set[str] = set()
@@ -613,7 +629,7 @@ def _mark_github_enrichment_failed(items: list[dict], owner_repo: str) -> None:
     for item in items:
         repo_and_tag = github_release_repo_and_tag(item.get("url"))
         if repo_and_tag is not None and repo_and_tag[0].lower() == target:
-            item["_github_enrichment_failed"] = True
+            item["_tag_enrichment_failed"] = True
 
 
 def _enrich_github_releases(client: HttpClient, feed_url: str, items: list[dict], settings: dict) -> None:
