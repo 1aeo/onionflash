@@ -848,8 +848,18 @@ _NEGATED_TROVE_CLAUSE_RE = re.compile(
     r"(?:(?![.!?\n;]|,\s*(?:but|yet|however|though|instead|while)\b|\b(?:but|yet|however|though|instead|while)\b).)*",
     re.IGNORECASE,
 )
-_AUTHENTICATED_ACTOR_RE = re.compile(
-    r"\b(?:authenticated|privileged|authorized|logged[- ]in|registered|admin(?:istrator)?)\b",
+_IMPACT_CUE_RE = re.compile(
+    r"\b(?:high|critical|crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)\b",
+    re.IGNORECASE,
+)
+_RIGHT_NEGATION_RE = re.compile(
+    r"^\s*(?:is|are|was|were)\s+(?:not\b|never\b|no\s+longer\b|impossible\b)|^\s*(?:cannot|can't)\s+be\s+(?:triggered|exploited|caused|induced|reproduced|executed)\b",
+    re.IGNORECASE,
+)
+_CONTRAST_AUTH_ACTOR_RE = re.compile(
+    r"^\s*(?:only\s+|an?\s+|the\s+|other\s+)?\b(?:authenticated|privileged|authorized|logged[- ]in|registered|admin(?:istrator)?)\s+"
+    r"(?:users?|attackers?|clients?|peers?|accounts?|admins?|administrators?|operators?|senders?|callers?|members?|parties|actors?)\s+"
+    r"(?:can|could|may|might|must|are\s+able\s+to|crash\w*|trigger\w*|caus\w*|execut\w*|exploit\w*)\b",
     re.IGNORECASE,
 )
 
@@ -861,14 +871,22 @@ def _has_positive_trove_high_signal(text: str) -> bool:
     scoped_text = _NEGATED_TROVE_CLAUSE_RE.sub(" ", text)
     for match in _TROVE_HIGH_OR_UNAUTH_RE.finditer(scoped_text):
         clauses = re.split(
-            r"[.!?\n;]|\b(?:but|yet|however|though|whereas|while)\b|,(?!\s*(?:like|and|or)\b)",
+            r"[.!?\n;]|\b(?:but|yet|however|though|whereas|while|even\s+for)\b|,(?!\s*(?:like|and|or)\b)",
             match.group(0),
             flags=re.IGNORECASE,
         )
-        if _NEGATED_TROVE_INNER_RE.search(clauses[-1]):
+        impact_clauses = [c for c in clauses if _IMPACT_CUE_RE.search(c)]
+        if any(_NEGATED_TROVE_INNER_RE.search(c) for c in impact_clauses):
+            continue
+        trailing = re.split(
+            r"[.!?\n;,]|\b(?:but|yet|however|though|whereas|while)\b",
+            scoped_text[match.end() : match.end() + 45],
+            flags=re.IGNORECASE,
+        )[0]
+        if _RIGHT_NEGATION_RE.match(trailing):
             continue
         if len(clauses) > 1 and any(
-            _AUTHENTICATED_ACTOR_RE.search(clause)
+            _CONTRAST_AUTH_ACTOR_RE.search(clause)
             and not re.search(r"\bunauthenticated\b", clause, re.IGNORECASE)
             for clause in clauses
         ):

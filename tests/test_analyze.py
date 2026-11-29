@@ -2985,6 +2985,32 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         auth_contrast_trove,
     ) == "normal"
 
+    neg_reverse_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42311",
+        title="TROVE-2026-041: Minor relay state note",
+        content="Severity: low. Crashes are not possible, even for unauthenticated users.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-041: Minor relay state note", priority="normal"),
+        neg_reverse_trove,
+    ) == "normal"
+
+    auth_target_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42312",
+        title="TROVE-2026-042: Authenticated relay crash via malformed cell",
+        content="Unauthenticated attackers send malformed cells, causing authenticated relays to crash.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-042: Authenticated relay crash via malformed cell", priority="normal"),
+        auth_target_trove,
+    ) == "high"
+
     # An unqualified draft headline ("Tor relays crash") must not override experimental-only
     # or test-only restrictions in the summary and grounded source.
     assert normalize_priority(
