@@ -1115,7 +1115,7 @@ def test_sse_truncated_length_is_non_retryable_and_limits_fail_closed(completion
 
 def test_streaming_json_fallback_midstream_timeout_and_identity_parity(completion_client):
     """Support plain JSON fallback responses, mid-stream SSE ReadTimeouts, and preserve policy_hash/cache_key."""
-    baseline_policy = "16dc20acb45208eafa8df32e5ac088d6b522e4ebbe6794e74c315366fe0587e7"
+    baseline_policy = "cd901ec445b17c7574e1c18f898c86173ead85a007e39e43b3df56f9d4840597"
     assert review.policy_hash(copy.deepcopy(DEFAULTS)) == baseline_policy
     cfg_pool_empty = copy.deepcopy(DEFAULTS)
     cfg_pool_empty["llm"]["pool_base_urls"] = []
@@ -1126,8 +1126,8 @@ def test_streaming_json_fallback_midstream_timeout_and_identity_parity(completio
     row = {"content_hash": "a" * 64}
     cfg_on = copy.deepcopy(DEFAULTS)
     cfg_on["llm"]["writer_reasoning"] = True
-    assert analyze.cache_key(row, DEFAULTS["llm"]) == "3853bb5eff0e885810e19f7c5b3075988505d4c1a30e73b3e39e117b145e9e4d"
-    assert analyze.cache_key(row, cfg_on["llm"]) == "63fd4e5bc6cad0bf57c8fd8c9c2e79c9fe226be67f89a9a7271eeeae41453319"
+    assert analyze.cache_key(row, DEFAULTS["llm"]) == "955e9ccd600e7b46276d8c32da4317966d6abc40b736eeb41fc18c32a74bb438"
+    assert analyze.cache_key(row, cfg_on["llm"]) == "5deacd733b6046414abeb375170c0c7903005290847c6c31dac00a2b1f4352da"
 
     json_client, _ = completion_client(lambda _req: _httpx_completion({"mode": "json"}))
     _, req1, _ = _ledger()

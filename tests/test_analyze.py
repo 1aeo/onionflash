@@ -2719,3 +2719,893 @@ def test_headline_limits_software_fallback_summary_opener_guard_and_survey_categ
     out_prefs = w_prefs.analyze(prefs_survey)
     assert out_prefs["category"] == "feature"
     assert out_prefs["tags"] == ["feature"]
+
+
+def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
+    """Calibrate priority against test-only/experimental caps and official security/TROVE/PSA floors."""
+    from onionflash.llm import normalize_priority
+    from onionflash.schema import FIELD_LIMITS
+
+    assert analyze.PROMPT_VERSION == "onionflash-27"
+    assert FIELD_LIMITS["title"] == 180
+    assert analyze.SCHEMA["properties"]["title"]["maxLength"] == 110
+    assert analyze.POLISH_SCHEMA["properties"]["title"]["maxLength"] == 110
+    for prompt in (analyze.SYSTEM_PROMPT, analyze.METADATA_IMPACT_PROMPT):
+        norm = " ".join(prompt.split())
+        assert "active network-wide outage" in norm
+        assert "official security releases" in norm
+        assert "non-default experimental" in norm
+
+    # 1. Test-only failures and non-default/experimental-only configs cap critical/high -> normal.
+    for draft_prio in ("critical", "high"):
+        openbsd_test = item(
+            kind="gitlab_issue",
+            title="OpenBSD TLS test SIGSEGV",
+            content="The OpenBSD .text TLS test fails with SIGSEGV during build checks.",
+            labels=[],
+        )
+        assert normalize_priority(
+            analysis(title="OpenBSD TLS test SIGSEGV", summary="An OpenBSD TLS test hits SIGSEGV.", priority=draft_prio),
+            openbsd_test,
+        ) == "normal"
+
+        unit_test = item(
+            kind="gitlab_issue",
+            title="Unit test crash in tor-hsservice",
+            content="A unit test crashes in tor-hsservice during cargo test.",
+            labels=[],
+        )
+        assert normalize_priority(
+            analysis(title="Arti unit test crashes in tor-hsservice", summary="A unit test crashes.", priority=draft_prio),
+            unit_test,
+        ) == "normal"
+
+        chutney_test = item(
+            kind="gitlab_issue",
+            title="Chutney test suite failure on relay exit",
+            content="Chutney test fails in CI test runner.",
+            labels=[],
+        )
+        assert normalize_priority(
+            analysis(title="Tor chutney test suite fails in CI", summary="A chutney test suite fails in CI.", priority=draft_prio),
+            chutney_test,
+        ) == "normal"
+
+        exp_only = item(
+            kind="gitlab_issue",
+            title="Experimental opt-in PoW queue crash",
+            content="With non-default __IsExperimental enabled, relays crash. Default builds are unaffected.",
+            labels=[],
+        )
+        assert normalize_priority(
+            analysis(
+                title="Tor experimental opt-in PoW queue crash",
+                summary="An experimental opt-in feature crashes when enabled.",
+                priority=draft_prio,
+            ),
+            exp_only,
+        ) == "normal"
+
+    # 2. Official security releases, qualifying TROVE advisories, and official emergency PSAs elevate normal/low -> high.
+    for low_prio in ("normal", "low"):
+        sec_release = item(
+            kind="feed",
+            authority="official",
+            url="https://lists.torproject.org/pipermail/tor-announce/2026-November/001100.html",
+            title="[tor-announce] Tor 0.4.9.17 Security Release",
+            content="Tor 0.4.9.17 is a security release fixing CVE-2026-4111.",
+            labels=[],
+        )
+        assert normalize_priority(
+            analysis(title="Tor 0.4.9.17 security release fixes CVE-2026-4111", priority=low_prio),
+            sec_release,
+        ) == "high"
+
+        trove_high = item(
+            kind="gitlab_issue",
+            authority="tor-core",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42300",
+            title="TROVE-2026-030: Unauthenticated relay crash",
+            content="An unauthenticated client can trigger a crash on released relays.",
+            labels=["Security"],
+        )
+        assert normalize_priority(
+            analysis(title="TROVE-2026-030: Unauthenticated Tor relay crash", priority=low_prio),
+            trove_high,
+        ) == "high"
+
+        trove_labeled_high = item(
+            kind="gitlab_issue",
+            authority="tor-core",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42301",
+            title="TROVE-2026-031: Descriptor parser flaw",
+            content="Affects released versions.",
+            labels=["Security", "Severity::high"],
+        )
+        assert normalize_priority(
+            analysis(title="TROVE-2026-031: Tor descriptor parser flaw", priority=low_prio),
+            trove_labeled_high,
+        ) == "high"
+
+        psa_item = item(
+            kind="feed",
+            authority="official",
+            url="https://blog.torproject.org/psa-critical-xss/",
+            title="[PSA] Emergency security advisory for CVE-2026-9001",
+            content="Emergency PSA addressing critical XSS in CVE-2026-9001.",
+            labels=[],
+        )
+        assert normalize_priority(
+            analysis(title="Tor Project issues emergency PSA for CVE-2026-9001", priority=low_prio),
+            psa_item,
+        ) == "high"
+
+    # 3. Explicitly justified critical stays critical; routine release and low-severity TROVE stay normal; CVE + regression unit test is not capped.
+    justified_critical = item(
+        kind="feed",
+        authority="official",
+        url="https://blog.torproject.org/emergency-rce/",
+        title="[PSA] Unauthenticated RCE CVE-2026-9999 actively exploited",
+        content="Unauthenticated remote code execution affecting deployed infrastructure; emergency out-of-band patch released.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Tor emergency patch addresses actively exploited CVE-2026-9999 RCE", priority="critical"),
+        justified_critical,
+    ) == "critical"
+
+    routine_release = item(
+        kind="feed",
+        authority="official",
+        url="https://blog.torproject.org/new-release-tor-0-4-9-16/",
+        title="New Release: Tor 0.4.9.16",
+        content="Tor 0.4.9.16 is now available with routine bug fixes and changelog updates.",
+        labels=[],
+    )
+    assert normalize_priority(analysis(title="Tor 0.4.9.16 released", priority="normal"), routine_release) == "normal"
+
+    low_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42302",
+        title="TROVE-2026-032: Minor log sanitization issue",
+        content="Maintainers rated this low severity with local config prerequisite.",
+        labels=["Security", "Severity::low"],
+    )
+    assert normalize_priority(analysis(title="TROVE-2026-032: Minor log sanitization issue", priority="normal"), low_trove) == "normal"
+
+    # Negated RCE/code-execution wording on low-severity TROVE items must not elevate to high.
+    for negated_rce in (
+        "Low severity bug. This issue does not allow remote code execution.",
+        "Low severity parser bug with no RCE impact.",
+        "Low severity flaw; this is not an RCE vulnerability.",
+        "Unauthenticated users cannot execute arbitrary code; local log leakage only.",
+    ):
+        negated_trove = item(
+            kind="gitlab_issue",
+            authority="tor-core",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42303",
+            title="TROVE-2026-033: Minor parsing flaw",
+            content=negated_rce,
+            labels=["Security", "Severity::low"],
+        )
+        assert normalize_priority(
+            analysis(title="TROVE-2026-033: Minor parsing flaw", summary=negated_rce, priority="normal"),
+            negated_trove,
+        ) == "normal"
+
+    pos_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42304",
+        title="TROVE-2026-034: Relay parsing flaw",
+        content="This issue allows remote code execution in deployed relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-034: Tor relay flaw enables RCE", priority="normal"),
+        pos_rce_trove,
+    ) == "high"
+
+    unauth_no_creds_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42305",
+        title="TROVE-2026-035: Relay crash via malformed cell",
+        content="Unauthenticated attackers without credentials can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-035: Relay crash via malformed cell", priority="normal"),
+        unauth_no_creds_trove,
+    ) == "high"
+
+    neg_unauth_dos_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42306",
+        title="TROVE-2026-036: Minor relay validation note",
+        content="Severity: low. Unauthenticated attackers cannot induce denial-of-service.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-036: Minor relay validation note", priority="normal"),
+        neg_unauth_dos_trove,
+    ) == "normal"
+
+    mixed_neg_pos_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42307",
+        title="TROVE-2026-037: Relay protocol state issue",
+        content="Severity: low. Unauthenticated attackers cannot induce packet reordering, but can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-037: Relay protocol state issue", priority="normal"),
+        mixed_neg_pos_trove,
+    ) == "high"
+
+    mixed_dos_neg_crash_pos_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42308",
+        title="TROVE-2026-038: Relay state bug",
+        content="Severity: low. Unauthenticated attackers cannot induce denial-of-service, but can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-038: Relay state bug", priority="normal"),
+        mixed_dos_neg_crash_pos_trove,
+    ) == "high"
+
+    neg_with_pos_unauth_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42309",
+        title="TROVE-2026-039: Relay privilege check bug",
+        content="Unauthenticated attackers do not need credentials to crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-039: Relay privilege check bug", priority="normal"),
+        neg_with_pos_unauth_trove,
+    ) == "high"
+
+    auth_contrast_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42310",
+        title="TROVE-2026-040: Authenticated relay crash",
+        content="Severity: low. Unauthenticated users cannot crash relays, but authenticated users can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-040: Authenticated relay crash", priority="normal"),
+        auth_contrast_trove,
+    ) == "normal"
+
+    unauth_and_auth_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42322",
+        title="TROVE-2026-052: Relay access-control issue",
+        content="Severity: low. Unauthenticated users can crash relays, but authenticated users can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-052: Relay access-control issue", priority="normal"),
+        unauth_and_auth_trove,
+    ) == "high"
+
+    neg_reverse_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42311",
+        title="TROVE-2026-041: Minor relay state note",
+        content="Severity: low. Crashes are not possible, even for unauthenticated users.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-041: Minor relay state note", priority="normal"),
+        neg_reverse_trove,
+    ) == "normal"
+
+    auth_target_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42312",
+        title="TROVE-2026-042: Authenticated relay crash via malformed cell",
+        content="Unauthenticated attackers send malformed cells, causing authenticated relays to crash.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-042: Authenticated relay crash via malformed cell", priority="normal"),
+        auth_target_trove,
+    ) == "high"
+
+    unblocked_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42313",
+        title="TROVE-2026-043: Sandbox bypass parser flaw",
+        content="Remote code execution is not blocked by the sandbox.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-043: Sandbox bypass parser flaw", priority="normal"),
+        unblocked_rce_trove,
+    ) == "high"
+
+    impossible_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42314",
+        title="TROVE-2026-044: Minor parser hardening note",
+        content="Severity: low. Remote code execution is not possible.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-044: Minor parser hardening note", priority="normal"),
+        impossible_rce_trove,
+    ) == "normal"
+
+    currently_impossible_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42315",
+        title="TROVE-2026-045: Defense-in-depth parser note",
+        content="Severity: low. Remote code execution is not currently possible.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-045: Defense-in-depth parser note", priority="normal"),
+        currently_impossible_rce_trove,
+    ) == "normal"
+
+    not_only_possible_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42316",
+        title="TROVE-2026-046: Parser exploitability finding",
+        content="Severity: low. Remote code execution is not only possible, but trivial.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-046: Parser exploitability finding", priority="normal"),
+        not_only_possible_rce_trove,
+    ) == "high"
+
+    not_yet_possible_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42317",
+        title="TROVE-2026-047: Hardening parser follow-up",
+        content="Severity: low. Remote code execution is not yet possible.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-047: Hardening parser follow-up", priority="normal"),
+        not_yet_possible_rce_trove,
+    ) == "normal"
+
+    adversative_yet_crash_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42318",
+        title="TROVE-2026-048: Relay packet state flaw",
+        content="Severity: low. Unauthenticated attackers cannot induce packet reordering yet can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-048: Relay packet state flaw", priority="normal"),
+        adversative_yet_crash_trove,
+    ) == "high"
+
+    adversative_yet_auth_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42319",
+        title="TROVE-2026-049: Authenticated relay crash follow-up",
+        content="Severity: low. Unauthenticated users cannot induce packet reordering yet authenticated users can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-049: Authenticated relay crash follow-up", priority="normal"),
+        adversative_yet_auth_trove,
+    ) == "normal"
+
+    crashes_not_yet_possible_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42320",
+        title="TROVE-2026-050: Relay defensive check note",
+        content="Severity: low. Crashes are not yet possible, even for unauthenticated users.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-050: Relay defensive check note", priority="normal"),
+        crashes_not_yet_possible_trove,
+    ) == "normal"
+
+    crashes_not_even_yet_possible_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42321",
+        title="TROVE-2026-051: Relay defensive hardening note",
+        content="Severity: low. Crashes are not even yet possible, even for unauthenticated users.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-051: Relay defensive hardening note", priority="normal"),
+        crashes_not_even_yet_possible_trove,
+    ) == "normal"
+
+    # An unqualified draft headline ("Tor relays crash") must not override experimental-only
+    # or test-only restrictions in the summary and grounded source.
+    assert normalize_priority(
+        analysis(
+            title="Tor relays crash",
+            summary="Relays crash only when the non-default experimental mode is enabled.",
+            priority="high",
+        ),
+        item(
+            kind="issue",
+            title="Experimental mode relay crash",
+            content="Relays crash only when the non-default experimental mode is enabled. Default builds are unaffected.",
+            labels=[],
+        ),
+    ) == "normal"
+    assert normalize_priority(
+        analysis(
+            title="Tor relays crash",
+            summary="The chutney test suite crashes during CI runs.",
+            priority="high",
+        ),
+        item(
+            kind="issue",
+            title="CI chutney test failure",
+            content="Relays crash only during chutney test runs in CI.",
+            labels=[],
+        ),
+    ) == "normal"
+
+    cve_with_test = item(
+        kind="feed",
+        authority="official",
+        url="https://lists.torproject.org/pipermail/tor-announce/2026-November/001101.html",
+        title="[tor-announce] Tor 0.4.9.18 Security Release",
+        content="Fixes CVE-2026-5555 affecting deployed relays and adds a unit test and chutney test for regression coverage.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Tor 0.4.9.18 security release fixes CVE-2026-5555", priority="high"),
+        cve_with_test,
+    ) == "high"
+
+    # Negated security release wording must not trigger the high-priority security floor.
+    for negated_content in (
+        "Tor 0.4.9.16 is now available. This release contains no security fixes.",
+        "Tor 0.4.9.16 is now available. This release does not include security fixes.",
+        "Tor 0.4.9.16 is now available. This release does not contain security fixes.",
+        "Tor 0.4.9.16 is now available. It doesn't address any known security issues.",
+        "Tor 0.4.9.16 is now available. This is not a security release; it only updates packaging.",
+        "Tor 0.4.9.16 released without security fixes, updating build scripts.",
+    ):
+        negated_rel = item(
+            kind="feed",
+            authority="official",
+            url="https://blog.torproject.org/tor-0-4-9-16/",
+            title="New Release: Tor 0.4.9.16",
+            content=negated_content,
+            labels=[],
+        )
+        assert normalize_priority(
+            analysis(title="Tor 0.4.9.16 released with packaging updates", priority="normal"),
+            negated_rel,
+        ) == "normal"
+
+    positive_rel = item(
+        kind="feed",
+        authority="official",
+        url="https://blog.torproject.org/tor-0-4-9-17/",
+        title="New Release: Tor 0.4.9.17",
+        content="Tor 0.4.9.17 is now available. This release contains security fixes for relays.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Tor 0.4.9.17 released with relay fixes", priority="normal"),
+        positive_rel,
+    ) == "high"
+
+    # Production crash that also mentions a reproducing unit test must not be capped as test-only,
+    # whereas test-only stack-trace matches and released-software experimental-only failures must stay normal.
+    prod_crash_with_unit_test = item(
+        kind="issue",
+        authority="official",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/issues/41150",
+        title="All released Tor relays crash on startup",
+        content="All released Tor relays crash on startup with default settings. A unit test fails with the same stack trace.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Tor relays crash on startup with default settings", priority="critical"),
+        prod_crash_with_unit_test,
+    ) == "critical"
+    assert normalize_priority(
+        analysis(title="Tor relays crash on startup with default settings", priority="high"),
+        prod_crash_with_unit_test,
+    ) == "high"
+
+    unit_tests_same_trace = item(
+        kind="issue",
+        title="Unit test failures in relay parser",
+        content="Two unit tests fail with the same stack trace.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Two Tor unit tests fail with the same stack trace", priority="critical"),
+        unit_tests_same_trace,
+    ) == "normal"
+
+    released_exp_only = item(
+        kind="issue",
+        title="Experimental mode crash on released Tor relays",
+        content="All released Tor relays crash when the non-default experimental mode is enabled. Default builds are unaffected.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Released Tor relays crash under experimental mode", priority="critical"),
+        released_exp_only,
+    ) == "normal"
+
+    # Negated and non-default/test-scoped default-build impact claims keep failures capped,
+    # whereas affirmative default impact stays uncapped.
+    for negated_default in (
+        "No default builds are affected; crash occurs only with experimental mode enabled.",
+        "Experimental mode crash: default builds are not affected.",
+        "This experimental feature crash does not affect default builds.",
+        "Only non-default builds are affected by this experimental mode crash.",
+        "Default builds are affected only when running unit tests. Runtime operation is unaffected.",
+    ):
+        assert normalize_priority(
+            analysis(title="Experimental or test-only crash report", priority="critical"),
+            item(kind="issue", title="Scoped crash report", content=negated_default, labels=[]),
+        ) == "normal"
+
+    assert normalize_priority(
+        analysis(title="Tor bug affects default builds and experimental mode", priority="critical"),
+        item(
+            kind="issue",
+            title="Relay crash in default and experimental mode",
+            content="Default builds are affected. Experimental mode is also affected.",
+            labels=[],
+        ),
+    ) == "critical"
+
+    assert normalize_priority(
+        analysis(title="Tor bug affects default builds and experimental mode", priority="high"),
+        item(
+            kind="issue",
+            title="Relay crash in default and experimental mode",
+            content="Default builds are affected, and experimental mode is also affected.",
+            labels=[],
+        ),
+    ) == "high"
+
+    assert normalize_priority(
+        analysis(title="Tor bug affects default builds only under experimental mode", priority="critical"),
+        item(
+            kind="issue",
+            title="Experimental-only crash clause",
+            content="Default builds are affected only when experimental mode is enabled.",
+            labels=[],
+        ),
+    ) == "normal"
+
+    # Experimental-only reproduction of a production crash stays capped, whereas non-restricted reproduction stays uncapped.
+    assert normalize_priority(
+        analysis(title="Tor experimental mode crash reproduction", priority="critical"),
+        item(
+            kind="issue",
+            title="Reproduced crash in experimental mode",
+            content="Maintainers reproduced the production crash only with the non-default experimental mode enabled. Default builds are unaffected.",
+            labels=[],
+        ),
+    ) == "normal"
+    assert normalize_priority(
+        analysis(title="Tor unit test reproduces production crash", priority="critical"),
+        item(
+            kind="issue",
+            title="Unit test reproduces production crash",
+            content="A unit test reproduces the production crash.",
+            labels=[],
+        ),
+    ) == "critical"
+
+    # Explicit default-setting runtime failure remains uncapped even when experimental mode is also mentioned.
+    assert normalize_priority(
+        analysis(title="Tor clients crash with default settings", priority="critical"),
+        item(
+            kind="issue",
+            title="Tor clients crash with default settings",
+            content="Tor clients crash with default settings. The experimental mode is also affected.",
+            labels=[],
+        ),
+    ) == "critical"
+
+    # 4. Analyzer applies normalize_priority across default and metadata/polish paths.
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["llm"].update(base_url="https://llm.example/v1")
+    monkeypatch.setenv(cfg["llm"]["api_key_env"], "test-key")
+    w_cap = Analyzer(cfg)
+    w_cap.client = FakeLLM(
+        analysis(
+            title="OpenBSD TLS test SIGSEGV",
+            summary="An OpenBSD TLS test fails with SIGSEGV.",
+            why_it_matters="",
+            category="protocol",
+            tags=["protocol"],
+            priority="critical",
+            evidence=["The OpenBSD .text TLS test fails with SIGSEGV during build checks."],
+        )
+    )
+    assert w_cap.analyze(openbsd_test)["priority"] == "normal"
+
+    w_elev = Analyzer(cfg, metadata_impact_pass=True)
+    elev_draft = analysis(
+        title="Tor 0.4.9.17 security release fixes CVE-2026-4111",
+        summary="Tor 0.4.9.17 fixes CVE-2026-4111.",
+        why_it_matters="",
+        category="security",
+        tags=["security"],
+        priority="normal",
+        confidence="confirmed",
+        state="released",
+        evidence=["Tor 0.4.9.17 is a security release fixing CVE-2026-4111."],
+    )
+    w_elev.client = FakeLLM(
+        elev_draft,
+        {
+            "category": "security",
+            "priority": "normal",
+            "confidence": "confirmed",
+            "state": "released",
+            "products": ["tor"],
+            "tags": ["security"],
+            "why_it_matters": "",
+        },
+    )
+    assert w_elev.analyze(sec_release)["priority"] == "high"
+
+
+def test_redundant_impact_detection_and_headline_craft_hygiene(monkeypatch):
+    """Detect redundant why_it_matters, strip title backticks cleanly, and reject/penalize handle-led titles."""
+    from onionflash.llm import CompletionDeferred, has_handle_led_title, is_redundant_impact, strip_title_backticks
+
+    # 1. is_redundant_impact checks near-verbatim restatements and substrings while sparing distinct impacts.
+    summary = "Tor Browser 16.0 fixes a WebRTC IP leak on macOS and Windows."
+    assert is_redundant_impact(summary, "Tor Browser 16.0 fixes a WebRTC IP leak on macOS and Windows.") is True
+    assert is_redundant_impact(
+        f"Release notes are out. {summary}",
+        "Tor Browser 16.0 fixes a WebRTC IP leak on macOS and Windows.",
+    ) is True
+    assert is_redundant_impact(
+        summary,
+        "A WebRTC IP leak on macOS and Windows was fixed in Tor Browser 16.0.",
+    ) is True
+    assert is_redundant_impact(
+        summary,
+        "Users on macOS and Windows avoid WebRTC IP leaks when upgrading to Tor Browser 16.0.",
+    ) is False
+    assert is_redundant_impact(summary, "Malicious peers could learn user IPs.") is False
+    assert is_redundant_impact(summary, "") is False
+
+    polish_norm = " ".join(analyze.POLISH_PROMPT.split())
+    mi_norm = " ".join(analyze.METADATA_IMPACT_PROMPT.split())
+    for prompt in (polish_norm, mi_norm):
+        assert "who is affected and what changes operationally or for users" in prompt
+        assert "never copy or paraphrase the same sentence already in" in prompt.lower()
+
+    # 2. metadata_impact and polish fall back to valid non-redundant impact or clear redundant impact to "".
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["llm"].update(base_url="https://llm.example/v1")
+    monkeypatch.setenv(cfg["llm"]["api_key_env"], "test-key")
+    ev = "WebRTC ICE restarts leak local IP addresses on macOS and Windows."
+    src = item(
+        kind="feed",
+        authority="official",
+        product="tor-browser",
+        url="https://blog.torproject.org/tor-browser-16-0/",
+        title="Tor Browser 16.0 released",
+        content=f"{ev} Users on macOS and Windows should upgrade.",
+        labels=[],
+    )
+    valid_wim = "MacOS and Windows users risk exposing local IP addresses unless they upgrade."
+    draft_with_wim = analysis(
+        title="Tor Browser 16.0 fixes WebRTC IP leak",
+        summary=summary,
+        why_it_matters=valid_wim,
+        category="security",
+        tags=["security"],
+        confidence="confirmed",
+        state="released",
+        products=["tor-browser"],
+        evidence=[ev],
+    )
+    w_fallback = Analyzer(cfg, metadata_impact_pass=True, editorial_polish=True)
+    w_fallback.client = FakeLLM(
+        draft_with_wim,
+        {
+            "category": "security",
+            "priority": "high",
+            "confidence": "confirmed",
+            "state": "released",
+            "products": ["tor-browser"],
+            "tags": ["security"],
+            "why_it_matters": summary,  # redundant with summary -> falls back to valid_wim
+        },
+        {
+            "title": "Tor Browser 16.0 fixes `WebRTC` IP leak",
+            "summary": "Tor Browser 16.0 fixes a `WebRTC` IP leak on macOS and Windows.",
+            "why_it_matters": "Tor Browser 16.0 fixes a WebRTC IP leak on macOS and Windows.",  # redundant -> falls back
+        },
+    )
+    out_fb = w_fallback.analyze(src)
+    assert out_fb["why_it_matters"] == valid_wim
+    assert w_fallback.clears == 0
+    # Title strips inline backticks while summary preserves them!
+    assert out_fb["title"] == "Tor Browser 16.0 fixes WebRTC IP leak"
+    assert "`WebRTC`" in out_fb["summary"]
+
+    # When draft had "", redundant MI or polish output clears to "" and increments clears.
+    draft_empty_wim = {**draft_with_wim, "why_it_matters": ""}
+    w_clear = Analyzer(cfg, editorial_polish=True)
+    w_clear.client = FakeLLM(
+        draft_empty_wim,
+        {
+            "title": "Tor Browser 16.0 fixes WebRTC IP leak",
+            "summary": summary,
+            "why_it_matters": "A WebRTC IP leak on macOS and Windows was fixed in Tor Browser 16.0.",
+        },
+    )
+    out_clr = w_clear.analyze(src)
+    assert out_clr["why_it_matters"] == ""
+    assert w_clear.clears == 1
+
+    # 3. strip_title_backticks and has_handle_led_title unit checks + Best-of-3 / polish guards.
+    assert strip_title_backticks("Arti merge adds `CircuitCloseGuard` for circuit-close metrics") == (
+        "Arti merge adds CircuitCloseGuard for circuit-close metrics"
+    )
+    assert strip_title_backticks("No backticks here") == "No backticks here"
+
+    for bad_title in (
+        "arma reports directory authority vote delay",
+        "aayankarmali's merged change fixes circuit padding",
+        "Opara reports relay descriptor parsing bug",
+        "1aeo.com reply offers BEGIN_DIR measurements",
+        "@arma flags consensus vote timeout",
+        "nickm: refactor circuit timeout helper",
+    ):
+        assert has_handle_led_title(bad_title) is True
+
+    for good_title in (
+        "Tor consensus votes over 16 MB truncated before signing",
+        "Arti merge adds CircuitCloseGuard for circuit-close metrics",
+        "Snowflake broker handles closed WebRTC channels cleanly",
+        "Orbot 17.9.9-BETA-2 fixes split-tunnel leak on Android",
+        "Tails 7.0 fixes network isolation bug",
+        "WebTunnel nginx websocket handshake stalls",
+        "Lyrebird fixes obfs4 handshake failures",
+        "Obfs4proxy updates pluggable transport config",
+        "Meek updates domain-fronting headers",
+        "Conjure handles registration retries cleanly",
+        "Shadow simulates relay bandwidth metrics",
+        "Stem parses consensus microdescriptors",
+        "Nyx displays relay circuit metrics",
+        "OONIprobe adds WebTunnel reachability check",
+        "Oniux isolates Tor client processes",
+        "oniux isolates Tor client processes",
+        "OONI probe measures bridge reachability",
+        "Onionoo adds overload timestamp field",
+        "Torspec proposal 360 updates guard selection",
+        "OpenSSL 4.x fallback reported on custom Tor builds",
+        "LibreSSL compatibility fix merged in Arti",
+        "Firefox ESR update ships in Tor Browser 16.0",
+        "Nginx reverse proxy timeout affects WebTunnel",
+        "Linux sandbox blocks syscall in Tor 0.4.9",
+        "OpenBSD TLS test SIGSEGV reported",
+        "Windows installer fails on Tor Browser 16.0",
+        "Android Orbot build drops legacy ABI",
+        "macOS build fixes hardened runtime issue",
+        "FreeBSD port updates Tor 0.4.9.16",
+        "GitLab runner image updated for Arti CI",
+        "GitHub release tag v2.15.4 observed",
+        "Merged Arti patch bounds PoW queue",
+        "Opened Tor Browser ticket investigates leak",
+        "Open relay metrics question on tor-relays",
+        "Reported Snowflake broker stall under load",
+        "Issue asks whether relays should enforce strict TLS",
+        "Proposal 361 updates circuit padding",
+        "Directory authority maatuska plans dual-stack migration",
+        "Bridge authority Serge observes vote delay",
+        "Consensus votes over 16 MB truncated",
+        "arti-relay adds descriptor cache metric",
+        "tor-netdoc: parser handles malformed certs",
+        "tor-rtcompat fixes async timer leak",
+        "hs_address_is_valid rejects malformed v3 addresses",
+        "TROVE-2026-025: Conflux LINK bug can crash relays",
+        "CVE-2026-1234 client vulnerability patched",
+        "connection.rs: reject malformed relay cells",
+        "connection.rs fixes relay parsing",
+        "tortls.c fixes certificate validation",
+        "main.go updates Snowflake broker",
+        "Cargo.toml adds metric feature",
+        "README.md clarifies relay setup",
+    ):
+        assert has_handle_led_title(good_title) is False
+
+    # Best-of-3 fallback penalizes handle-led title in favor of software+event title; polish cannot introduce handle-led title.
+    mr_src = item(
+        kind="gitlab_mr",
+        upstream_state="merged",
+        product="arti",
+        url="https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/3400",
+        title="Add `CircuitCloseGuard` for circuit-close metrics",
+        content="Merged MR adds `CircuitCloseGuard` for circuit-close metrics.",
+        labels=[],
+    )
+    cand_handle = analysis(
+        title="aayankarmali's merged change adds `CircuitCloseGuard`",
+        summary="Merged MR adds `CircuitCloseGuard` for circuit-close metrics.",
+        why_it_matters="",
+        products=["arti"],
+        state="merged",
+        confidence="confirmed",
+        evidence=["Merged MR adds `CircuitCloseGuard` for circuit-close metrics."],
+    )
+    cand_clean = analysis(
+        title="Arti merge adds `CircuitCloseGuard` for circuit-close metrics",
+        summary="Merged MR adds `CircuitCloseGuard` for circuit-close metrics.",
+        why_it_matters="",
+        products=["arti"],
+        state="merged",
+        confidence="confirmed",
+        evidence=["Merged MR adds `CircuitCloseGuard` for circuit-close metrics."],
+    )
+    w_bo = Analyzer(cfg, best_of=2, editorial_polish=False, metadata_impact_pass=False)
+    w_bo.client = FakeLLM(cand_handle, cand_clean, CompletionDeferred("selector timeout"))
+    bo_out = w_bo.analyze(mr_src)
+    assert bo_out["title"] == "Arti merge adds CircuitCloseGuard for circuit-close metrics"
+    assert "`CircuitCloseGuard`" in bo_out["summary"]
+
+    w_pol_handle = Analyzer(cfg, editorial_polish=True)
+    w_pol_handle.client = FakeLLM(
+        cand_clean,
+        {
+            "title": "Opara reports Arti CircuitCloseGuard merge",
+            "summary": cand_clean["summary"],
+            "why_it_matters": "",
+        },
+    )
+    pol_out = w_pol_handle.analyze(mr_src)
+    assert pol_out["title"] == "Arti merge adds CircuitCloseGuard for circuit-close metrics"
+
+    # Single-pass analyze() (both polish and metadata_impact disabled) clears redundant why_it_matters
+    # while keeping distinct grounded why_it_matters unchanged.
+    w_single = Analyzer(cfg)
+    w_single.client = FakeLLM(
+        {
+            **draft_with_wim,
+            "why_it_matters": "Tor Browser 16.0 fixes a WebRTC IP leak affecting macOS and Windows users.",
+        }
+    )
+    single_clr = w_single.analyze(src)
+    assert single_clr["why_it_matters"] == ""
+    assert w_single.clears == 1
+
+    w_single_keep = Analyzer(cfg)
+    w_single_keep.client = FakeLLM(draft_with_wim)
+    single_keep = w_single_keep.analyze(src)
+    assert single_keep["why_it_matters"] == draft_with_wim["why_it_matters"]
+    assert w_single_keep.clears == 0

@@ -20,7 +20,7 @@ from .util import (
     is_trove_item, normalize_evidence, strict_json,
 )
 
-REVIEW_VERSION = "onionflash-review-23"
+REVIEW_VERSION = "onionflash-review-24"
 CRITERIA = ("source_support", "actor_and_action", "status", "uncertainty_attribution",
             "scope_timing", "operational_advice", "technical_details", "news_value", "new_information")
 EDITORIAL_CRITERIA = frozenset({"news_value", "new_information"})
@@ -121,7 +121,14 @@ comprehensive archive coverage, and absent or truncated coverage alone is not gr
 
 Do not fail or rewrite supported text merely because it is brief or awkward. A supported
 why_it_matters may repeat its own summary; an empty why_it_matters is valid. Category and
-priority are editorial labels: flag them only when they materially misrepresent evidence.
+priority are editorial labels: flag them only when they materially misrepresent evidence (priority
+calibration: critical = active network-wide outage, directory-authority key compromise, actively
+exploited or unauthenticated remote code execution (RCE) affecting deployed infrastructure, or
+emergency out-of-band patch for active attacks; high = official security releases, verified
+TROVE/CVE advisories affecting released software, official emergency PSAs (`[PSA]` / `tor-announce`
+/ `blog.torproject.org` security notices), or widespread relay/bridge DoS or crashes; normal =
+ordinary releases, features, protocol specs, developing bugs, single-platform/test-only crashes, or
+non-default experimental component bugs; low = minor routine updates/tags).
 Labels still make claims: a generic bugfix or dependency update is not a security fix
 without a described vulnerability or explicit security classification. Conversely, every
 non-release verified TROVE advisory (a packet source with mandatory_news_rule="trove" that
@@ -582,7 +589,7 @@ SPECIALIST_PROMPTS = {
 SPECIALIST VERIFICATION FOCUS (grounding_status — validate all 9 criteria; focus on source_support, status, uncertainty_attribution, technical_details):
 - FIRST verify candidate.confidence, candidate.state, candidate.category, and candidate.tags against packet.sources kinds: a gitlab_issue (even closed and mentioning a release version in comments) NEVER supports introducing confidence="confirmed", state="released", category="release", or tag "release" (though in latest_update mode prior_story's already-confirmed or already-released labels may be retained unchanged); a gitlab_mr alone NEVER supports introducing state="released" or category="release". Whenever a gitlab_issue-only packet has confidence="confirmed" or state="released" or category="release" or "release" in tags, FAIL status and uncertainty_attribution and revise those labels (or hold). Treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue / gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even if passage bodies only say "Done". Do not fail status merely because state is "developing", especially on multi-source stories where one issue is closed or one MR is merged while another packet issue remains open (upstream_state="opened") or follow-up operator/ecosystem steps remain pending. Fail status and source_support whenever a merged gitlab_mr (in summary or why_it_matters) describes the reverted or merged change itself as "is requested" or "proposed", OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Also fail status or uncertainty_attribution if an unconfirmed user comment is treated as confirming resolution or completed action.
 - Verify every factual claim, precondition, opt-in/experimental requirement, and maintainer narrowing or disagreement across title, summary, and why_it_matters independently (or updates[-1].text in latest_update mode): NEVER excuse missing attribution, hedges, non-default/experimental preconditions, or maintainer disputes in why_it_matters just because summary already included them. When why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact, FAIL source_support and uncertainty_attribution and revise (why_it_matters: "" or add exact preconditions and attribution) or hold. Also fail when a built-in software list is turned into operators' "intended configuration".
-- Verify technical_details and completeness: fail source_support/technical_details on ALL-CAPS shouting, nonexistent 3-part C-Tor version typos (e.g. 0.4.17), or (in standalone story mode) an incomplete why_it_matters fragment lacking terminal sentence punctuation (e.g. trailing "<= 0.4.8.x", trailing comma, or unpunctuated heading/chat).
+- Verify technical_details and completeness: fail source_support/technical_details on ALL-CAPS shouting, nonexistent 3-part C-Tor version typos (e.g. 0.4.17), or (in standalone story mode) an incomplete why_it_matters fragment lacking terminal sentence punctuation (e.g. trailing "<= 0.4.8.x", trailing comma, or unpunctuated heading/chat), and flag priority when it materially misrepresents evidence (critical only for active network-wide outages, dirauth key compromise, actively exploited/unauthenticated RCE on deployed infrastructure, or emergency out-of-band patches for active attacks; high for official security releases, verified TROVE/CVE advisories on released software, official emergency PSAs, or widespread relay/bridge DoS/crashes; normal for ordinary releases, features, protocol specs, developing bugs, single-platform/test-only crashes, or non-default experimental component bugs; low for minor routine updates/tags).
 - Do NOT false-alarm on brief/plain supported summaries, empty why_it_matters (""), faithful attributed impacts ("The report says...", "The announcement asks..."), supported impacts repeating concrete consequences already in summary, or faithful hedged operational/mechanism consequences preserving material qualifiers and preconditions (e.g. "may experience..." with experimental features — reserve "generic recap" strictly for bland release/feature listings without an explicitly stated consequence or reader action).
 """,
     "attribution_scope_advice": """

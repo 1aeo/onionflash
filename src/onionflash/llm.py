@@ -12,14 +12,15 @@ import unicodedata
 from collections.abc import Iterable
 
 from .config import completion_budget_seconds
-from .schema import CATEGORIES, CONFIDENCES, STATES
+from .schema import CATEGORIES, CONFIDENCES, PRIORITIES, STATES
 from .transport import DeadlineReached, FetchError, HttpClient, Response, is_event_stream
 
 _HTTP_CLIENT_CLASS = HttpClient
 from .util import (  # noqa: E402
-    LIST_ARCHIVE_HOST, _url_host, has_invalid_text_chars, is_dirauth_category_story,
-    is_github_prerelease_item, is_official_psa_announcement, is_official_release_announcement,
-    is_trove_item, is_unenriched_github_bare_tag, should_confirm_merged_mr,
+    DEFAULT_TOR_CORE_USERS, DIRAUTH_GITLAB_USERS, LIST_ARCHIVE_HOST, _url_host, folded_labels,
+    has_invalid_text_chars, is_dirauth_category_story, is_github_prerelease_item,
+    is_official_psa_announcement, is_official_release_announcement, is_trove_item,
+    is_unenriched_github_bare_tag, normalize_evidence, should_confirm_merged_mr,
     should_confirm_official_feed, strict_json,
 )
 
@@ -490,6 +491,494 @@ def has_tracker_summary_opener(summary: str) -> bool:
     return bool(stripped) and (
         bool(_TRACKER_SUMMARY_OPENER_RE.match(stripped)) or bool(_TRACKER_OPENER_RE.match(stripped))
     )
+
+
+_CODE_FILE_EXTENSIONS = frozenset({
+    "c", "h", "cc", "cpp", "rs", "py", "go", "js", "ts", "inc", "toml", "yaml", "yml",
+    "json", "xml", "html", "md", "txt", "sh", "lock", "conf", "cfg", "log", "so",
+    "dylib", "dll", "exe",
+})
+_NON_HANDLE_HEAD_WORDS = frozenset({
+    "tor", "arti", "snowflake", "orbot", "tails", "webtunnel", "lyrebird", "obfs4", "obfs4proxy",
+    "meek", "conjure", "shadow", "stem", "nyx", "oniux", "ooni", "ooniprobe", "onionoo",
+    "torspec", "openssl", "libressl", "boringssl", "wolfssl", "mbedtls", "gnutls", "rustls",
+    "nss", "firefox", "gecko", "chromium", "webkit", "noscript", "nginx", "apache", "haproxy",
+    "unbound", "caddy", "envoy", "linux", "openbsd", "windows", "android", "macos", "freebsd",
+    "netbsd", "darwin", "debian", "ubuntu", "fedora", "alpine", "ios", "gitlab", "github",
+    "hackerone", "merged", "opened", "open", "closed", "resolved", "reported", "suspected",
+    "disclosed", "confirmed", "proposed", "planned", "updated", "fixed", "patched", "removed",
+    "reverted", "issue", "proposal", "directory", "bridge", "bridges", "consensus", "relay",
+    "relays", "guard", "guards", "exit", "exits", "client", "clients", "server", "servers",
+    "broker", "authority", "authorities", "dirauth", "dirauths", "bwauth", "operator",
+    "operators", "maintainer", "maintainers", "developer", "developers", "researcher",
+    "researchers", "reporter", "reporters", "contributor", "contributors", "user", "users",
+    "sender", "senders", "author", "authors", "upstream", "official", "community", "project",
+    "team", "torproject", "security", "network", "protocol", "feature", "release", "releases",
+    "tag", "tags", "advisory", "report", "notice", "announcement", "thread", "reply", "survey",
+    "census", "patch", "commit", "change", "changes", "update", "updates", "bug", "defect",
+    "flaw", "crash", "panic", "hang", "stall", "leak", "bypass", "outage", "overload", "dos",
+    "ddos", "rce", "xss", "tls", "ssl", "dns", "http", "https", "socks", "socks4", "socks5",
+    "webrtc", "conflux", "vanguards", "pow", "ipv4", "ipv6", "nat64", "tcp", "udp", "quic",
+    "ssh", "gpg", "pgp", "rfc", "ietf", "psa", "cve", "trove", "fallback", "descriptor",
+    "descriptors", "circuit", "circuits", "channel", "channels", "cell", "cells", "handshake",
+    "bootstrap", "socket", "sockets", "daemon", "daemons", "parser", "parsers", "build",
+    "builds", "test", "tests", "unit", "chutney", "ci", "rust", "cargo", "go", "golang",
+    "python", "node", "nodejs", "zstd", "zlib", "brotli", "sqlite", "libevent", "jemalloc",
+    "glibc", "musl", "llvm", "clang", "gcc", "systemd", "docker", "sandbox", "firewall",
+    "kernel", "compiler", "browser", "mobile", "desktop", "onion", "hidden", "service",
+    "services", "hsdir", "hsdirs", "metrics", "health", "watchdog", "certificate",
+    "certificates", "key", "keys", "vote", "votes", "voting", "port", "ports", "orport",
+    "dirport", "address", "addresses", "migration", "protover", "memory", "buffer", "bounds",
+    "pointer", "null", "unauthenticated", "authenticated", "remote", "local", "custom",
+    "single", "multi", "non", "new", "old", "legacy", "initial", "final", "early", "late",
+    "follow", "post", "pre", "draft", "refreshed", "consolidated", "base", "live", "ongoing",
+    "active", "mitigation", "workaround", "malformed", "broken", "invalid", "missing", "stale",
+    "empty", "large", "small", "high", "critical", "low", "normal", "routine", "emergency",
+    "plausible", "an", "a", "the", "this", "that", "these", "those", "one", "two", "three",
+    "four", "five", "six", "seven", "eight", "nine", "ten", "some", "many", "several", "all",
+    "most", "more", "other", "another", "both", "few", "no", "maatuska", "bastet", "sekhmet",
+    "serge", "dannenberg", "dizum", "faravahar", "gabelmoo", "longclaw", "moria1", "tor26",
+})
+_KNOWN_TOR_HANDLES = (
+    frozenset(u.lower() for u in (*DEFAULT_TOR_CORE_USERS, *DIRAUTH_GITLAB_USERS))
+    - _NON_HANDLE_HEAD_WORDS
+)
+_AT_HANDLE_HEAD_RE = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9_.-]*\b")
+_DOMAIN_HANDLE_HEAD_RE = re.compile(
+    r"^(?P<domain>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)"
+    r"(?:'s|’s)?(?=\s|:|,|$)"
+)
+_HANDLE_HEAD_TOKEN_RE = re.compile(r"^(?P<head>[A-Za-z][A-Za-z0-9_.-]*)(?P<poss>'s|’s)?(?P<colon>:)?(?=\s|$)")
+_TECHNICAL_ID_PREFIX_RE = re.compile(r"^(?:TROVE|CVE|GHSA|RUSTSEC)-\d", re.IGNORECASE)
+_TECHNICAL_CRATE_HEAD_RE = re.compile(
+    r"^(?:(?:tor|arti|snowflake|webtunnel|lyrebird|orbot|tails|oniux)-[a-z0-9-]+|[a-z]+-[a-z]+-[a-z0-9-]+)$",
+    re.IGNORECASE,
+)
+_HANDLE_FOLLOW_VERB_RE = re.compile(
+    r"^(?:"
+    r"reports?|reported|says?|said|flags?|flagged|proposes?|proposed|requests?|requested|"
+    r"asks?|asked|merges?|merged|opens?|opened|closes?|closed|files?|filed|submits?|submitted|"
+    r"notes?|noted|warns?|warned|suggests?|suggested|fixes?|fixed|adds?|added|removes?|removed|"
+    r"updates?|updated|patches?|patched|investigates?|investigated|clarifies?|clarified|"
+    r"highlights?|highlighted|discusses?|discussed|identifies?|identified|raises?|raised|"
+    r"reverts?|reverted|replies|replied|reply|offers?|offered|shares?|shared|posts?|posted|"
+    r"publishes?|published|observes?|observed|finds?|found|confirms?|confirmed|"
+    r"disputes?|disputed|writes?|wrote|wants?|plans?|planned|tests?|tested|"
+    r"argues?|argued|alleges?|alleged|claims?|claimed|describes?|described|details?|detailed"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def strip_title_backticks(title: str) -> str:
+    """Remove inline Markdown backticks from headlines while preserving spacing."""
+    if not isinstance(title, str) or "`" not in title:
+        return title
+    cleaned = re.sub(r"`+([^`\n]*?)`+", lambda m: m.group(1).strip(), title).replace("`", "")
+    return re.sub(r" {2,}", " ", cleaned).strip()
+
+
+def has_handle_led_title(title: str) -> bool:
+    """Return whether `title` opens with a contributor handle or domain handle instead of the software/event."""
+    if not isinstance(title, str):
+        return False
+    stripped = strip_title_backticks(title).strip()
+    if not stripped:
+        return False
+    if _AT_HANDLE_HEAD_RE.match(stripped):
+        return True
+    if dom_match := _DOMAIN_HANDLE_HEAD_RE.match(stripped):
+        domain = dom_match.group("domain").lower()
+        tld = domain.rsplit(".", 1)[-1]
+        if tld in _CODE_FILE_EXTENSIONS:
+            return False
+        if not tld.isdigit() and re.fullmatch(r"[a-z]{2,6}", tld):
+            return True
+    tok_match = _HANDLE_HEAD_TOKEN_RE.match(stripped)
+    if tok_match is None:
+        return False
+    head = tok_match.group("head")
+    low = head.lower()
+    if (
+        "_" in head
+        or "::" in head
+        or "/" in head
+        or _TECHNICAL_ID_PREFIX_RE.match(head)
+        or re.match(r"^v\d+\.\d+", head, re.IGNORECASE)
+        or (low not in _KNOWN_TOR_HANDLES and _TECHNICAL_CRATE_HEAD_RE.match(head))
+        or low in _NON_HANDLE_HEAD_WORDS
+    ):
+        return False
+    rest = stripped[tok_match.end() :].lstrip()
+    if tok_match.group("poss"):
+        return True
+    if tok_match.group("colon"):
+        return low in _KNOWN_TOR_HANDLES or head[0].islower() or any(c.isdigit() for c in head)
+    if _HANDLE_FOLLOW_VERB_RE.match(rest):
+        return True
+    return low in _KNOWN_TOR_HANDLES
+
+
+_REDUNDANT_IMPACT_STOPWORDS = frozenset({
+    "a", "an", "the", "this", "that", "these", "those", "is", "are", "was", "were", "be",
+    "been", "being", "have", "has", "had", "do", "does", "did", "will", "would", "could",
+    "should", "may", "might", "must", "can", "of", "in", "on", "at", "to", "for", "from",
+    "by", "with", "into", "onto", "upon", "as", "and", "or", "but", "if", "when", "while",
+    "where", "which", "who", "whom", "whose", "than", "then", "so", "such", "also", "only",
+    "not", "no", "nor", "it", "its", "they", "them", "their", "he", "she", "his", "her",
+    "we", "our", "you", "your",
+})
+_REDUNDANT_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
+
+
+def _impact_overlap_tokens(text: str) -> set[str]:
+    norm = normalize_evidence(text)
+    return {
+        tok
+        for tok in _REDUNDANT_TOKEN_RE.findall(norm)
+        if tok not in _REDUNDANT_IMPACT_STOPWORDS and (len(tok) >= 2 or tok.isdigit())
+    }
+
+
+def is_redundant_impact(summary: str, why_it_matters: str) -> bool:
+    """Return whether `why_it_matters` is a near-verbatim or >=0.80 content-token restatement of `summary`."""
+    if not isinstance(summary, str) or not isinstance(why_it_matters, str):
+        return False
+    sum_clean = summary.strip()
+    wim_clean = why_it_matters.strip()
+    if not sum_clean or not wim_clean:
+        return False
+    sum_norm = normalize_evidence(sum_clean)
+    wim_norm = normalize_evidence(wim_clean)
+    if wim_norm in sum_norm:
+        return True
+    wim_core = wim_norm.rstrip(".!?").strip()
+    if len(wim_core) >= 15 and re.search(
+        r"(?:^|[\s\"'(])" + re.escape(wim_core) + r"(?:$|[\s.,;!?)}\"'\]])",
+        sum_norm,
+    ):
+        return True
+    wim_tokens = _impact_overlap_tokens(wim_clean)
+    if len(wim_tokens) < 6:
+        return False
+    sum_tokens = _impact_overlap_tokens(sum_clean)
+    return (len(wim_tokens & sum_tokens) / len(wim_tokens)) >= 0.80
+
+
+_TEST_ONLY_FAILURE_RE = re.compile(
+    r"(?:"
+    r"\btest[- ]only\b"
+    r"|(?:^|[\s(/`])(?:\.text|unit|tls|chutney|ci|integration|build|self)[- ]tests?\s+"
+    r"(?:crash\w*|fail\w*|sigsegv|segfault\w*|panic\w*|assert\w*|abort\w*|hang\w*|timeout\w*|error\w*|bug\w*|issue\w*)"
+    r"|\btest\s+suites?\s+"
+    r"(?:crash\w*|fail\w*|sigsegv|segfault\w*|panic\w*|assert\w*|abort\w*|hang\w*|timeout\w*|error\w*|bug\w*|issue\w*)"
+    r"|(?:crash\w*|fail\w*|sigsegv|segfault\w*|panic\w*|assert\w*|abort\w*|hang\w*|timeout\w*|reproduc\w*)\s+"
+    r"(?:only\s+)?(?:in|during|on|under|with|when\s+running)\s+(?:an?\s+)?(?:[a-z0-9_.-]+\s+){0,3}"
+    r"(?:unit\s+tests?|tls\s+tests?|chutney\s+tests?|test\s+suites?|ci\s+tests?|build\s+tests?)"
+    r"|\b(?:openbsd|linux|macos|windows|freebsd)\s+(?:build|unit|tls|chutney|ci)\s+test\s+"
+    r"(?:crash\w*|fail\w*|sigsegv|segfault\w*|panic\w*|error\w*)"
+    r")",
+    re.IGNORECASE,
+)
+_NON_DEFAULT_EXPERIMENTAL_RE = re.compile(
+    r"\b(?:"
+    r"non[- ]default|not\s+(?:the\s+)?default|disabled\s+by\s+default|off\s+by\s+default|"
+    r"opt[- ]in|__is_experimental|"
+    r"experimental\s+(?:feature|flag|option|setting|component|mode|support)|"
+    r"only\s+(?:when|if)\s+(?:explicitly\s+)?enabled"
+    r")\b",
+    re.IGNORECASE,
+)
+_EXPERIMENTAL_RESTRICTION_RE = re.compile(
+    r"\b(?:"
+    r"only\s+(?:when|if|with|under|in)\b[^.!?\n]{0,40}\b(?:non[- ]default|not\s+(?:the\s+)?default|opt[- ]in|__is_experimental|experimental)"
+    r"|(?:only\s+non[- ]default|non[- ]default\s+only)"
+    r"|(?:requires?|needs?|depends\s+on)\s+(?:the\s+|an?\s+)?(?:non[- ]default|opt[- ]in|__is_experimental|experimental\s+(?:feature|flag|option|setting|component|mode|support))"
+    r"|when\s+(?:the\s+)?(?:non[- ]default|opt[- ]in|__is_experimental|experimental\s+(?:feature|flag|option|setting|component|mode|support))\s+(?:is\s+)?enabled"
+    r"|(?:disabled|off)\s+by\s+default"
+    r")\b",
+    re.IGNORECASE,
+)
+_SEVERE_GLOBAL_IMPACT_RE = re.compile(
+    r"\b(?:"
+    r"actively\s+exploited|active\s+attacks?|in\s+the\s+wild|"
+    r"network[- ]wide\s+outage|directory[- ]authority\s+key\s+compromise"
+    r")\b",
+    re.IGNORECASE,
+)
+_DEFAULT_BUILDS_AFFECTED_RE = re.compile(
+    r"(?<!non-)(?<!non )\bdefault\s+(?:builds?|configs?|configurations?|settings?)\s+(?:are\s+|remain\s+)?affected\b"
+    r"|\baffect(?:s|ed|ing)?\s+default\s+(?:builds?|configs?|configurations?|settings?)\b",
+    re.IGNORECASE,
+)
+_NEGATED_DEFAULT_IMPACT_PREFIX_RE = re.compile(
+    r"(?:(?:\b(?:no|not|without|never|neither|nor|none|zero|non)\b|\b\w+n't)\s*|non-\s*)$",
+    re.IGNORECASE,
+)
+_REPRODUCED_PROD_CRASH_RE = re.compile(
+    r"\breproduc(?:e|es|ed|ing)\s+(?:the\s+)?(?:production|live)\s+(?:crash|bug|failure|dos|issue)\b",
+    re.IGNORECASE,
+)
+_PRODUCTION_DEPLOYMENT_IMPACT_RE = re.compile(
+    r"\b(?:"
+    r"production\s+(?:deployments?|relays?|bridges?|authorities?|servers?|clients?|traffic|network)|"
+    r"deployed\s+(?:relays?|bridges?|infrastructure|authorities?|tor\b)|"
+    r"(?:all\s+)?released\s+(?:tor(?:\s+browser)?|arti|snowflake|webtunnel|lyrebird|orbot|tails)\b"
+    r"[^.!?\n]{0,60}\b(?:crash\w*|panic\w*|dos|ddos|outage\w*|rce|vulnerabilit\w*|exploit\w*|unreachab\w*)|"
+    r"reproduc(?:e|es|ed|ing)\s+(?:the\s+)?(?:production|live|relay|client|startup|reported)\s+"
+    r"(?:crash|bug|failure|dos|issue)"
+    r")\b",
+    re.IGNORECASE,
+)
+_RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE = re.compile(
+    r"\b(?:relays?|bridges?|authorities|dirauths?|clients?|servers?|browsers?)\s+"
+    r"(?:crash\w*|panic\w*|hang\w*|stall\w*|oom|fail\w*\s+(?:on|at)\s+startup)\b"
+    r"|(?<!not\s)(?<!non-)\bwith\s+default\s+(?:settings?|configs?|configurations?)\b",
+    re.IGNORECASE,
+)
+_TEST_MENTION_RE = re.compile(
+    r"(?:^|[\s(/`])(?:\.text|unit|tls|chutney|ci|integration|build|self)[- ]tests?\b|\btest\s+suites?\b|\btest[- ]only\b",
+    re.IGNORECASE,
+)
+_SECURITY_RELEASE_SIGNAL_RE = re.compile(
+    r"\b(?:"
+    r"security\s+(?:release|update|fix(?:es)?|advisor(?:y|ies)|patch(?:es)?|issues?|vulnerabilit\w*)|"
+    r"(?:TROVE|CVE)-\d{4}-\d+|vulnerabilit\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+_NEGATED_SECURITY_PREFIX_RE = re.compile(
+    r"(?:"
+    r"non-\s*$"
+    r"|(?:\b(?:no|not(?:\s+an?)?|without|zero|none|lacks?|neither|nor|never)|(?:\b\w+n't))"
+    r"(?:\s+(?:includ(?:e|es|ing)|contain(?:s|ing)?|address(?:es|ing)?|fix(?:es|ing)?|hav(?:e|ing)|has|ship(?:s|ping)?|bring(?:s|ing)?|introduc(?:e|es|ing)|resolv(?:e|es|ing)|patch(?:es|ing)?))?"
+    r"(?:\s+(?:any|known|new|reported|outstanding|other|additional)){0,3}\s*$"
+    r"|\b(?:no|not|without|neither|never)\b[^.!?\n;,]{0,40}\b(?:or|nor)\s+$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_positive_security_release_signal(text: str) -> bool:
+    """Return whether `text` contains an un-negated security release, vulnerability, or advisory cue."""
+    for match in _SECURITY_RELEASE_SIGNAL_RE.finditer(text):
+        window = text[max(0, match.start() - 60) : match.start()]
+        clause_prefix = re.split(r"[.!?\n;,]|\bbut\b", window, flags=re.IGNORECASE)[-1]
+        if not _NEGATED_SECURITY_PREFIX_RE.search(clause_prefix):
+            return True
+    return False
+
+
+def _has_positive_default_builds_affected(sentence: str) -> bool:
+    """Return whether `sentence` affirmatively states default builds/configs are affected."""
+    for match in _DEFAULT_BUILDS_AFFECTED_RE.finditer(sentence):
+        clause_prefix = re.split(r"[;,]|\bbut\b", sentence[: match.start()], flags=re.IGNORECASE)[-1]
+        if not _NEGATED_DEFAULT_IMPACT_PREFIX_RE.search(clause_prefix):
+            return True
+    return False
+
+
+def _has_default_production_impact(text: str) -> bool:
+    """Return whether `text` states production/default-setting impact not scoped to tests or non-default experimental mode."""
+    if _SEVERE_GLOBAL_IMPACT_RE.search(text):
+        return True
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        sent = sentence.strip()
+        if not sent:
+            continue
+        if (
+            _has_positive_default_builds_affected(sent)
+            and not _TEST_MENTION_RE.search(sent)
+            and not _EXPERIMENTAL_RESTRICTION_RE.search(sent)
+        ):
+            return True
+        if _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
+            continue
+        if _REPRODUCED_PROD_CRASH_RE.search(sent):
+            return True
+        if _TEST_MENTION_RE.search(sent):
+            continue
+        if _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(sent) or _RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE.search(sent):
+            return True
+    return False
+_TROVE_HIGH_OR_UNAUTH_RE = re.compile(
+    r"(?:"
+    r"\b(?:severity|rated|impact|risk)\s*(?::|is|of|=)?\s*(?:high|critical)\b"
+    r"|\b(?:high|critical)[- ]severity\b"
+    r"|\bunauthenticated\b[^.!?\n]{0,80}?\b(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)\b"
+    r"|\b(?:crash\w*|dos|denial[- ]of[- ]service|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code)\b[^.!?\n]{0,80}?\bunauthenticated\b"
+    r"|\b(?:rce|remote\s+code\s+execution|arbitrary\s+code\s+execution)\b"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATED_TROVE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"non-\s*$"
+    r"|(?:\b(?:no|not(?:\s+an?)?|without|zero|none|lacks?|neither|nor|never|cannot|can't)\b|\b\w+n't)"
+    r"(?:\s+(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|lead\s+to|result\s+in|execut(?:e|es|ed|ing)|yield(?:s|ing)?|permit(?:s|ted|ting)?|possib\w+|known|confirmed|observed|vulnerable\s+to))?"
+    r"(?:\s+(?:an?|the|any|known|practical|direct|remote|further|other|additional)){0,3}\s*$"
+    r"|\b(?:no|not|without|neither|never|cannot|can't|\w+n't)\b[^.!?\n;,]{0,50}\b(?:or|nor)\s+"
+    r"(?:allow(?:s|ing)?|enabl(?:e|es|ing)|caus(?:e|es|ing)|induc(?:e|es|ing)|trigger(?:s|ing)?|execut(?:e|es|ing)|(?:an?|the)\s+)?$"
+    r")",
+    re.IGNORECASE,
+)
+_DENIAL_MODIFIERS_RE = (
+    r"(?:(?:(?!only\b|just\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)"
+    r"(?:\w+ly|yet|even|still|quite|considered)\s+){0,3})"
+)
+_NEGATED_TROVE_INNER_RE = re.compile(
+    r"(?:"
+    r"\bwithout\s+(?:allowing|enabling|causing|inducing|triggering|leading\s+to|resulting\s+in|executing|"
+    r"(?:any\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*))"
+    r"|\b(?:cannot|can't|unable\s+to|never|impossible)\b[^.!?\n;,]{0,30}"
+    r"\b(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code)"
+    r"|\b(?:not|no|\w+n't)\b\s+(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|"
+    + _DENIAL_MODIFIERS_RE
+    + r"possible|"
+    r"(?:an?\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*))"
+    r"|\b(?:neither|nor)\b[^.!?\n;,]{0,30}\b(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATED_TROVE_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:cannot|can't|unable\s+to|never|do(?:es)?\s+not|did\s+not|will\s+not|won't|"
+    r"would\s+not|wouldn't|could\s+not|couldn't|may\s+not|might\s+not|"
+    r"(?:is|are|was|were)\s+not|\w+n't)\s+"
+    r"(?!only\b|just\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)"
+    + _DENIAL_MODIFIERS_RE
+    + r"(?:be\s+)?(?:used\s+to\s+|exploited\s+to\s+)?"
+    r"(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|lead(?:\s+to)?|result(?:\s+in)?|"
+    r"(?:an?\s+|the\s+|any\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code))"
+    r")"
+    r"(?:(?![.!?\n;]|,\s*(?:but|yet|however|though|instead|while)\b|\b(?:but|yet|however|though|instead|while)\b).)*",
+    re.IGNORECASE,
+)
+_IMPACT_CUE_RE = re.compile(
+    r"\b(?:high|critical|crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)\b",
+    re.IGNORECASE,
+)
+_RIGHT_NEGATION_RE = re.compile(
+    r"^\s*(?:(?:is|are|was|were)\s+(?:(?:still|currently|presently)\s+)?(?:(?:not|never|no\s+longer)\s+"
+    + _DENIAL_MODIFIERS_RE
+    + r"(?:possible|feasible|reachable|exploitable|triggered|caused|induced|reproducible)\b|impossible\b)"
+    r"|(?:cannot|can't)\s+"
+    + _DENIAL_MODIFIERS_RE
+    + r"be\s+(?:triggered|exploited|caused|induced|reproduced|executed)\b)",
+    re.IGNORECASE,
+)
+_CONTRAST_AUTH_ACTOR_RE = re.compile(
+    r"(?:[,;]|\b(?:but|yet|however|though|whereas|while|instead)\b)\s*"
+    r"(?:only\s+|an?\s+|the\s+|other\s+)?\b(?:authenticated|privileged|authorized|logged[- ]in|registered|admin(?:istrator)?)\s+"
+    r"(?:users?|attackers?|clients?|peers?|accounts?|admins?|administrators?|operators?|senders?|callers?|members?|parties|actors?)\s+"
+    r"(?:can|could|may|might|must|are\s+able\s+to|crash\w*|trigger\w*|caus\w*|execut\w*|exploit\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_positive_trove_high_signal(text: str) -> bool:
+    """Return whether `text` contains an un-negated high/critical severity, unauthenticated DoS/crash, or RCE cue."""
+    # Neutralize negated attack/impact sub-clauses up to a contrasting conjunction so earlier
+    # negated predicates (e.g. "cannot induce packet reordering, but can crash") do not poison later impacts.
+    scoped_text = _NEGATED_TROVE_CLAUSE_RE.sub(" ", text)
+    for match in _TROVE_HIGH_OR_UNAUTH_RE.finditer(scoped_text):
+        clauses = re.split(
+            r"[.!?\n;]|\b(?:but|however|though|whereas|while|even\s+for)\b|,(?!\s*(?:like|and|or)\b)",
+            match.group(0),
+            flags=re.IGNORECASE,
+        )
+        impact_clauses = [c for c in clauses if _IMPACT_CUE_RE.search(c)]
+        if any(_NEGATED_TROVE_INNER_RE.search(c) for c in impact_clauses):
+            continue
+        trailing = re.split(
+            r"[.!?\n;,]|\b(?:but|however|though|whereas|while)\b",
+            scoped_text[match.end() : match.end() + 64],
+            flags=re.IGNORECASE,
+        )[0]
+        if _RIGHT_NEGATION_RE.match(trailing):
+            continue
+        if _CONTRAST_AUTH_ACTOR_RE.search(match.group(0)):
+            continue
+        window = scoped_text[max(0, match.start() - 60) : match.start()]
+        clause_prefix = re.split(r"[.!?\n;,]|\bbut\b", window, flags=re.IGNORECASE)[-1]
+        if not _NEGATED_TROVE_PREFIX_RE.search(clause_prefix):
+            return True
+    return False
+_OFFICIAL_PSA_CUE_RE = re.compile(
+    r"\[psa\]|\bpsa\b|\bemergency\b|\bsecurity\s+(?:psa|notice|advisory|alert|bulletin|warning)\b",
+    re.IGNORECASE,
+)
+_PSA_SEVERE_CITE_RE = re.compile(
+    r"\bCVE-\d{4}-\d{4,7}\b|\b(?:rce|remote\s+code\s+execution|arbitrary\s+code\s+execution)\b|\bcritical\s+(?:xss|cross[- ]site\s+scripting)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_priority(draft: dict, source: dict) -> str:
+    """Calibrate `draft["priority"]` against test-only/experimental caps and security/advisory floors."""
+    raw = draft.get("priority") if isinstance(draft, dict) else None
+    priority = raw if raw in PRIORITIES else "normal"
+    sources = (
+        [s for s in source["sources"] if isinstance(s, dict)]
+        if isinstance(source, dict) and isinstance(source.get("sources"), list)
+        else ([source] if isinstance(source, dict) else [])
+    )
+    draft_text = "\n".join(
+        str(draft.get(k) or "")
+        for k in ("title", "summary", "why_it_matters")
+        if isinstance(draft, dict) and draft.get(k)
+    )
+    draft_body_text = "\n".join(
+        str(draft.get(k) or "")
+        for k in ("summary", "why_it_matters")
+        if isinstance(draft, dict) and draft.get(k)
+    )
+    source_text = _unquoted_source_text(source) if isinstance(source, dict) else ""
+    combined = f"{draft_text}\n{source_text}".strip()
+
+    has_default_prod_impact = _has_default_production_impact(source_text or draft_body_text)
+    is_official_sec_release = any(
+        (is_official_release_announcement(src) or src.get("mandatory_news_rule") == "release_announcement")
+        and src.get("authority") == "official"
+        and _has_positive_security_release_signal(f"{_source_item_unquoted_text(src)}\n{draft_text}")
+        for src in sources
+    )
+    is_qualifying_trove = any(
+        (is_trove_item(src) or (src.get("mandatory_news_rule") == "trove" and src.get("authority") != "community"))
+        and (
+            bool(folded_labels(src) & {"severity::high", "severity::critical", "high", "critical"})
+            or _has_positive_trove_high_signal(f"{_source_item_unquoted_text(src)}\n{draft_text}")
+        )
+        for src in sources
+    )
+    is_official_sec_psa = any(
+        src.get("kind") != "tag"
+        and (
+            src.get("authority") == "official"
+            or (src.get("authority") == "project-sender" and _url_host(src.get("url")) == LIST_ARCHIVE_HOST)
+        )
+        and _OFFICIAL_PSA_CUE_RE.search(_source_item_unquoted_text(src))
+        and _PSA_SEVERE_CITE_RE.search(f"{_source_item_unquoted_text(src)}\n{draft_text}")
+        for src in sources
+    )
+
+    is_test_only = bool(_TEST_ONLY_FAILURE_RE.search(combined)) and not has_default_prod_impact and not (
+        is_official_sec_release or is_qualifying_trove or is_official_sec_psa
+    )
+    is_non_default_exp = bool(_NON_DEFAULT_EXPERIMENTAL_RE.search(combined)) and not has_default_prod_impact and not (
+        is_official_sec_release or is_qualifying_trove or is_official_sec_psa
+    )
+
+    if is_test_only or is_non_default_exp:
+        if priority in {"critical", "high"}:
+            priority = "normal"
+    elif is_official_sec_release or is_qualifying_trove or is_official_sec_psa:
+        if priority in {"normal", "low"}:
+            priority = "high"
+
+    if isinstance(draft, dict) and "priority" in draft:
+        draft["priority"] = priority
+    return priority
 
 
 def _source_item_unquoted_text(source: dict) -> str:
