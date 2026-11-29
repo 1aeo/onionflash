@@ -820,7 +820,7 @@ def _specialist_verdict(action="approve", **kwargs):
 
 def test_reviewer_specialist_prompts_validation_and_policy_hash(monkeypatch):
     """Specialist lenses inject domain guidance, preserve default None, and affect policy_hash."""
-    assert review.REVIEW_VERSION == "onionflash-review-22"
+    assert review.REVIEW_VERSION == "onionflash-review-23"
     assert review.SPECIALISTS == (
         "grounding_status",
         "attribution_scope_advice",
@@ -1767,3 +1767,57 @@ def test_attribution_domain_expansion_and_eval_accuracy_prompt_rules():
         assert '"requested"' in norm
         assert '"network-wide incident"' in norm
         assert "uncertainty_attribution" in norm
+
+
+def test_validate_review_deduplicates_valid_source_refs_and_rejects_invalid_or_oversized():
+    """Deduplicate repeated valid `source_refs` while still rejecting unknown refs or >12 entries."""
+    pkt = _packet()
+    dup_reply = verdict("approve")
+    dup_reply["criteria"]["source_support"]["source_refs"] = ["S1", "S1:P1", "S1", "S1:P1"]
+
+    validated = review.validate_review(dup_reply, pkt)
+    assert validated["criteria"]["source_support"]["source_refs"] == ["S1", "S1:P1"]
+    assert dup_reply["criteria"]["source_support"]["source_refs"] == ["S1", "S1:P1", "S1", "S1:P1"]
+
+    bad_unknown = verdict("approve")
+    bad_unknown["criteria"]["source_support"]["source_refs"] = ["S1", "S9:P1"]
+    with pytest.raises(review.ReviewError, match="unknown or invalid source reference"):
+        review.validate_review(bad_unknown, pkt)
+
+    bad_too_many = verdict("approve")
+    bad_too_many["criteria"]["source_support"]["source_refs"] = ["S1"] * 13
+    with pytest.raises(review.ReviewError, match="unknown or invalid source reference"):
+        review.validate_review(bad_too_many, pkt)
+
+
+def test_review_llm_thinking_budget_and_multisource_developing_prompts():
+    """Raise reviewer output/response caps when `enable_thinking=True` and keep multi-source status prompt rules."""
+    assert review.OUTPUT_TOKENS == 2200
+    assert review.THINKING_OUTPUT_TOKENS == 8192
+    assert review.THINKING_RESPONSE_BYTES == 131072
+
+    base_cfg = _cfg_llm()
+    non_thinking = review._llm(base_cfg)
+    assert non_thinking["max_output_tokens"] == 2200
+    assert non_thinking["max_response_bytes"] == base_cfg["llm"]["max_response_bytes"]
+
+    thinking_cfg = copy.deepcopy(base_cfg)
+    thinking_cfg["llm"]["enable_thinking"] = True
+    thinking = review._llm(thinking_cfg)
+    assert thinking["max_output_tokens"] == 8192
+    assert thinking["max_response_bytes"] == 131072
+
+    higher_cfg = copy.deepcopy(thinking_cfg)
+    higher_cfg["llm"]["max_output_tokens"] = 16384
+    higher_cfg["llm"]["max_response_bytes"] = 262144
+    higher = review._llm(higher_cfg)
+    assert higher["max_output_tokens"] == 16384
+    assert higher["max_response_bytes"] == 262144
+
+    sys_norm = " ".join(review.SYSTEM_PROMPT.split())
+    ground_norm = " ".join(review.SPECIALIST_PROMPTS["grounding_status"].split())
+    assert 'upstream_state="closed"' in sys_norm
+    assert 'upstream_state="merged"' in sys_norm
+    for prompt in (sys_norm, ground_norm):
+        assert 'state is "developing"' in prompt
+        assert 'upstream_state="opened"' in prompt
