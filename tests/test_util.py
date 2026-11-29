@@ -106,6 +106,10 @@ def test_housekeeping_filters_showcase_comment_cleanup_changelogs_and_narrow_tod
         _item(title="chanmgr: Fix the channel selection TODOs", content="Changes wire protocol behavior."),
         _item(title="chanmgr: Fix the channel selection TODOs", content="Fixes consensus dirauth selection."),
         _item(title="chanmgr: Fix the channel selection TODOs", labels=["Security"]),
+        _item(title="tor-circmgr: clean up comments", content="Changes the default circuit timeout."),
+        _item(title="tor-circmgr: clean up comments", content="Updates wire protocol negotiation."),
+        _item(title="tor-circmgr: clean up comments", content="Bug fix for circuit stall."),
+        _item(title="forward-port 0.4.9.12 through 0.4.9.17 changelogs", content="Changes the default relay timeout."),
     ]
     for safe_item in protected:
         assert is_housekeeping_item(safe_item) is None, safe_item

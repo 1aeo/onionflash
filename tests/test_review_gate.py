@@ -3905,6 +3905,14 @@ def test_zombie_issue_materiality_gate_skips_non_material_comments_and_keeps_mat
     res_skip = run(cfg, store, row_skip, writer_skip, Reviewer(verdict()), collected)
     assert res_skip == {"status": "ignored", "writer_calls": 0, "review_calls": 0, "cache_hit": False}
     assert codes(store, row_skip) == ["skipped.gate.not_recent"]
+    skip_row_db = store.db.execute(
+        "SELECT detail_json FROM decision_log WHERE item_id=? ORDER BY id DESC LIMIT 1", (row_skip["id"],)
+    ).fetchone()
+    skip_detail = json.loads(skip_row_db[0])
+    assert skip_detail["developed_at"] == recent_note_at
+    assert skip_detail["skip_reason"] == "non_material_old_issue"
+    last_err = store.db.execute("SELECT last_error FROM items WHERE id=?", (row_skip["id"],)).fetchone()[0]
+    assert old_published in last_err and recent_note_at in last_err
 
     # 2. Material technical signal in recent comment passes through to review/publish.
     material = item(
@@ -3995,6 +4003,77 @@ def test_zombie_issue_materiality_gate_skips_non_material_comments_and_keeps_mat
     within_90 = {**non_material, "id": "zombie-80d", "url": issues + "31008", "published_at": "2026-08-25T12:00:00Z"}
     row_80 = pending(store, within_90, at=collected, ready=collected)
     assert review_gate._not_recent(cfg, store, row_80, within_90, collected) is None
+
+    # 5. Canonical GitLab MR URLs in recent comments are material, while non-material issue URLs still skip.
+    mr_url_it = {
+        **non_material,
+        "id": "zombie-mr-url",
+        "url": issues + "31009",
+        "public_comments": [make_note(
+            5,
+            "Tracked in https://gitlab.torproject.org/tpo/core/tor/-/merge_requests/12345 for review.",
+            author="nickm",
+            created_at=recent_note_at,
+            url=issues + "31009",
+        )],
+    }
+    row_mr = pending(store, mr_url_it, at=collected, ready=collected)
+    assert run(cfg, store, row_mr, Writer(), Reviewer(verdict()), collected)["status"] == "published"
+
+    issue_url_it = {
+        **non_material,
+        "id": "zombie-issue-url",
+        "url": issues + "31010",
+        "public_comments": [make_note(
+            6,
+            "See https://gitlab.torproject.org/tpo/core/tor/-/issues/12345 for background.",
+            author="nickm",
+            created_at=recent_note_at,
+            url=issues + "31010",
+        )],
+    }
+    row_issue_url = pending(store, issue_url_it, at=collected, ready=collected)
+    assert run(cfg, store, row_issue_url, Writer(), Reviewer(verdict()), collected)["status"] == "ignored"
+    assert codes(store, row_issue_url) == ["skipped.gate.not_recent"]
+
+    # 6. Body-less dirauth_notes markers resolve via public_comments by note_key, and bypass only when truncated.
+    marker_non_mat = {
+        **non_material,
+        "id": "zombie-marker-nonmat",
+        "url": issues + "31011",
+        "authority": "dirauth-operator",
+        "public_comments": [make_note(
+            77, "O3 is planned for Q2 2027, pending O1.",
+            author="weasel", created_at=recent_note_at, url=issues + "31011", kind="DiscussionNote",
+        )],
+        "dirauth_notes": [{"id": "gid://gitlab/Note/77", "author": "weasel", "created_at": recent_note_at}],
+    }
+    row_m_nonmat = pending(store, marker_non_mat, at=collected, ready=collected)
+    assert run(cfg, store, row_m_nonmat, Writer(), Reviewer(verdict()), collected)["status"] == "ignored"
+    assert codes(store, row_m_nonmat) == ["skipped.gate.not_recent"]
+
+    marker_outage = {
+        **marker_non_mat,
+        "id": "zombie-marker-outage",
+        "url": issues + "31012",
+        "public_comments": [make_note(
+            78, "Consensus voting disrupted across authorities.",
+            author="weasel", created_at=recent_note_at, url=issues + "31012", kind="DiscussionNote",
+        )],
+        "dirauth_notes": [{"id": "gid://gitlab/Note/78", "author": "weasel", "created_at": recent_note_at}],
+    }
+    row_m_out = pending(store, marker_outage, at=collected, ready=collected)
+    assert review_gate._not_recent(cfg, store, row_m_out, marker_outage, collected) is None
+
+    marker_truncated = {
+        **marker_non_mat,
+        "id": "zombie-marker-trunc",
+        "url": issues + "31013",
+        "public_comments": [make_note(79, "O3 is planned for Q2 2027, pending O1.", author="nickm", created_at=recent_note_at, url=issues + "31013")],
+        "dirauth_notes": [{"id": "gid://gitlab/Note/80", "author": "weasel", "created_at": recent_note_at}],
+    }
+    row_m_trunc = pending(store, marker_truncated, at=collected, ready=collected)
+    assert review_gate._not_recent(cfg, store, row_m_trunc, marker_truncated, collected) is None
 
 
 def test_disagreed_news_fixes_for_specialist_tie_and_repaired_new_information(context):

@@ -1330,11 +1330,18 @@ _HOUSEKEEPING_RUNTIME_GUARD_RE = re.compile(
 _HOUSEKEEPING_TITLE_PAT_RE = re.compile(
     r"(?:"
     r"\brelease\s+checklist\b|\bversion\s+bump\b|\bbump(?:ing)?\s+(?:version|deps|dependencies)\b"
-    r"|\bforward[- ]port(?:ing)?\b.*\bchangelogs?\b|^update\s+changelogs?\b|^(?:[a-z0-9_./-]+:\s+)?clean\s*up\s+comments?\b"
     r"|^fix\s+(?:whitespace|formatting|lint(?:ing)?|clippy)\b|^bump\s+(?:cargo\.lock|lockfile)\b"
     r"|\b(?:cargo|package|yarn|poetry|uv)\.lock\b|\blockfile\b"
     r"|\b(?:dependabot|renovate)\b|^(?:chore|ci|typo|housekeeping|l10n|i18n|translations?)\s*:"
     r")|\bminor\s+typo\b|\bfix(?:es|ing)?\s+(?:a\s+)?typo\b",
+    re.I,
+)
+_COMMENT_OR_CHANGELOG_CHORE_RE = re.compile(
+    r"(?:"
+    r"\bforward[- ]port(?:ing)?\b.*\bchangelogs?\b"
+    r"|^update\s+changelogs?\b"
+    r"|^(?:[a-z0-9_./-]+:\s+)?clean\s*up\s+comments?\b"
+    r")",
     re.I,
 )
 _DOC_SHOWCASE_RE = re.compile(
@@ -1552,6 +1559,13 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         _HOUSEKEEPING_BEHAVIOR_CHANGE_RE.search(full_text) or _TITLE_COMPOUND_CHANGE_RE.search(cleaned_title)
     )
     has_material_signal = bool(_INTERNAL_CLEANUP_MATERIAL_SIGNAL_RE.search(full_text))
+    if (
+        not has_behavior_change
+        and not has_material_signal
+        and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
+        and _COMMENT_OR_CHANGELOG_CHORE_RE.search(cleaned_title)
+    ):
+        return "skipped.gate.housekeeping", "Routine checklist or housekeeping item"
     if (
         not has_behavior_change
         and not has_material_signal
