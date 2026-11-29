@@ -1058,6 +1058,15 @@ def _normalize_editorial_labels(result: dict, source: dict, schema: dict) -> Non
         if not tags and result["category"] in SCHEMA["properties"]["tags"]["items"]["enum"]:
             tags = [result["category"]]
         result["tags"] = tags
+    if "products" in result:
+        max_products = schema.get("properties", {}).get("products", {}).get("maxItems")
+        inferred_products = _util.infer_story_products(
+            result["products"],
+            sources=sources,
+            title=result.get("title") or "",
+            summary=result.get("summary") or "",
+        )
+        result["products"] = inferred_products[:max_products] if isinstance(max_products, int) else inferred_products
     _normalize_non_vuln_survey_labels(result, source, schema)
 
 
@@ -1067,17 +1076,29 @@ def _slot_prompt(base_prompt: str, slot_index: int, *, is_update: bool) -> str:
     return base_prompt + hints[slot_index % len(hints)]
 
 
-def _apply_source_tag_limits(limits: dict, bounded: dict, *, prior: dict | None = None) -> dict:
-    """Permit `confirmed` only on enriched official tags and keep tag-only stories off `released`."""
-    if bounded.get("kind") != "tag":
+def _apply_source_tag_limits(
+    limits: dict, bounded: dict, *, prior: dict | None = None, source: dict | None = None
+) -> dict:
+    """Permit `confirmed` only on enriched official tags and keep tag-only/prerelease stories off `released`."""
+    src = source or bounded
+    is_tag = bounded.get("kind") == "tag"
+    is_gh_pre_or_bare = _util.is_github_prerelease_item(src) or _util.is_unenriched_github_bare_tag(src)
+    if not is_tag and not is_gh_pre_or_bare:
         return limits
     out = dict(limits)
-    if (
-        bounded.get("tag_enriched") is True
-        and bounded.get("authority") == "official"
-        and "confirmed" not in out["confidence"]
-    ):
-        out["confidence"] = [*out["confidence"], "confirmed"]
+    if is_tag:
+        if (
+            bounded.get("tag_enriched") is True
+            and bounded.get("authority") == "official"
+            and "confirmed" not in out["confidence"]
+        ):
+            out["confidence"] = [*out["confidence"], "confirmed"]
+    if is_gh_pre_or_bare:
+        if out["state"] != ["merged"] and "tagged" not in out["state"]:
+            out["state"] = [s for s in STATES if s in set(out["state"]) | {"tagged"}]
+        if prior is None or prior.get("confidence") != "confirmed":
+            conf = [c for c in out["confidence"] if c != "confirmed"]
+            out["confidence"] = conf or ["reported"]
     if prior is None or prior.get("state") != "released":
         out["state"] = [s for s in out["state"] if s != "released"]
     return out
@@ -1407,11 +1428,11 @@ class Analyzer(CompletionClient):
     ) -> tuple[dict, str]:
         """Run focused non-thinking metadata & impact pass and validate against source label limits."""
         mi_schema = copy.deepcopy(METADATA_IMPACT_SCHEMA)
-        limits = _apply_source_tag_limits(label_limits([bounded]), bounded)
+        limits = _apply_source_tag_limits(label_limits([source or bounded]), bounded, source=source)
         if (
             bounded.get("authority") == "official"
             and bounded.get("kind") == "feed"
-            and not _util.should_confirm_official_feed(bounded)
+            and not _util.should_confirm_official_feed(source or bounded)
             and "reported" in limits.get("confidence", ())
         ):
             limits["confidence"] = [c for c in limits["confidence"] if c != "confirmed"] or ["reported"]
@@ -1478,10 +1499,14 @@ class Analyzer(CompletionClient):
             "authority": auth,
             **{opt: item[opt] for opt in OPTIONAL_SOURCE_FIELDS if isinstance(item.get(opt), str) and item[opt]},
         }
-        if item.get("kind") == "tag" and item.get("tag_enriched") is True:
+        if item.get("tag_enriched") is True:
             bounded["tag_enriched"] = True
             if kind := tag_enrichment_kind(item):
                 bounded["tag_enrichment_kind"] = kind
+        if item.get("prerelease") is True:
+            bounded["prerelease"] = True
+        if item.get("github_bare_tag") is True:
+            bounded["github_bare_tag"] = True
         if (rule := mandatory_news_rule({**item, "authority": auth})) is not None:
             bounded["mandatory_news_rule"] = rule
         bounded["content"], notes = analysis_context(item)
@@ -1495,7 +1520,7 @@ class Analyzer(CompletionClient):
         # Evidence may quote the description window or any note body the writer saw.
         source = {**item, "authority": bounded["authority"], "content": "\n".join([bounded["content"], *(note["body"] for note in notes)])}
         base_schema = UPDATE_SCHEMA if is_update else SCHEMA
-        schema = _writer_schema(bounded, base_schema, prior=prior, quoted_list=quoted_list)
+        schema = _writer_schema(bounded, base_schema, prior=prior, quoted_list=quoted_list, source=source)
         if digest_mode != "none":
             if (digest_block := self._build_thread_digest(
                 item, notes, is_update=is_update, use_llm=(digest_mode == "llm")
@@ -1594,7 +1619,12 @@ class Analyzer(CompletionClient):
 
 
 def _writer_schema(
-    bounded: dict, base_schema: dict = SCHEMA, *, prior: dict | None = None, quoted_list: bool | None = None
+    bounded: dict,
+    base_schema: dict = SCHEMA,
+    *,
+    prior: dict | None = None,
+    quoted_list: bool | None = None,
+    source: dict | None = None,
 ) -> dict:
     """Constrain quote copying to literal spans of the exact supplied context, and labels to its limits."""
     if quoted_list is None:
@@ -1666,12 +1696,12 @@ def _writer_schema(
     else:
         schema["properties"]["title"]["minLength"] = schema["properties"]["summary"]["minLength"] = 1
     schema["properties"]["evidence"]["minItems"] = 1
-    limits = _apply_source_tag_limits(label_limits([bounded]), bounded, prior=prior)
+    limits = _apply_source_tag_limits(label_limits([source or bounded]), bounded, prior=prior, source=source)
     if prior is not None:
         if prior.get("confidence") == "confirmed":
             limits["confidence"] = ["confirmed"]
         if not (prior.get("state") == "merged" and _all_merge_sources(prior)):
-            has_tag = bounded.get("kind") == "tag" or prior.get("state") == "tagged"
+            has_tag = bounded.get("kind") == "tag" or prior.get("state") == "tagged" or "tagged" in limits["state"]
             allow_released = "released" in limits["state"]
             limits["state"] = [
                 s for s in STATES

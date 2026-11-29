@@ -18,8 +18,9 @@ from .transport import DeadlineReached, FetchError, HttpClient, Response, is_eve
 _HTTP_CLIENT_CLASS = HttpClient
 from .util import (  # noqa: E402
     LIST_ARCHIVE_HOST, _url_host, has_invalid_text_chars, is_dirauth_category_story,
-    is_official_release_announcement, is_trove_item, should_confirm_merged_mr,
-    should_confirm_official_feed, strict_json,
+    is_github_prerelease_item, is_official_release_announcement, is_trove_item,
+    is_unenriched_github_bare_tag, should_confirm_merged_mr, should_confirm_official_feed,
+    strict_json,
 )
 
 _ACRONYM_ALLOWLIST = frozenset({
@@ -992,12 +993,29 @@ def label_limits(sources: list[dict]) -> dict:
     source; a story told only by merge requests is merged and not a release; issues or merge
     requests alone may not carry state released; and non-release verified TROVE advisories must
     stay categorized as security (official security releases may carry security or release)."""
-    confirmable = any((source.get("authority") == "official" and source.get("kind") != "tag")
-                      or (source.get("kind") == "gitlab_mr" and source.get("upstream_state") == "merged")
-                      for source in sources)
-    tagged = any(source.get("kind") == "tag" for source in sources)
+    confirmable = any(
+        (
+            source.get("authority") == "official"
+            and source.get("kind") != "tag"
+            and not is_github_prerelease_item(source)
+            and not is_unenriched_github_bare_tag(source)
+        )
+        or (source.get("kind") == "gitlab_mr" and source.get("upstream_state") == "merged")
+        for source in sources
+    )
+    has_gh_prerelease_or_bare = any(
+        is_github_prerelease_item(source) or is_unenriched_github_bare_tag(source)
+        for source in sources
+    )
+    has_release_capable = any(
+        source.get("kind") not in {"gitlab_issue", "gitlab_mr"}
+        and not is_github_prerelease_item(source)
+        and not is_unenriched_github_bare_tag(source)
+        for source in sources
+    )
+    tagged = any(source.get("kind") == "tag" for source in sources) or has_gh_prerelease_or_bare
     merges = bool(sources) and all(source.get("kind") == "gitlab_mr" for source in sources)
-    gitlab_only = bool(sources) and all(source.get("kind") in {"gitlab_issue", "gitlab_mr"} for source in sources)
+    non_release_only = bool(sources) and not has_release_capable
     trove = any(is_trove_item(source) or source.get("mandatory_news_rule") == "trove" for source in sources)
     official_release = any(
         is_official_release_announcement(source)
@@ -1010,7 +1028,7 @@ def label_limits(sources: list[dict]) -> dict:
     else:
         allowed_states = [
             value for value in STATES
-            if (tagged or value != "tagged") and (not gitlab_only or value != "released")
+            if (tagged or value != "tagged") and (not non_release_only or value != "released")
         ]
     if trove:
         allowed_categories = ["security", "release"] if (official_release and not merges) else ["security"]

@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
+from .schema import PRODUCTS, SOFTWARE
+
 UTC = timezone.utc
 
 
@@ -737,8 +739,124 @@ def item_cluster(item: dict) -> str:
     return "url:" + digest(item_identity(item))
 
 
+_GITHUB_RELEASE_TAG_RE = re.compile(
+    r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/tag/(.+)$",
+    re.I,
+)
+_PRERELEASE_VER_QUAL_RE = re.compile(
+    r"(?<![a-z0-9])v?\d+(?:\.\d+)+[-._~ ]?(?:alpha|beta|rc|pre|dev)(?:[-._~]?\d+)?(?![a-z])",
+    re.I,
+)
+_PRERELEASE_LETTER_QUAL_RE = re.compile(
+    r"(?<![a-z0-9])v?\d+(?:\.\d+)+[-._~]?(?:a|b)\d+(?![a-z])",
+    re.I,
+)
+_PRERELEASE_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9])(?:alpha|beta|rc)(?:[-._~]?\d+)?(?![a-z])"
+    r"|\b(?:pre[- ]?releases?|release[- ]?candidates?)\b"
+    r"|^(?:v?\d+[-._~])?(?:pre|dev)(?:[-._~]?\d+)?$",
+    re.I,
+)
+_PRERELEASE_TITLE_PHRASE_RE = re.compile(
+    r"(?<![a-z0-9])(?:alpha|beta|rc)[-._~ ]?\d+(?![a-z])"
+    r"|\b(?:pre[- ]?releases?|release[- ]?candidates?)\b",
+    re.I,
+)
+_GITHUB_BASE_VERSION_RE = re.compile(r"(?<![^\W_]|\.)v?(\d+(?:\.\d+)+)", re.I)
+
+
+def github_release_repo_and_tag(url: object) -> tuple[str, str] | None:
+    """Extract `(owner/repo, tag)` from a `https://github.com/<owner>/<repo>/releases/tag/<tag>` URL."""
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https" or port is not None or parsed.netloc.lower() not in {"github.com", "www.github.com"}:
+        return None
+    if any(seg in {".", ".."} for seg in unquote(parsed.path).split("/")):
+        return None
+    match = _GITHUB_RELEASE_TAG_RE.match(parsed.path)
+    if not match:
+        return None
+    owner, repo, raw_tag = match.groups()
+    tag = unquote(raw_tag.rstrip("/"))
+    if not tag or owner in {".", ".."} or repo in {".", ".."}:
+        return None
+    return f"{owner}/{repo}", tag
+
+
+def is_prerelease_version(text: object) -> bool:
+    """Return whether `text` carries a pre-release version qualifier (`alpha`, `beta`, `rc`, `pre`, `dev`)."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return bool(
+        _PRERELEASE_VER_QUAL_RE.search(stripped)
+        or _PRERELEASE_LETTER_QUAL_RE.search(stripped)
+        or _PRERELEASE_TOKEN_RE.search(stripped)
+    )
+
+
+def _is_prerelease_title(title: str) -> bool:
+    stripped = title.strip()
+    if not stripped:
+        return False
+    return bool(
+        _PRERELEASE_VER_QUAL_RE.search(stripped)
+        or _PRERELEASE_LETTER_QUAL_RE.search(stripped)
+        or _PRERELEASE_TITLE_PHRASE_RE.search(stripped)
+    )
+
+
+def is_github_prerelease_item(item: object) -> bool:
+    """Return whether `item` is a GitHub release/tag feed entry representing a pre-release."""
+    if not isinstance(item, dict):
+        return False
+    repo_and_tag = github_release_repo_and_tag(item.get("url"))
+    if repo_and_tag is None:
+        return False
+    _, tag = repo_and_tag
+    title = item.get("title") if isinstance(item.get("title"), str) else ""
+    return item.get("prerelease") is True or is_prerelease_version(tag) or _is_prerelease_title(title)
+
+
+def is_unenriched_github_bare_tag(item: object) -> bool:
+    """Return whether `item` is an unenriched bare git tag entry from a GitHub `releases.atom` feed."""
+    return (
+        isinstance(item, dict)
+        and github_release_repo_and_tag(item.get("url")) is not None
+        and item.get("github_bare_tag") is True
+        and item.get("tag_enriched") is not True
+    )
+
+
+def is_literal_tag_stub_story(story: object) -> bool:
+    """Return whether `story` is a deterministic literal tag notice stub awaiting full enrichment."""
+    if not isinstance(story, dict) or story.get("state") != "tagged":
+        return False
+    title = str(story.get("title") or "")
+    summary = str(story.get("summary") or "")
+    return " tag observed: " in title or "This notice records the upstream tag entry linked below." in summary
+
+
 def story_cluster(item: dict) -> str:
-    """Give prose feeds their own identity so review can distinguish new developments."""
+    """Give prose feeds their own identity while consolidating GitHub pre-release series."""
+    if is_github_prerelease_item(item):
+        repo_and_tag = github_release_repo_and_tag(item.get("url"))
+        if repo_and_tag is not None:
+            owner_repo, tag = repo_and_tag
+            title = item.get("title") if isinstance(item.get("title"), str) else ""
+            ver_match = _GITHUB_BASE_VERSION_RE.search(tag) or _GITHUB_BASE_VERSION_RE.search(title)
+            if ver_match:
+                return f"prerelease:github:{owner_repo.lower()}:{ver_match.group(1)}"
     return "url:" + digest(item_identity(item)) if item.get("kind") == "feed" else item_cluster(item)
 
 
@@ -860,6 +978,61 @@ def software_from_sources(sources: Iterable[object]) -> list[str]:
         software = software_from_url(url)
         if software and software not in found:
             found.append(software)
+    return found
+
+
+_SOFTWARE_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("tor-browser", re.compile(r"\btor[- ]browser\b", re.I)),
+    ("snowflake", re.compile(r"\bsnowflake\b", re.I)),
+    ("webtunnel", re.compile(r"\bwebtunnel\b", re.I)),
+    ("lyrebird", re.compile(r"\blyrebird\b", re.I)),
+    ("torspec", re.compile(r"\btorspec\b|\btor[- ]spec(?:ification)?\b", re.I)),
+    ("tails", re.compile(r"\bTails\b|\btails(?=\s+v?\d+\.\d+|\s+(?:release|os|iso|img|usb)\b)")),
+    ("oniux", re.compile(r"\boniux\b", re.I)),
+    ("orbot", re.compile(r"\borbot\b", re.I)),
+    ("arti", re.compile(r"\barti\b", re.I)),
+    ("tor", re.compile(r"\b(?:c[- ]?tor|tor(?!\s*[- ]?\s*(?:browser|project|network|metrics|spec(?:ification)?)\b))\b", re.I)),
+)
+
+
+def infer_story_products(
+    products: Iterable[object],
+    sources: Iterable[object] = (),
+    title: str = "",
+    summary: str = "",
+    *,
+    drop_network_fallback: bool = True,
+) -> list[str]:
+    """Normalize `products`, infer concrete software slugs from sources/title, and optionally drop `network`."""
+    found: list[str] = []
+
+    def _add(slug: object) -> None:
+        if isinstance(slug, str) and slug in PRODUCTS and slug not in found:
+            found.append(slug)
+
+    for product in products or ():
+        _add(product)
+    for entry in sources or ():
+        if isinstance(entry, str):
+            _add(software_from_url(entry))
+            continue
+        if not isinstance(entry, dict):
+            continue
+        _add(software_from_url(entry.get("url")))
+        if (src_prod := entry.get("product")) in SOFTWARE:
+            _add(src_prod)
+        if (pt_family := item_pt_family(entry)) in SOFTWARE:
+            _add(pt_family)
+    if not any(p in SOFTWARE for p in found) and isinstance(title, str) and title:
+        for slug, pattern in _SOFTWARE_TITLE_PATTERNS:
+            if pattern.search(title):
+                _add(slug)
+    if not any(p in SOFTWARE for p in found) and isinstance(summary, str) and summary:
+        for slug, pattern in _SOFTWARE_TITLE_PATTERNS:
+            if slug != "tor" and pattern.search(summary):
+                _add(slug)
+    if drop_network_fallback and any(p in SOFTWARE for p in found):
+        return [p for p in found if p != "network"]
     return found
 
 
@@ -1008,10 +1181,29 @@ _OFFICIAL_FEED_HEDGE_RE = re.compile(
 )
 
 
+def _source_body_text(source: dict) -> str:
+    body = next((source[k] for k in ("source_content", "content", "unquoted_content") if isinstance(source.get(k), str)), "")
+    if not body and isinstance(source.get("passages"), list):
+        body = "\n".join(
+            str(p.get("text") or "")
+            for p in source["passages"]
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        )
+    return body
+
+
 def should_confirm_official_feed(source: dict) -> bool:
-    """Return whether `source` is an official non-tag, non-reply, non-hedged announcement feed."""
+    """Return whether `source` is an official non-tag, non-prerelease, non-reply, non-hedged announcement feed."""
     if not isinstance(source, dict) or source.get("authority") != "official" or source.get("kind") != "feed":
         return False
+    if is_github_prerelease_item(source):
+        return False
+    if github_release_repo_and_tag(source.get("url")) is not None and source.get("tag_enriched") is not True:
+        if source.get("github_bare_tag") is True:
+            return False
+        body = _source_body_text(source).strip()
+        if not body or body.rstrip(".").casefold() == "no content":
+            return False
     title = str(source.get("title") or "")
     _, is_reply = _strip_subject_prefixes(title)
     if is_reply:
@@ -1023,13 +1215,7 @@ def should_confirm_official_feed(source: dict) -> bool:
 
 def _source_full_text(source: dict) -> str:
     title = source.get("title") if isinstance(source.get("title"), str) else ""
-    body = next((source[k] for k in ("source_content", "content", "unquoted_content") if isinstance(source.get(k), str)), "")
-    if not body and isinstance(source.get("passages"), list):
-        body = "\n".join(
-            str(p.get("text") or "")
-            for p in source["passages"]
-            if isinstance(p, dict) and isinstance(p.get("text"), str)
-        )
+    body = _source_body_text(source)
     comments = (
         str(note.get("body") or "")
         for note in (source.get("public_comments") if isinstance(source.get("public_comments"), list) else ())
@@ -1106,8 +1292,12 @@ def is_dirauth_category_story(sources: Iterable[dict] | None) -> bool:
         if DIRAUTH_NICKNAME_RE.search(title) or re.search(r"\b(?:dirauth|directory\s+authorit\w*|bridge\s+authorit\w*)\b", title, re.I):
             if _DIRAUTH_TITLE_OP_RE.search(title):
                 return True
-        if s.get("authority") != "community":
-            if _DIRAUTH_LIST_FILE_RE.search(text) and _DIRAUTH_TITLE_OP_RE.search(text):
+        is_tpo_core_gitlab = (
+            s.get("kind") in {"gitlab_issue", "gitlab_mr", None}
+            and (gitlab_project_path(s.get("url")) or "").startswith("tpo/core/")
+        )
+        if s.get("authority") != "community" or is_tpo_core_gitlab:
+            if _DIRAUTH_LIST_FILE_RE.search(text) and (_DIRAUTH_TITLE_OP_RE.search(text) or DIRAUTH_NICKNAME_RE.search(text)):
                 return True
             if _DIRAUTH_PORT_AUTH_RE.search(text) and not re.search(r"\b(?:my|our)\s+relays?\b", title, re.I):
                 return True
