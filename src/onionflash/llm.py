@@ -688,18 +688,26 @@ _NON_DEFAULT_EXPERIMENTAL_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_SEVERE_GLOBAL_IMPACT_RE = re.compile(
+    r"\b(?:"
+    r"actively\s+exploited|active\s+attacks?|in\s+the\s+wild|"
+    r"network[- ]wide\s+outage|directory[- ]authority\s+key\s+compromise|"
+    r"default\s+(?:builds?|configs?|configurations?)\s+(?:are\s+)?affected"
+    r")\b",
+    re.IGNORECASE,
+)
+_REPRODUCED_PROD_CRASH_RE = re.compile(
+    r"\breproduc(?:e|es|ed|ing)\s+(?:the\s+)?(?:production|live)\s+(?:crash|bug|failure|dos|issue)\b",
+    re.IGNORECASE,
+)
 _PRODUCTION_DEPLOYMENT_IMPACT_RE = re.compile(
     r"\b(?:"
     r"production\s+(?:deployments?|relays?|bridges?|authorities?|servers?|clients?|traffic|network)|"
     r"deployed\s+(?:relays?|bridges?|infrastructure|authorities?|tor\b)|"
-    r"actively\s+exploited|active\s+attacks?|in\s+the\s+wild|"
-    r"network[- ]wide\s+outage|directory[- ]authority\s+key\s+compromise|"
-    r"default\s+(?:builds?|configs?|configurations?)\s+(?:are\s+)?affected|"
     r"(?:all\s+)?released\s+(?:tor(?:\s+browser)?|arti|snowflake|webtunnel|lyrebird|orbot|tails)\b"
     r"[^.!?\n]{0,60}\b(?:crash\w*|panic\w*|dos|ddos|outage\w*|rce|vulnerabilit\w*|exploit\w*|unreachab\w*)|"
     r"reproduc(?:e|es|ed|ing)\s+(?:the\s+)?(?:production|live|relay|client|startup|reported)\s+"
-    r"(?:crash|bug|failure|dos|issue)|"
-    r"same\s+stack\s+trace"
+    r"(?:crash|bug|failure|dos|issue)"
     r")\b",
     re.IGNORECASE,
 )
@@ -723,8 +731,9 @@ _SECURITY_RELEASE_SIGNAL_RE = re.compile(
 _NEGATED_SECURITY_PREFIX_RE = re.compile(
     r"(?:"
     r"non-\s*$"
-    r"|\b(?:no|not(?:\s+an?)?|without|zero|none|lacks?|neither|nor|never)\s+"
-    r"(?:(?:known|new|reported|outstanding|other|additional)\s+){0,2}$"
+    r"|(?:\b(?:no|not(?:\s+an?)?|without|zero|none|lacks?|neither|nor|never)|(?:\b\w+n't))"
+    r"(?:\s+(?:includ(?:e|es|ing)|contain(?:s|ing)?|address(?:es|ing)?|fix(?:es|ing)?|hav(?:e|ing)|has|ship(?:s|ping)?|bring(?:s|ing)?|introduc(?:e|es|ing)|resolv(?:e|es|ing)|patch(?:es|ing)?))?"
+    r"(?:\s+(?:any|known|new|reported|outstanding|other|additional)){0,3}\s*$"
     r"|\b(?:no|not|without|neither|never)\b[^.!?\n;,]{0,40}\b(?:or|nor)\s+$"
     r")",
     re.IGNORECASE,
@@ -741,15 +750,28 @@ def _has_positive_security_release_signal(text: str) -> bool:
     return False
 
 
-def _has_non_test_runtime_failure(text: str) -> bool:
-    """Return whether `text` states a production/default or non-test runtime crash/failure outside test/experimental sentences."""
-    if _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(text):
+def _has_default_production_impact(text: str) -> bool:
+    """Return whether `text` states production/released impact not scoped to tests or non-default experimental mode."""
+    if _SEVERE_GLOBAL_IMPACT_RE.search(text) or _REPRODUCED_PROD_CRASH_RE.search(text):
         return True
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
         sent = sentence.strip()
         if not sent or _TEST_MENTION_RE.search(sent) or _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
             continue
-        if _RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE.search(sent):
+        if _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(sent):
+            return True
+    return False
+
+
+def _has_non_test_runtime_failure(text: str) -> bool:
+    """Return whether `text` states a production/default or non-test runtime crash/failure outside test/experimental sentences."""
+    if _SEVERE_GLOBAL_IMPACT_RE.search(text) or _REPRODUCED_PROD_CRASH_RE.search(text):
+        return True
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        sent = sentence.strip()
+        if not sent or _TEST_MENTION_RE.search(sent) or _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
+            continue
+        if _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(sent) or _RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE.search(sent):
             return True
     return False
 _TROVE_HIGH_OR_UNAUTH_RE = re.compile(
@@ -789,7 +811,7 @@ def normalize_priority(draft: dict, source: dict) -> str:
     source_text = _unquoted_source_text(source) if isinstance(source, dict) else ""
     combined = f"{draft_text}\n{source_text}".strip()
 
-    has_default_prod_impact = bool(_PRODUCTION_DEPLOYMENT_IMPACT_RE.search(combined))
+    has_default_prod_impact = _has_default_production_impact(combined)
     has_non_test_runtime = _has_non_test_runtime_failure(combined)
     is_official_sec_release = any(
         (is_official_release_announcement(src) or src.get("mandatory_news_rule") == "release_announcement")

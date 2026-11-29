@@ -2890,6 +2890,9 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
     # Negated security release wording must not trigger the high-priority security floor.
     for negated_content in (
         "Tor 0.4.9.16 is now available. This release contains no security fixes.",
+        "Tor 0.4.9.16 is now available. This release does not include security fixes.",
+        "Tor 0.4.9.16 is now available. This release does not contain security fixes.",
+        "Tor 0.4.9.16 is now available. It doesn't address any known security issues.",
         "Tor 0.4.9.16 is now available. This is not a security release; it only updates packaging.",
         "Tor 0.4.9.16 released without security fixes, updating build scripts.",
     ):
@@ -2919,7 +2922,8 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         positive_rel,
     ) == "high"
 
-    # Production crash that also mentions a reproducing unit test must not be capped as test-only.
+    # Production crash that also mentions a reproducing unit test must not be capped as test-only,
+    # whereas test-only stack-trace matches and released-software experimental-only failures must stay normal.
     prod_crash_with_unit_test = item(
         kind="issue",
         authority="official",
@@ -2936,6 +2940,28 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         analysis(title="Tor relays crash on startup with default settings", priority="high"),
         prod_crash_with_unit_test,
     ) == "high"
+
+    unit_tests_same_trace = item(
+        kind="issue",
+        title="Unit test failures in relay parser",
+        content="Two unit tests fail with the same stack trace.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Two Tor unit tests fail with the same stack trace", priority="critical"),
+        unit_tests_same_trace,
+    ) == "normal"
+
+    released_exp_only = item(
+        kind="issue",
+        title="Experimental mode crash on released Tor relays",
+        content="All released Tor relays crash when the non-default experimental mode is enabled. Default builds are unaffected.",
+        labels=[],
+    )
+    assert normalize_priority(
+        analysis(title="Released Tor relays crash under experimental mode", priority="critical"),
+        released_exp_only,
+    ) == "normal"
 
     # 4. Analyzer applies normalize_priority across default and metadata/polish paths.
     cfg = copy.deepcopy(DEFAULTS)
