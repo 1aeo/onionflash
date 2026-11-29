@@ -2963,15 +2963,18 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         released_exp_only,
     ) == "normal"
 
-    # Negated default-build impact claims keep experimental failures capped, whereas affirmative default impact stays uncapped.
+    # Negated and non-default/test-scoped default-build impact claims keep failures capped,
+    # whereas affirmative default impact stays uncapped.
     for negated_default in (
         "No default builds are affected; crash occurs only with experimental mode enabled.",
         "Experimental mode crash: default builds are not affected.",
         "This experimental feature crash does not affect default builds.",
+        "Only non-default builds are affected by this experimental mode crash.",
+        "Default builds are affected only when running unit tests. Runtime operation is unaffected.",
     ):
         assert normalize_priority(
-            analysis(title="Experimental feature crash report", priority="critical"),
-            item(kind="issue", title="Experimental crash", content=negated_default, labels=[]),
+            analysis(title="Experimental or test-only crash report", priority="critical"),
+            item(kind="issue", title="Scoped crash report", content=negated_default, labels=[]),
         ) == "normal"
 
     assert normalize_priority(
@@ -2979,7 +2982,7 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         item(
             kind="issue",
             title="Relay crash in default and experimental mode",
-            content="Default builds are affected alongside experimental mode.",
+            content="Default builds are affected. Experimental mode is also affected.",
             labels=[],
         ),
     ) == "critical"

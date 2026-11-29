@@ -696,14 +696,12 @@ _SEVERE_GLOBAL_IMPACT_RE = re.compile(
     re.IGNORECASE,
 )
 _DEFAULT_BUILDS_AFFECTED_RE = re.compile(
-    r"\b(?:"
-    r"default\s+(?:builds?|configs?|configurations?|settings?)\s+(?:are\s+|remain\s+)?affected"
-    r"|affect(?:s|ed|ing)?\s+default\s+(?:builds?|configs?|configurations?|settings?)"
-    r")\b",
+    r"(?<!non-)(?<!non )\bdefault\s+(?:builds?|configs?|configurations?|settings?)\s+(?:are\s+|remain\s+)?affected\b"
+    r"|\baffect(?:s|ed|ing)?\s+default\s+(?:builds?|configs?|configurations?|settings?)\b",
     re.IGNORECASE,
 )
 _NEGATED_DEFAULT_IMPACT_PREFIX_RE = re.compile(
-    r"(?:\b(?:no|not|without|never|neither|nor|none|zero)\b|\b\w+n't)\s*$",
+    r"(?:(?:\b(?:no|not|without|never|neither|nor|none|zero|non)\b|\b\w+n't)\s*|non-\s*)$",
     re.IGNORECASE,
 )
 _REPRODUCED_PROD_CRASH_RE = re.compile(
@@ -775,17 +773,17 @@ def _has_default_production_impact(text: str) -> bool:
         return True
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
         sent = sentence.strip()
-        if not sent:
-            continue
-        if _has_positive_default_builds_affected(sent):
-            return True
-        if _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
+        if not sent or _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
             continue
         if _REPRODUCED_PROD_CRASH_RE.search(sent):
             return True
         if _TEST_MENTION_RE.search(sent):
             continue
-        if _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(sent) or _RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE.search(sent):
+        if (
+            _has_positive_default_builds_affected(sent)
+            or _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(sent)
+            or _RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE.search(sent)
+        ):
             return True
     return False
 _TROVE_HIGH_OR_UNAUTH_RE = re.compile(
