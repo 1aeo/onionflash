@@ -18,9 +18,9 @@ from .transport import DeadlineReached, FetchError, HttpClient, Response, is_eve
 _HTTP_CLIENT_CLASS = HttpClient
 from .util import (  # noqa: E402
     LIST_ARCHIVE_HOST, _url_host, has_invalid_text_chars, is_dirauth_category_story,
-    is_github_prerelease_item, is_official_release_announcement, is_trove_item,
-    is_unenriched_github_bare_tag, should_confirm_merged_mr, should_confirm_official_feed,
-    strict_json,
+    is_github_prerelease_item, is_official_psa_announcement, is_official_release_announcement,
+    is_trove_item, is_unenriched_github_bare_tag, should_confirm_merged_mr,
+    should_confirm_official_feed, strict_json,
 )
 
 _ACRONYM_ALLOWLIST = frozenset({
@@ -1000,6 +1000,7 @@ def label_limits(sources: list[dict]) -> dict:
             and not is_github_prerelease_item(source)
             and not is_unenriched_github_bare_tag(source)
         )
+        or (is_official_psa_announcement(source) and should_confirm_official_feed(source))
         or (source.get("kind") == "gitlab_mr" and source.get("upstream_state") == "merged")
         for source in sources
     )
@@ -1008,7 +1009,7 @@ def label_limits(sources: list[dict]) -> dict:
         for source in sources
     )
     has_release_capable = any(
-        source.get("kind") not in {"gitlab_issue", "gitlab_mr"}
+        source.get("kind") not in {"gitlab_issue", "gitlab_mr", "hackerone"}
         and not is_github_prerelease_item(source)
         and not is_unenriched_github_bare_tag(source)
         for source in sources

@@ -22,10 +22,11 @@ from onionflash.store import (
 )
 from onionflash.util import (
     DEFAULT_TOR_CORE_USERS, cve_ids, digest, effective_authority, has_dirauth_signal,
-    is_dirauth_category_story, is_housekeeping_item, is_official_release_announcement,
-    is_pt_high_impact, is_tor_core_item, is_torproject_new_thread, is_trove_item,
-    item_pt_family, mandatory_news_rule, should_confirm_merged_mr, tor_core_user_set,
-    trove_ids,
+    is_dirauth_category_story, is_hackerone_item, is_housekeeping_item,
+    is_official_psa_announcement, is_official_release_announcement, is_pt_high_impact,
+    is_tor_core_item, is_torproject_new_thread, is_trove_item, item_pt_family,
+    mandatory_news_rule, should_confirm_merged_mr, should_confirm_official_feed, story_cluster,
+    tor_core_user_set, trove_ids,
 )
 
 
@@ -1791,3 +1792,85 @@ def test_housekeeping_item_skips_indirect_dep_bumps_and_metrics_guards_preservin
     ]
     for safe_item in protected:
         assert is_housekeeping_item(safe_item) is None
+
+
+def test_official_psa_standing_and_hackerone_kind_downstream_compatibility(tmp_path):
+    """Allow confirmed confidence only on unhedged @torproject.org non-reply [PSA] posts, and support kind='hackerone'."""
+    psa_url = "https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/message/PSA1/"
+    psa = {
+        "id": "psa-1",
+        "kind": "feed",
+        "authority": "project-sender",
+        "sender_domain": "torproject.org",
+        "url": psa_url,
+        "title": "[tor-relays] [PSA] Tor Relay Operators: Upgrade to 0.4.9.17",
+        "content": "Operators running relays on affected platforms should upgrade to 0.4.9.17.",
+        "published_at": DATE,
+        "updated_at": DATE,
+        "product": "tor",
+        "labels": [],
+    }
+    assert is_official_psa_announcement(psa) is True
+    assert should_confirm_official_feed(psa) is True
+    assert "confirmed" in llm.label_limits([psa])["confidence"]
+
+    non_psa = {**psa, "title": "[tor-relays] Relay bandwidth observations"}
+    psa_reply = {**psa, "title": "[tor-relays] Re: [PSA] Tor Relay Operators: Upgrade to 0.4.9.17"}
+    psa_prefix_reply = {**psa, "title": "Re: [tor-relays] [PSA] Upgrade"}
+    psa_inner_reply = {**psa, "title": "[PSA] Re: Upgrade"}
+    psa_trusted = {**psa, "authority": "trusted-operator", "sender_domain": "1aeo.com"}
+    psa_other_domain = {**psa, "sender_domain": "example.org"}
+    psa_issue = {**psa, "kind": "gitlab_issue"}
+    for non_qual in (non_psa, psa_reply, psa_prefix_reply, psa_inner_reply, psa_trusted, psa_other_domain, psa_issue):
+        assert is_official_psa_announcement(non_qual) is False
+        assert should_confirm_official_feed(non_qual) is False
+        assert "confirmed" not in llm.label_limits([non_qual])["confidence"]
+
+    hedged_psa = {**psa, "title": "[tor-relays] [PSA] Suspected relay mirror compromise"}
+    assert is_official_psa_announcement(hedged_psa) is True
+    assert should_confirm_official_feed(hedged_psa) is False
+    assert "confirmed" not in llm.label_limits([hedged_psa])["confidence"]
+
+    pkt_psa, _ = source_packet.build_packet(
+        None,
+        psa,
+        {"sources": [{"id": psa["id"], "url": psa["url"]}]},
+        {"sources": []},
+        psa["id"],
+    )
+    assert pkt_psa["sources"][0]["official_psa"] is True
+    assert "confirmed" in llm.label_limits(pkt_psa["sources"])["confidence"]
+
+    pkt_non_psa, _ = source_packet.build_packet(
+        None,
+        {**non_psa, "id": "non-psa-1"},
+        {"sources": [{"id": "non-psa-1", "url": non_psa["url"]}]},
+        {"sources": []},
+        "non-psa-1",
+    )
+    assert "official_psa" not in pkt_non_psa["sources"][0]
+    assert "confirmed" not in llm.label_limits(pkt_non_psa["sources"])["confidence"]
+
+    # Native kind="hackerone" works across util, store, label_limits, and source_packet.
+    h1 = _story_item(
+        id="h1-native-1",
+        kind="hackerone",
+        authority="hackerone",
+        url="https://hackerone.com/reports/999001",
+        title="Tor Browser 16.0 is released? No, parser flaw",
+        content="Disclosed HackerOne report (torproject): https://hackerone.com/reports/999001\nSeverity: high\nState: resolved",
+        labels=["hackerone", "severity::high"],
+    )
+    assert is_hackerone_item(h1) is True
+    assert story_cluster(h1).startswith("url:")
+    h1_limits = llm.label_limits([h1])
+    assert "confirmed" not in h1_limits["confidence"]
+    assert "released" not in h1_limits["state"]
+    with Store(tmp_path / "h1.sqlite3") as store:
+        assert store.ingest(h1, DATE) is True
+        [row] = store.pending(5, DATE)
+        assert row["priority_score"] >= HACKERONE_PRIORITY
+    pkt_h1, _ = source_packet.build_packet(
+        None, h1, {"sources": [{"id": h1["id"], "url": h1["url"]}]}, {"sources": []}, h1["id"],
+    )
+    assert pkt_h1["sources"][0]["kind"] == "hackerone" and pkt_h1["sources"][0]["authority"] == "hackerone"

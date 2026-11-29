@@ -9,7 +9,8 @@ from .comments import analysis_context
 from .llm import is_quoted_list_post, unquoted_mail_text
 from .util import (
     GITLAB_PROJECT_PATH, canonical_url, digest, effective_authority, gitlab_url_variants,
-    mandatory_news_rule, plain_text, safe_canonical_url, saved_object, tag_enrichment_kind,
+    is_official_psa_announcement, mandatory_news_rule, plain_text, safe_canonical_url,
+    saved_object, tag_enrichment_kind,
 )
 
 
@@ -264,6 +265,8 @@ def build_packet(
             unit["github_bare_tag"] = True
         if rule is not None:
             unit["mandatory_news_rule"] = rule
+        if is_official_psa_announcement({**item, "authority": auth}):
+            unit["official_psa"] = True
         if item.get("closed_at"):
             unit["closed_at"] = item["closed_at"]
         if captured:

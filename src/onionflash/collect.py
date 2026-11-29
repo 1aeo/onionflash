@@ -1010,6 +1010,192 @@ def _gitlab(
     raise CollectionError("GitLab scan catching up", items, params["updated_after"], catching_up=True)
 
 
+_HACKERONE_TEAM_RE = re.compile(r"[a-z0-9_-]{1,64}")
+_HACKERONE_REPORT_URL_RE = re.compile(r"https://hackerone\.com/reports/\d+")
+_HACKERONE_PAGE_SIZE = 25
+_HACKERONE_QUERY = """query HacktivitySearchQuery($queryString: String!, $from: Int, $size: Int, $sort: SortInput) {
+  search(
+    index: CompleteHacktivityReportIndex
+    query_string: $queryString
+    from: $from
+    size: $size
+    sort: $sort
+  ) {
+    total_count
+    nodes {
+      ... on HacktivityDocument {
+        id
+        severity_rating
+        cve_ids
+        latest_disclosable_activity_at
+        disclosed
+        report {
+          id
+          title
+          url
+          disclosed_at
+          substate
+          report_generated_content {
+            hacktivity_summary
+          }
+        }
+      }
+    }
+  }
+}"""
+
+
+def _valid_hackerone_report_url(raw_url: object) -> str | None:
+    """Validate and canonicalize a `https://hackerone.com/reports/<digits>` URL."""
+    if not isinstance(raw_url, str) or not raw_url:
+        return None
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    canon = safe_canonical_url(raw_url.rstrip("/"))
+    if not canon or not _HACKERONE_REPORT_URL_RE.fullmatch(canon):
+        return None
+    return canon
+
+
+def _hackerone(
+    client: HttpClient,
+    source: dict,
+    url: str,
+    state: dict,
+    settings: dict,
+    started: str,
+    *,
+    request_url: str | None = None,
+) -> dict:
+    """Collect disclosed HackerOne hacktivity reports via unauthenticated GraphQL search."""
+    team = source.get("hackerone_team")
+    if not isinstance(team, str) or not _HACKERONE_TEAM_RE.fullmatch(team):
+        raise CollectionError("Invalid hackerone_team")
+    lookback_days = int(settings.get("lookback_days", 14))
+    overlap_seconds = int(settings.get("overlap_seconds", 900))
+    content_chars = int(settings.get("content_chars", 20000))
+    max_pages = max(1, int(source.get("max_pages") or settings.get("max_pages", 5)))
+    max_items = max(1, int(source.get("max_items") or settings.get("max_items_per_source", 250)))
+    lookback_cutoff = after(-lookback_days * 86400, started)
+    raw_wm = state.get("watermark")
+    wm_stamp = timestamp(raw_wm, "") if isinstance(raw_wm, str) and raw_wm else ""
+    cutoff = max(lookback_cutoff, wm_stamp) if wm_stamp else lookback_cutoff
+    target_url = request_url or url
+    items: list[dict] = []
+    item_source = (
+        {**source, "authority": "hackerone"}
+        if source.get("authority") in {None, "", "community", "development"}
+        else source
+    )
+
+    for page_idx in range(max_pages):
+        offset = page_idx * _HACKERONE_PAGE_SIZE
+        payload = {
+            "operationName": "HacktivitySearchQuery",
+            "variables": {
+                "queryString": f'team_handle:"{team}" AND disclosed:true',
+                "size": _HACKERONE_PAGE_SIZE,
+                "from": offset,
+                "sort": {"field": "latest_disclosable_activity_at", "direction": "DESC"},
+            },
+            "query": _HACKERONE_QUERY,
+        }
+        try:
+            body = client.request(
+                "POST",
+                target_url,
+                headers={"accept": "application/json"},
+                json_body=payload,
+            ).json()
+        except FetchError as exc:
+            raise CollectionError(str(exc), items, None) from exc
+        if not isinstance(body, dict):
+            raise CollectionError("HackerOne returned an unexpected response", items, None)
+        if body.get("errors"):
+            raise CollectionError("HackerOne GraphQL returned errors", items, None)
+        data = body.get("data")
+        search = data.get("search") if isinstance(data, dict) else None
+        if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
+            raise CollectionError("HackerOne returned an unexpected response", items, None)
+        nodes = search["nodes"]
+        total_count = search.get("total_count")
+        reached_cutoff = False
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            if "disclosed" in node and node.get("disclosed") is not True:
+                continue
+            report = node.get("report")
+            if not isinstance(report, dict):
+                continue
+            report_url = _valid_hackerone_report_url(report.get("url"))
+            if report_url is None:
+                continue
+            disclosed_ts = timestamp(report.get("disclosed_at"), "")
+            activity_ts = timestamp(node.get("latest_disclosable_activity_at"), "")
+            if not disclosed_ts and not activity_ts:
+                continue
+            published = disclosed_ts or activity_ts
+            updated = activity_ts or disclosed_ts
+            if min(max(updated, published), started) < cutoff:
+                reached_cutoff = True
+                continue
+            severity = plain_text(node.get("severity_rating"), 64, html=False).lower() or "unspecified"
+            substate = plain_text(report.get("substate"), 64, html=False).lower() or "disclosed"
+            raw_cves = node.get("cve_ids")
+            cves = [
+                cleaned
+                for raw_cve in (raw_cves if isinstance(raw_cves, list) else ())
+                if isinstance(raw_cve, str) and (cleaned := plain_text(raw_cve, 64, html=False).upper())
+            ]
+            rgc = report.get("report_generated_content")
+            raw_summary = rgc.get("hacktivity_summary") if isinstance(rgc, dict) else ""
+            summary_text = plain_text(raw_summary, content_chars, html=False)
+            lines = [
+                f"Disclosed HackerOne report ({team}): {report_url}",
+                f"Severity: {severity}",
+                f"State: {substate}",
+            ]
+            if cves:
+                lines.append(f"CVE: {', '.join(cves)}")
+            if summary_text:
+                lines.append(f"Summary: {summary_text}")
+            content = plain_text("\n".join(lines), content_chars, html=False)
+            labels = ["hackerone"]
+            if severity in {"low", "medium", "high", "critical"}:
+                labels.append(f"severity::{severity}")
+            try:
+                item = make_item(
+                    item_source,
+                    report_url,
+                    report.get("title", ""),
+                    content,
+                    published,
+                    updated,
+                    labels=labels,
+                    title_html=False,
+                    observed=started,
+                )
+            except (ValueError, TypeError):
+                continue
+            if item["title"]:
+                items.append(item)
+                if len(items) >= max_items:
+                    break
+        if (
+            len(items) >= max_items
+            or reached_cutoff
+            or len(nodes) < _HACKERONE_PAGE_SIZE
+            or (isinstance(total_count, int) and offset + len(nodes) >= total_count)
+        ):
+            break
+    return {"items": items, "url": url, "watermark": after(-overlap_seconds, started)}
+
+
 def collect_source(
     client: HttpClient, source: dict, state: dict, settings: dict, started: str
 ) -> dict:
@@ -1027,6 +1213,8 @@ def collect_source(
             if source["kind"] == "metrics_timeline":
                 from .timeline import collect_timeline
                 return collect_timeline(client, source, url, state, settings, started, request_url=request_url)
+            if source["kind"] == "hackerone":
+                return _hackerone(client, source, url, state, settings, started, request_url=request_url)
             return _gitlab(client, source, url, state, settings, started, request_url=request_url)
         except CollectionError as exc:
             last_error = str(exc)
