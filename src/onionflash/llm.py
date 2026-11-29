@@ -845,7 +845,11 @@ _NEGATED_TROVE_CLAUSE_RE = re.compile(
     r"(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|lead(?:\s+to)?|result(?:\s+in)?|"
     r"(?:an?\s+|the\s+|any\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code))"
     r")"
-    r"(?:(?![.!?\n;]|\b(?:but|yet|however|though|instead|while)\b).)*",
+    r"(?:(?![.!?\n;]|,\s*(?:but|yet|however|though|instead|while)\b|\b(?:but|yet|however|though|instead|while)\b).)*",
+    re.IGNORECASE,
+)
+_AUTHENTICATED_ACTOR_RE = re.compile(
+    r"\b(?:authenticated|privileged|authorized|logged[- ]in|registered|admin(?:istrator)?)\b",
     re.IGNORECASE,
 )
 
@@ -856,8 +860,18 @@ def _has_positive_trove_high_signal(text: str) -> bool:
     # negated predicates (e.g. "cannot induce packet reordering, but can crash") do not poison later impacts.
     scoped_text = _NEGATED_TROVE_CLAUSE_RE.sub(" ", text)
     for match in _TROVE_HIGH_OR_UNAUTH_RE.finditer(scoped_text):
-        trailing_clause = re.split(r"[.!?\n;,]|\b(?:but|yet|however)\b", match.group(0), flags=re.IGNORECASE)[-1]
-        if _NEGATED_TROVE_INNER_RE.search(trailing_clause):
+        clauses = re.split(
+            r"[.!?\n;]|\b(?:but|yet|however|though|whereas|while)\b|,(?!\s*(?:like|and|or)\b)",
+            match.group(0),
+            flags=re.IGNORECASE,
+        )
+        if _NEGATED_TROVE_INNER_RE.search(clauses[-1]):
+            continue
+        if len(clauses) > 1 and any(
+            _AUTHENTICATED_ACTOR_RE.search(clause)
+            and not re.search(r"\bunauthenticated\b", clause, re.IGNORECASE)
+            for clause in clauses
+        ):
             continue
         window = scoped_text[max(0, match.start() - 60) : match.start()]
         clause_prefix = re.split(r"[.!?\n;,]|\bbut\b", window, flags=re.IGNORECASE)[-1]

@@ -2972,6 +2972,19 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         neg_with_pos_unauth_trove,
     ) == "high"
 
+    auth_contrast_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42310",
+        title="TROVE-2026-040: Authenticated relay crash",
+        content="Severity: low. Unauthenticated users cannot crash relays, but authenticated users can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-040: Authenticated relay crash", priority="normal"),
+        auth_contrast_trove,
+    ) == "normal"
+
     # An unqualified draft headline ("Tor relays crash") must not override experimental-only
     # or test-only restrictions in the summary and grounded source.
     assert normalize_priority(
