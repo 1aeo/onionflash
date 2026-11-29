@@ -1512,3 +1512,137 @@ def test_long_thread_digest_excludes_quotes_and_binds_chronological_timeline():
         {"quote": "Still investigating the cause.", "author": "bob", "url": f"{URL}#note_4"},
     ]
     assert edge_res["anchors"][0]["quote"] in u2028_note["body"]
+
+
+def test_graphql_issue_lifecycle_sync_transitions_and_prioritizes_developing_stories(comments_env, monkeypatch):
+    """Sync GitLab issue state/closedAt via GraphQL, handle reopenings, and prioritize developing stories."""
+    cfg, store = comments_env
+    assert "state" in comments.QUERY and "closedAt" in comments.QUERY
+
+    # 1) fetch_comments normalizes state case-insensitively, validates/caps closedAt, and ignores unknown/opened closedAt.
+    monkeypatch.setattr(comments, "now_iso", lambda: "2026-11-10T12:00:00Z")
+    resp_closed = gql_notes_response([], as_dict=True)
+    resp_closed["data"]["project"]["issue"].update(state="CLOSED", closedAt="2099-01-01T00:00:00Z")
+    win_closed = fetch_comments(FakeClient([Response(200, json.dumps(resp_closed).encode(), {}, ENDPOINT)]), issue_source(), _issue())
+    assert win_closed.upstream_state == "closed" and win_closed.closed_at == "2026-11-10T12:00:00Z"
+
+    resp_bad_date = gql_notes_response([], as_dict=True)
+    resp_bad_date["data"]["project"]["issue"].update(state="closed", closedAt="not-a-timestamp")
+    win_bad = fetch_comments(FakeClient([Response(200, json.dumps(resp_bad_date).encode(), {}, ENDPOINT)]), issue_source(), _issue())
+    assert win_bad.upstream_state == "closed" and win_bad.closed_at == ""
+
+    resp_opened = gql_notes_response([], as_dict=True)
+    resp_opened["data"]["project"]["issue"].update(state="OPENED", closedAt="2026-11-09T00:00:00Z")
+    win_opened = fetch_comments(FakeClient([Response(200, json.dumps(resp_opened).encode(), {}, ENDPOINT)]), issue_source(), _issue())
+    assert win_opened.upstream_state == "opened" and win_opened.closed_at == ""
+
+    resp_unknown = gql_notes_response([], as_dict=True)
+    resp_unknown["data"]["project"]["issue"].update(state="locked", closedAt="2026-11-09T00:00:00Z")
+    win_unknown = fetch_comments(FakeClient([Response(200, json.dumps(resp_unknown).encode(), {}, ENDPOINT)]), issue_source(), _issue())
+    assert win_unknown.upstream_state == "" and win_unknown.closed_at == ""
+
+    # 2) Published developing story closed via GraphQL triggers store.ingest -> update review -> refresh eligibility.
+    _limits(monkeypatch, INTERVAL_SECONDS=30)
+    opened = _issue(
+        title="Investigating relay descriptor stall",
+        content="Operators are investigating a relay descriptor stall across guards.",
+        upstream_state="opened",
+        published_at=DATE,
+        updated_at=DATE,
+    )
+    assert store.ingest(dict(opened), DATE)
+    row0 = store.pending(1, DATE)[0]
+    w0 = Writer(analysis(
+        title="Investigating relay descriptor stall",
+        summary="Operators are investigating a relay descriptor stall across guards.",
+        state="developing",
+        confidence="reported",
+        evidence=["investigating a relay descriptor stall"],
+    ))
+    assert run_gate(cfg, store, row0, w0, observed=DATE)["status"] == "published"
+    story_id = store.stories()[0]["id"]
+
+    t_close = "2026-11-10T11:30:00Z"
+    t_check = "2026-11-10T12:00:00Z"
+    monkeypatch.setattr(comments, "now_iso", lambda: t_check)
+    close_resp = gql_notes_response([], as_dict=True)
+    close_resp["data"]["project"]["issue"].update(state="closed", closedAt=t_close)
+    rep1 = enrich_with_client(cfg, store, FakeClient([Response(200, json.dumps(close_resp).encode(), {}, ENDPOINT)]), t_check)
+    assert rep1["checked"] == 1 and rep1["changed"] == 1
+
+    queued = store.pending(1, t_check)[0]
+    saved_closed = json.loads(queued["payload"])
+    assert saved_closed["upstream_state"] == "closed"
+    assert saved_closed["closed_at"] == t_close
+    assert saved_closed["updated_at"] == t_close
+
+    # Same closed state/closedAt on next poll is a no-op (no duplicate re-queue).
+    t_next = "2026-11-10T12:01:00Z"
+    assert enrich_with_client(cfg, store, FakeClient([Response(200, json.dumps(close_resp).encode(), {}, ENDPOINT)]), t_next)["changed"] == 0
+
+    upd = update_analysis(
+        update="Upstream maintainers closed the issue.",
+        state="resolved",
+        confidence="reported",
+        evidence=["Investigating relay descriptor stall"],
+    )
+    assert run_gate(cfg, store, store.pending(1, t_next)[0], Writer(upd), Reviewer(verdict(update=True)), t_next)["status"] == "published"
+    resolved_story = next(s for s in store.stories() if s["id"] == story_id)
+    assert resolved_story["state"] == "resolved" and resolved_story["updates"][-1]["at"] == t_close
+    assert [c["story_id"] for c in store.refresh_candidates(limit=5)] == [story_id]
+
+    # 3) Reopening a closed issue via GraphQL transitions upstream_state back to opened and clears closed_at.
+    t_reopen = "2026-11-11T09:00:00Z"
+    monkeypatch.setattr(comments, "now_iso", lambda: t_reopen)
+    reopen_resp = gql_notes_response([], as_dict=True)
+    reopen_resp["data"]["project"]["issue"].update(state="opened", closedAt=None)
+    rep_reopen = enrich_with_client(cfg, store, FakeClient([Response(200, json.dumps(reopen_resp).encode(), {}, ENDPOINT)]), t_reopen)
+    assert rep_reopen["changed"] == 1
+    reopened_row = store.pending(1, t_reopen)[0]
+    reopened_payload = json.loads(reopened_row["payload"])
+    assert reopened_payload["upstream_state"] == "opened"
+    assert "closed_at" not in reopened_payload
+    assert reopened_payload["updated_at"] == t_reopen
+
+    # 4) _candidates prioritizes published developing stories ahead of fixed stories without clobbering rotation_cursor.
+    _limits(monkeypatch, MAX_ISSUES_PER_RUN=2, MAX_ISSUES_PER_SOURCE=2, INTERVAL_SECONDS=30)
+    with store.db:
+        store.db.execute("DELETE FROM items")
+        store.db.execute("DELETE FROM stories")
+        store.db.execute("DELETE FROM comment_cache")
+        store.db.execute("DELETE FROM comment_sources")
+    for idx, st in enumerate(("fixed", "fixed", "fixed", "developing", "developing"), 1):
+        iss = _issue(
+            url=URL.replace("41473", str(5000 + idx)),
+            title=f"Issue {idx}",
+            content=f"Body for issue {idx} with enough text for story.",
+            published_at=f"2026-11-08T10:0{idx}:00Z",
+            updated_at=f"2026-11-08T10:0{idx}:00Z",
+        )
+        seed_story(
+            store,
+            iss,
+            analysis(title=f"Story {idx}", state=st, evidence=[f"Body for issue {idx}"]),
+            key=f"k-{idx}",
+            at=f"2026-11-08T10:0{idx}:00Z",
+        )
+    c_client = _Issues()
+    enrich_with_client(cfg, store, c_client, "2026-11-12T00:00:00Z")
+    assert [iid for _, iid in c_client.seen] == ["5005", "5004"]
+    assert store.db.execute("SELECT rotation_cursor FROM comment_sources").fetchone()[0] == ""
+    enrich_with_client(cfg, store, c_client, "2026-11-12T00:00:10Z")
+    assert len(c_client.seen) == 4 and set(iid for _, iid in c_client.seen[2:]) <= {"5001", "5002", "5003"}
+    assert store.db.execute("SELECT rotation_cursor FROM comment_sources").fetchone()[0] != ""
+
+    # With 3 developing issues and per-source cap 2, least-recently-checked advances cleanly.
+    iss6 = _issue(
+        url=URL.replace("41473", "5006"),
+        title="Issue 6",
+        content="Body for issue 6 with enough text for story.",
+        published_at="2026-11-08T10:06:00Z",
+        updated_at="2026-11-08T10:06:00Z",
+    )
+    seed_story(store, iss6, analysis(title="Story 6", state="developing", evidence=["Body for issue 6"]), key="k-6", at="2026-11-08T10:06:00Z")
+    c_client2 = _Issues()
+    enrich_with_client(cfg, store, c_client2, "2026-11-12T00:05:00Z")
+    assert [iid for _, iid in c_client2.seen] == ["5006", "5005"]

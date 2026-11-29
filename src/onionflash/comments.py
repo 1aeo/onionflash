@@ -28,7 +28,7 @@ QUERY = """query PublicIssueNotes($project: ID!, $iid: String!, $size: Int!) {
   project(fullPath: $project) {
     id fullPath visibility webUrl
     issue(iid: $iid) {
-      iid confidential webUrl
+      iid confidential state closedAt webUrl
       notes(last: $size) { nodes { id body createdAt lastEditedAt internal system url author { username } } }
     }
   }
@@ -129,6 +129,8 @@ class _CommentWindow(list):
         graphql_truncated: bool | None = None,
         graphql_floor_key: tuple[str, int, str] | None = None,
         seen_node_keys: set[str] | frozenset[str] = frozenset(),
+        upstream_state: str = "",
+        closed_at: str = "",
     ):
         super().__init__(notes)
         self.truncated = bool(truncated)
@@ -136,6 +138,8 @@ class _CommentWindow(list):
         self.graphql_truncated = self.truncated if graphql_truncated is None else bool(graphql_truncated)
         self.graphql_floor_key = graphql_floor_key
         self.seen_node_keys = frozenset(seen_node_keys)
+        self.upstream_state = upstream_state
+        self.closed_at = closed_at
 
 
 def _identity(source):
@@ -292,6 +296,12 @@ def fetch_comments(client, source, item):
             or issue.get("iid") != iid or not isinstance(issue.get("webUrl"), str)
             or canonical_url(issue["webUrl"]) != issue_url):
         raise CommentError("Public issue identity not verified")
+    raw_state = issue.get("state")
+    norm_state = raw_state.strip().lower() if isinstance(raw_state, str) else ""
+    upstream_state = norm_state if norm_state in {"opened", "closed"} else ""
+    raw_closed = issue.get("closedAt")
+    closed_ts = timestamp(raw_closed, "") if upstream_state == "closed" and isinstance(raw_closed, str) else ""
+    closed_at = min(closed_ts, received) if closed_ts else ""
     connection = issue.get("notes")
     if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
         raise CommentError("Public notes unavailable")
@@ -415,6 +425,8 @@ def fetch_comments(client, source, item):
         graphql_truncated=graphql_truncated,
         graphql_floor_key=min(node_floor_keys, default=None),
         seen_node_keys=seen_node_keys,
+        upstream_state=upstream_state,
+        closed_at=closed_at,
     )
 
 
@@ -1045,6 +1057,25 @@ def _compose(
         result["dirauth_notes"] = dirauth_list
     else:
         result.pop("dirauth_notes", None)
+    fetched_state = notes.upstream_state if isinstance(notes, _CommentWindow) else ""
+    fetched_closed = notes.closed_at if isinstance(notes, _CommentWindow) else ""
+    if fetched_state == "closed":
+        was_closed = result.get("upstream_state") == "closed"
+        closed_at = min(fetched_closed, checked) if fetched_closed else ""
+        if not was_closed:
+            result["upstream_state"] = "closed"
+            if closed_at:
+                result["closed_at"] = closed_at
+            else:
+                result.pop("closed_at", None)
+            result["updated_at"] = max(result.get("updated_at") or "", closed_at or checked)
+        elif closed_at and closed_at != result.get("closed_at"):
+            result["closed_at"] = closed_at
+            result["updated_at"] = max(result.get("updated_at") or "", closed_at)
+    elif fetched_state == "opened" and result.get("upstream_state") == "closed":
+        result["upstream_state"] = "opened"
+        result.pop("closed_at", None)
+        result["updated_at"] = max(result.get("updated_at") or "", checked)
     if result.get("authority") == "development":
         result["authority"] = effective_authority(result, dirauth_users, tor_core_users)
     elif (
@@ -1134,10 +1165,35 @@ def _candidates(store, source, observed, key):
         " ORDER BY i.status<>'pending',c.next_fetch_at,i.id LIMIT ?", (observed, source["id"], limit)).fetchall()
     recent = store.db.execute(select + " AND i.status='pending' AND i.last_seen>=? ORDER BY i.priority_score DESC,i.last_seen DESC,i.id LIMIT ?",
                              (*args, after(-CANDIDATE_DAYS * 86400, observed), limit)).fetchall()
-    published = store.db.execute(select + " AND i.story_id IS NOT NULL AND i.id>? ORDER BY i.id LIMIT ?", (*args, cursor, limit)).fetchall()
+    developing_expr = (
+        "EXISTS(SELECT 1 FROM stories s WHERE s.id=i.story_id AND typeof(s.payload)='text'"
+        " AND json_valid(s.payload) AND json_type(s.payload)='object'"
+        " AND json_extract(s.payload,'$.state')='developing')"
+    )
+    developing = store.db.execute(
+        f"SELECT {columns} FROM items i LEFT JOIN comment_cache c ON c.item_id=i.id "
+        f"WHERE i.source_id=? AND {due}{unlocked} AND i.story_id IS NOT NULL AND {developing_expr} "
+        "ORDER BY COALESCE(CASE WHEN c.source_key=? THEN c.checked_at END,'') ASC,i.last_seen DESC,i.id LIMIT ?",
+        (*args, key, limit),
+    ).fetchall()
+    published = list(developing)
     if len(published) < limit:
-        published += store.db.execute(select + " AND i.story_id IS NOT NULL AND i.id<=? ORDER BY i.id LIMIT ?", (*args, cursor, limit - len(published))).fetchall()
-    groups = ([(row, False) for row in recent], [(row, True) for row in published])
+        rem = limit - len(published)
+        tail = store.db.execute(
+            select + f" AND i.story_id IS NOT NULL AND NOT {developing_expr} AND i.id>? ORDER BY i.id LIMIT ?",
+            (*args, cursor, rem),
+        ).fetchall()
+        if len(tail) < rem:
+            tail += store.db.execute(
+                select + f" AND i.story_id IS NOT NULL AND NOT {developing_expr} AND i.id<=? ORDER BY i.id LIMIT ?",
+                (*args, cursor, rem - len(tail)),
+            ).fetchall()
+        published.extend(tail)
+    developing_ids = {row["id"] for row in developing}
+    groups = (
+        [(row, False) for row in recent],
+        [(row, "developing" if row["id"] in developing_ids else True) for row in published],
+    )
     if not recent_first:
         groups = groups[::-1]
     selected = {row["id"]: {**dict(row), "_comments_history": None} for row in requested}
@@ -1150,9 +1206,12 @@ def _candidates(store, source, observed, key):
 def _finish_check(
     db, source_id: str, row: dict, key: str, checked_at: str, next_fetch_at: str, *, failures: int = 0, error: str | None = None
 ) -> None:
-    if row["_comments_history"]:
+    history = row["_comments_history"]
+    if history is True:
         db.execute("UPDATE comment_sources SET rotation_cursor=?,recent_first=1 WHERE source_id=?", (row["id"], source_id))
-    elif row["_comments_history"] is not None:  # a requested check takes no rotation turn
+    elif history == "developing":
+        db.execute("UPDATE comment_sources SET recent_first=1 WHERE source_id=?", (source_id,))
+    elif history is not None:  # a requested check takes no rotation turn
         db.execute("UPDATE comment_sources SET recent_first=0 WHERE source_id=?", (source_id,))
     db.execute("INSERT OR REPLACE INTO comment_cache VALUES(?,?,?,?,?,?)", (row["id"], key, checked_at, next_fetch_at, failures, error))
 

@@ -1349,3 +1349,278 @@ def test_cross_product_release_rollout_related_and_can_route(context):
         verdict("approve", same_story=arti_142["id"]),
         arti_142["id"],
     ) is False
+
+
+def test_cross_repo_cve_trove_and_dirauth_incident_related_and_routing(context):
+    """Surface and route cross-repo CVE/TROVE and dirauth-nickname+topic matches while blocking nickname-only mismatches."""
+    cfg, store = context
+    now_at = "2026-11-10T12:00:00Z"
+    old_at = "2026-09-01T12:00:00Z"  # > 45d before now_at
+
+    # 1) Cross-repo CVE & TROVE matching across webtunnel / snowflake / tor within 90d.
+    wt_cve = seed_source_story(
+        store,
+        item(
+            product="webtunnel",
+            url="https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel/-/work_items/101",
+            title="WebTunnel HTTP Upgrade bug",
+            content="Tracks parser flaw in WebTunnel.",
+            published_at="2026-10-01T00:00:00Z",
+            updated_at="2026-10-01T00:00:00Z",
+        ),
+        draft=analysis(
+            title="WebTunnel HTTP Upgrade bug",
+            summary="Tracks WebTunnel parser flaw.",
+            why_it_matters="Assigned CVE-2026-77777 upstream.",
+            products=["webtunnel"],
+            evidence=["Tracks parser flaw in WebTunnel."],
+        ),
+        at="2026-10-01T00:00:00Z",
+    )
+    sf_trove = seed_source_story(
+        store,
+        item(
+            product="snowflake",
+            url="https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/work_items/202",
+            title="Snowflake broker advisory TROVE-2026-009",
+            content="Advisory TROVE-2026-009 affects pluggable transport bridges.",
+            published_at="2026-10-05T00:00:00Z",
+            updated_at="2026-10-05T00:00:00Z",
+        ),
+        draft=analysis(
+            title="Snowflake broker advisory TROVE-2026-009",
+            summary="Advisory TROVE-2026-009 affects pluggable transport bridges.",
+            why_it_matters="",
+            products=["snowflake"],
+            evidence=["Advisory TROVE-2026-009 affects pluggable transport bridges."],
+        ),
+        at="2026-10-05T00:00:00Z",
+    )
+
+    tor_cve_item = item(
+        product="tor",
+        url="https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/message/CVE77777/",
+        title="[tor-relays] PSA on CVE-2026-77777 mitigation",
+        content="Operators deploying bridges should apply the CVE-2026-77777 patch.",
+        published_at=now_at,
+        updated_at=now_at,
+    )
+    tor_cve_row = pending(store, tor_cve_item, now_at)
+    assert (wt_cve["id"], "references CVE-2026-77777") in candidate.related(store.db, tor_cve_row, tor_cve_item)
+    prep_cve = store.prepare_candidate(
+        tor_cve_row,
+        analysis(
+            title="PSA on CVE-2026-77777 mitigation",
+            summary="Operators should apply the CVE-2026-77777 patch.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["Operators deploying bridges should apply the CVE-2026-77777 patch."],
+        ),
+        now_at,
+    )
+    assert review_gate._can_route(
+        prep_cve["candidate"], prep_cve, verdict("approve", same_story=wt_cve["id"]), wt_cve["id"],
+    ) is True
+
+    wt_trove_item = item(
+        product="webtunnel",
+        url="https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/message/TROVE009/",
+        title="[tor-relays] TROVE-2026-009 update for WebTunnel operators",
+        content="TROVE-2026-009 mitigation steps for operators.",
+        published_at=now_at,
+        updated_at=now_at,
+    )
+    wt_trove_row = pending(store, wt_trove_item, now_at)
+    assert (sf_trove["id"], "references TROVE-2026-009") in candidate.related(store.db, wt_trove_row, wt_trove_item)
+    prep_trove = store.prepare_candidate(
+        wt_trove_row,
+        analysis(
+            title="TROVE-2026-009 update for WebTunnel operators",
+            summary="Mitigation steps for TROVE-2026-009.",
+            why_it_matters="",
+            products=["webtunnel"],
+            evidence=["TROVE-2026-009 mitigation steps for operators."],
+        ),
+        now_at,
+    )
+    stripped_trove = {
+        **prep_trove,
+        "coverage": {
+            "prior_story": None,
+            "recent": [{k: v for k, v in e.items() if k != "related"} for e in prep_trove["coverage"]["recent"]],
+            "truncated": False,
+        },
+    }
+    assert review_gate._can_route(
+        prep_trove["candidate"], stripped_trove, verdict("approve", same_story=sf_trove["id"]), sf_trove["id"],
+    ) is True
+
+    # 2) Cross-repo Directory Authority incident/IP matching within 45d and nickname-only rejection.
+    maatuska_ip = seed_source_story(
+        store,
+        item(
+            product="tor",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42001",
+            title="Update maatuska IPv6 address and ORPort in auth_dirs.inc",
+            content="Updates maatuska IPv6 address and ORPort in auth_dirs.inc.",
+            published_at="2026-10-25T00:00:00Z",
+            updated_at="2026-10-25T00:00:00Z",
+        ),
+        draft=analysis(
+            title="Update maatuska IPv6 address and ORPort in auth_dirs.inc",
+            summary="Tor updates the IPv6 address and ORPort for directory authority maatuska.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["Updates maatuska IPv6 address and ORPort in auth_dirs.inc."],
+        ),
+        at="2026-10-25T00:00:00Z",
+    )
+    maatuska_ntp = seed_source_story(
+        store,
+        item(
+            product="tor",
+            url="https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/message/MNTP1/",
+            title="[tor-relays] Directory authority maatuska resolves temporary NTP clock skew",
+            content="Operators reported and resolved a temporary NTP clock-skew warning on directory authority maatuska.",
+            published_at="2026-11-01T00:00:00Z",
+            updated_at="2026-11-01T00:00:00Z",
+        ),
+        draft=analysis(
+            title="Directory authority maatuska resolves temporary NTP clock skew",
+            summary="Operators resolved a brief NTP clock-skew warning on directory authority maatuska.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["temporary NTP clock-skew warning on directory authority maatuska."],
+        ),
+        at="2026-11-01T00:00:00Z",
+    )
+    sekhmet_key = seed_source_story(
+        store,
+        item(
+            product="tor",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42002",
+            title="Remove sekhmet signing key after suspected host intrusion",
+            content="Requests removing sekhmet signing key from auth_dirs.inc after suspected host intrusion.",
+            published_at="2026-11-05T00:00:00Z",
+            updated_at="2026-11-05T00:00:00Z",
+        ),
+        draft=analysis(
+            title="Remove sekhmet signing key after suspected host intrusion",
+            summary="Issue requests removing sekhmet signing key after suspected host intrusion.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["removing sekhmet signing key from auth_dirs.inc after suspected host intrusion."],
+        ),
+        at="2026-11-05T00:00:00Z",
+    )
+    moria_old_ip = seed_source_story(
+        store,
+        item(
+            product="tor",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41001",
+            title="Update moria1 IPv4 address in auth_dirs.inc",
+            content="Updates moria1 IPv4 address in auth_dirs.inc.",
+            published_at=old_at,
+            updated_at=old_at,
+        ),
+        draft=analysis(
+            title="Update moria1 IPv4 address in auth_dirs.inc",
+            summary="Updates moria1 IPv4 address in auth_dirs.inc.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["Updates moria1 IPv4 address in auth_dirs.inc."],
+        ),
+        at=old_at,
+    )
+
+    arti_maatuska_ip = item(
+        product="arti",
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/2201",
+        title="Update maatuska IPv6 address in Arti default directory authority list",
+        content="Updates the IPv6 address for directory authority maatuska.",
+        published_at=now_at,
+        updated_at=now_at,
+    )
+    arti_ip_row = pending(store, arti_maatuska_ip, now_at)
+    rel_ip = dict(candidate.related(store.db, arti_ip_row, arti_maatuska_ip))
+    assert rel_ip.get(maatuska_ip["id"]) == "shared authority address"
+    assert rel_ip.get(maatuska_ntp["id"]) == "shared authority"
+
+    prep_ip = store.prepare_candidate(
+        arti_ip_row,
+        analysis(
+            title="Update maatuska IPv6 address in Arti",
+            summary="Arti updates maatuska IPv6 address in its default directory authority list.",
+            why_it_matters="",
+            products=["arti"],
+            evidence=["Updates the IPv6 address for directory authority maatuska."],
+        ),
+        now_at,
+    )
+    stripped_ip = {
+        **prep_ip,
+        "coverage": {
+            "prior_story": None,
+            "recent": [{k: v for k, v in e.items() if k != "related"} for e in prep_ip["coverage"]["recent"]],
+            "truncated": False,
+        },
+    }
+    assert review_gate._can_route(
+        prep_ip["candidate"], stripped_ip, verdict("approve", same_story=maatuska_ip["id"]), maatuska_ip["id"],
+    ) is True
+    assert review_gate._can_route(
+        prep_ip["candidate"], prep_ip, verdict("approve", same_story=maatuska_ntp["id"]), maatuska_ntp["id"],
+    ) is False
+
+    arti_sekhmet_key = item(
+        product="arti",
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/2202",
+        title="Remove sekhmet identity key from default authority list",
+        content="Removes sekhmet authority key after host compromise.",
+        published_at=now_at,
+        updated_at=now_at,
+    )
+    arti_key_row = pending(store, arti_sekhmet_key, now_at)
+    rel_key = dict(candidate.related(store.db, arti_key_row, arti_sekhmet_key))
+    assert rel_key.get(sekhmet_key["id"]) == "shared authority key"
+    prep_key = store.prepare_candidate(
+        arti_key_row,
+        analysis(
+            title="Remove sekhmet identity key from Arti",
+            summary="Arti removes sekhmet authority key.",
+            why_it_matters="",
+            products=["arti"],
+            evidence=["Removes sekhmet authority key after host compromise."],
+        ),
+        now_at,
+    )
+    assert review_gate._can_route(
+        prep_key["candidate"], prep_key, verdict("approve", same_story=sekhmet_key["id"]), sekhmet_key["id"],
+    ) is True
+
+    # > 45d old dirauth IP change is not surfaced as a 45d topic match and does not cross-product route.
+    arti_moria_old = item(
+        product="arti",
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/2203",
+        title="Update moria1 IPv4 address in Arti",
+        content="Updates moria1 IPv4 address in Arti.",
+        published_at=now_at,
+        updated_at=now_at,
+    )
+    arti_moria_row = pending(store, arti_moria_old, now_at)
+    rel_moria = dict(candidate.related(store.db, arti_moria_row, arti_moria_old))
+    assert rel_moria.get(moria_old_ip["id"]) == "shared authority"
+    prep_moria = store.prepare_candidate(
+        arti_moria_row,
+        analysis(
+            title="Update moria1 IPv4 address in Arti",
+            summary="Updates moria1 IPv4 address in Arti.",
+            why_it_matters="",
+            products=["arti"],
+            evidence=["Updates moria1 IPv4 address in Arti."],
+        ),
+        now_at,
+    )
+    assert review_gate._can_route(
+        prep_moria["candidate"], prep_moria, verdict("approve", same_story=moria_old_ip["id"]), moria_old_ip["id"],
+    ) is False

@@ -617,19 +617,98 @@ def _stories_for_identifier(db, identifier: str, extractor) -> list[dict]:
         story = saved_object(story_row["payload"])
         if not story:
             continue
-        text = "\n".join(str(story.get(k) or "") for k in ("title", "summary", "why_it_matters", "latest_update"))
+        text = "\n".join([
+            *(str(story.get(k) or "") for k in ("title", "summary", "why_it_matters", "latest_update")),
+            *(str(s.get("title") or "") for s in (story.get("sources") or ()) if isinstance(s, dict)),
+        ])
         updates = "\n".join(str(u.get("text") or "") for u in (story.get("updates") or ()) if isinstance(u, dict))
         if identifier in extractor({"title": text, "content": updates}):
             ids.append(story_row["id"])
     for item_row in db.execute(
         f"SELECT story_id,CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload "
-        f"FROM items WHERE payload LIKE ? AND {_MAPPED_PREDICATE}",
+        f"FROM items WHERE payload LIKE ? AND {_MAPPED_PREDICATE} ORDER BY last_seen DESC,id",
         (pattern, UNVERIFIED_ROUTE),
     ).fetchall():
         mapped_item = saved_object(item_row["payload"])
         if mapped_item and identifier in extractor(mapped_item):
             ids.append(item_row["story_id"])
     return _unique_live_stories(db, ids)
+
+
+_DIRAUTH_ADDRESS_TOPIC_RE = re.compile(
+    r"\b(?:"
+    r"ipv[46]|dual[- ]stack|orport|dirport|ip\s+address(?:es)?|"
+    r"address\s+(?:(?:is|are|was|were|will\s+be|being)\s+)?(?:change|chang\w*|updat\w*|migrat\w*|transition\w*)|"
+    r"(?:new|chang\w*|updat\w*|migrat\w*|mov\w*|rotat\w*)\s+(?:[a-z0-9_'-]+\s+){0,2}"
+    r"(?:ip\b|ipv[46]\b|address(?:es)?\b|(?:or|dir)?ports?\b)|"
+    r"ip\s+(?:(?:is|are|was|were|will\s+be|being)\s+)?(?:change|chang\w*|updat\w*|migrat\w*|mov\w*|rotat\w*)|"
+    r"ports?\s+(?:change|chang\w*|updat\w*)"
+    r")\b",
+    re.I,
+)
+_DIRAUTH_KEY_TOPIC_RE = re.compile(
+    r"\b(?:"
+    r"v3ident|(?:signing|identity|authority)\s+keys?|"
+    r"key\s+(?:compromis\w*|remov\w*|rotat\w*|revok\w*|expir\w*|regenerat\w*|replac\w*|re-?key\w*|material)|"
+    r"(?:compromis\w*|remov\w*|rotat\w*|revok\w*|regenerat\w*|replac\w*|untrusted|distrust\w*)\s+"
+    r"(?:[a-z0-9_'-]+\s+){0,3}(?:keys?|v3ident|cert(?:ificate)?s?)|"
+    r"(?:authority|signing|identity)\s+cert(?:ificate)?s?|"
+    r"cert(?:ificate)?s?\s+(?:expir\w*|rotat\w*|renew\w*|replac\w*|revok\w*)|"
+    r"host\s+intrusion|compromis\w*|breach\w*"
+    r")\b",
+    re.I,
+)
+_DIRAUTH_LIST_TARGET_RE = re.compile(
+    r"\b(?:auth_dirs\.inc|(?:dirauth|directory\s+authorit\w*|default\s+authorit\w*|authority)\s+list|default\s+(?:directory\s+)?authorit\w*)\b",
+    re.I,
+)
+_DIRAUTH_LIST_ACTION_RE = re.compile(
+    r"\b(?:add(?:s|ed|ing)?(?!\s+(?:ip|ipv[46]|address|orport|dirport)\b)|remov\w*|retir\w*|drop(?:s|ped|ping)?|decommission\w*)\b",
+    re.I,
+)
+
+
+def _dirauth_nicknames(text: str) -> set[str]:
+    return {m.group(0).casefold() for m in DIRAUTH_NICKNAME_RE.finditer(text)} if text else set()
+
+
+def dirauth_topics(text: str) -> set[str]:
+    """Return normalized operational directory-authority topic classes mentioned in `text`."""
+    if not text:
+        return set()
+    topics: set[str] = set()
+    if _DIRAUTH_ADDRESS_TOPIC_RE.search(text):
+        topics.add("address")
+    if _DIRAUTH_KEY_TOPIC_RE.search(text):
+        topics.add("key")
+    if _DIRAUTH_LIST_TARGET_RE.search(text) and _DIRAUTH_LIST_ACTION_RE.search(text):
+        topics.add("auth_list")
+    return topics
+
+
+def shared_dirauth_event(
+    item_text: str,
+    target_text: str,
+    *,
+    item: dict | None = None,
+    target: dict | None = None,
+) -> str | None:
+    """Return a shared dirauth operational topic when both texts share a nickname and topic within 45 days."""
+    if not (_dirauth_nicknames(item_text) & _dirauth_nicknames(target_text)):
+        return None
+    shared = dirauth_topics(item_text) & dirauth_topics(target_text)
+    if not shared:
+        return None
+    if isinstance(item, dict) and isinstance(target, dict):
+        item_stamp = item.get("published_at") or item.get("updated_at")
+        target_stamp = target.get("updated_at")
+        if isinstance(item_stamp, str) and item_stamp and isinstance(target_stamp, str) and target_stamp:
+            try:
+                if target_stamp < after(-THREAD_WINDOW_DAYS * 86400, item_stamp):
+                    return None
+            except ValueError:
+                return None
+    return sorted(shared)[0]
 
 
 def _stories_for_trove(db, trove_id: str) -> list[dict]:
@@ -872,23 +951,36 @@ def related(db, row: dict, item: dict, exclude: set[str] | frozenset[str] = froz
                 _add(sid, f"mentions {prod.replace('-', ' ')} {ver}")
                 if len(pairs) >= RELATED_LIMIT:
                     break
-        item_auths = {m.group(0).casefold() for m in DIRAUTH_NICKNAME_RE.finditer(item_text)}
+        item_auths = _dirauth_nicknames(item_text)
         item_tokens = _rare_tokens(item_text)
         item_pt = item_pt_family(item)
         pub_stamp = item.get("published_at") or item.get("updated_at")
+        cutoff_45d = None
         cutoff_90d = None
         if isinstance(pub_stamp, str) and pub_stamp:
             try:
+                cutoff_45d = after(-THREAD_WINDOW_DAYS * 86400, pub_stamp)
                 cutoff_90d = after(-LEXICAL_WINDOW_DAYS * 86400, pub_stamp)
             except ValueError:
+                cutoff_45d = None
                 cutoff_90d = None
         if len(pairs) < RELATED_LIMIT and (item_auths or ((len(item_tokens) >= 2 or item_pt is not None) and cutoff_90d is not None)):
             if item_auths:
-                for sid, _, _, stext, _ in candidates:
-                    if item_auths & {m.group(0).casefold() for m in DIRAUTH_NICKNAME_RE.finditer(stext)}:
-                        _add(sid, "shared authority")
-                        if len(pairs) >= RELATED_LIMIT:
-                            break
+                item_auth_topics = dirauth_topics(item_text)
+                if item_auth_topics and cutoff_45d is not None:
+                    for sid, _, upd_at, stext, _ in candidates:
+                        if sid in seen or not (isinstance(upd_at, str) and upd_at >= cutoff_45d):
+                            continue
+                        if (item_auths & _dirauth_nicknames(stext)) and (shared_topics := item_auth_topics & dirauth_topics(stext)):
+                            _add(sid, f"shared authority {sorted(shared_topics)[0]}")
+                            if len(pairs) >= RELATED_LIMIT:
+                                break
+                if len(pairs) < RELATED_LIMIT:
+                    for sid, _, _, stext, _ in candidates:
+                        if item_auths & _dirauth_nicknames(stext):
+                            _add(sid, "shared authority")
+                            if len(pairs) >= RELATED_LIMIT:
+                                break
             if len(pairs) < RELATED_LIMIT and len(item_tokens) >= 2 and cutoff_90d is not None:
                 window_entries = [
                     (sid, upd_at, _rare_tokens(stext))
