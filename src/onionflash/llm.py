@@ -822,6 +822,10 @@ _NEGATED_TROVE_PREFIX_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_DENIAL_MODIFIERS_RE = (
+    r"(?:(?:(?!only\b|just\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)"
+    r"(?:\w+ly|yet|even|still|quite|considered)\s+){0,3})"
+)
 _NEGATED_TROVE_INNER_RE = re.compile(
     r"(?:"
     r"\bwithout\s+(?:allowing|enabling|causing|inducing|triggering|leading\s+to|resulting\s+in|executing|"
@@ -829,7 +833,8 @@ _NEGATED_TROVE_INNER_RE = re.compile(
     r"|\b(?:cannot|can't|unable\s+to|never|impossible)\b[^.!?\n;,]{0,30}"
     r"\b(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code)"
     r"|\b(?:not|no|\w+n't)\b\s+(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|"
-    r"(?:(?:(?!only\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)\w+ly|yet|even|considered)\s+){0,2}possible|"
+    + _DENIAL_MODIFIERS_RE
+    + r"possible|"
     r"(?:an?\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*))"
     r"|\b(?:neither|nor)\b[^.!?\n;,]{0,30}\b(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code|exploit\w*)"
     r")",
@@ -841,8 +846,8 @@ _NEGATED_TROVE_CLAUSE_RE = re.compile(
     r"would\s+not|wouldn't|could\s+not|couldn't|may\s+not|might\s+not|"
     r"(?:is|are|was|were)\s+not|\w+n't)\s+"
     r"(?!only\b|just\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)"
-    r"(?:(?:directly|remotely|easily|actually|successfully|yet)\s+)?"
-    r"(?:be\s+)?(?:used\s+to\s+|exploited\s+to\s+)?"
+    + _DENIAL_MODIFIERS_RE
+    + r"(?:be\s+)?(?:used\s+to\s+|exploited\s+to\s+)?"
     r"(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|caus(?:e|es|ed|ing)|induc(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|execut(?:e|es|ed|ing)|lead(?:\s+to)?|result(?:\s+in)?|"
     r"(?:an?\s+|the\s+|any\s+)?(?:crash\w*|dos|denial[- ]of[- ]service|panic\w*|assert\w*|sigsegv|segfault\w*|exploit\w*|rce|remote\s+code(?:\s+execution)?|arbitrary\s+code))"
     r")"
@@ -855,14 +860,16 @@ _IMPACT_CUE_RE = re.compile(
 )
 _RIGHT_NEGATION_RE = re.compile(
     r"^\s*(?:(?:is|are|was|were)\s+(?:(?:still|currently|presently)\s+)?(?:(?:not|never|no\s+longer)\s+"
-    r"(?:(?:(?!only\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)\w+ly|yet|even|considered)\s+){0,2}"
-    r"(?:possible|feasible|reachable|exploitable|triggered|caused|induced|reproducible)\b|impossible\b)"
-    r"|(?:cannot|can't)\s+(?:(?:(?!only\b|merely\b|simply\b|solely\b|exclusively\b|purely\b)\w+ly|yet|even)\s+){0,2}"
-    r"be\s+(?:triggered|exploited|caused|induced|reproduced|executed)\b)",
+    + _DENIAL_MODIFIERS_RE
+    + r"(?:possible|feasible|reachable|exploitable|triggered|caused|induced|reproducible)\b|impossible\b)"
+    r"|(?:cannot|can't)\s+"
+    + _DENIAL_MODIFIERS_RE
+    + r"be\s+(?:triggered|exploited|caused|induced|reproduced|executed)\b)",
     re.IGNORECASE,
 )
 _CONTRAST_AUTH_ACTOR_RE = re.compile(
-    r"^\s*(?:only\s+|an?\s+|the\s+|other\s+)?\b(?:authenticated|privileged|authorized|logged[- ]in|registered|admin(?:istrator)?)\s+"
+    r"(?:[,;]|\b(?:but|yet|however|though|whereas|while|instead)\b)\s*"
+    r"(?:only\s+|an?\s+|the\s+|other\s+)?\b(?:authenticated|privileged|authorized|logged[- ]in|registered|admin(?:istrator)?)\s+"
     r"(?:users?|attackers?|clients?|peers?|accounts?|admins?|administrators?|operators?|senders?|callers?|members?|parties|actors?)\s+"
     r"(?:can|could|may|might|must|are\s+able\s+to|crash\w*|trigger\w*|caus\w*|execut\w*|exploit\w*)\b",
     re.IGNORECASE,
@@ -876,7 +883,7 @@ def _has_positive_trove_high_signal(text: str) -> bool:
     scoped_text = _NEGATED_TROVE_CLAUSE_RE.sub(" ", text)
     for match in _TROVE_HIGH_OR_UNAUTH_RE.finditer(scoped_text):
         clauses = re.split(
-            r"[.!?\n;]|\b(?:but|however|though|whereas|while|even\s+for)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!n't\s)\byet\b|,(?!\s*(?:like|and|or)\b)",
+            r"[.!?\n;]|\b(?:but|however|though|whereas|while|even\s+for)\b|,(?!\s*(?:like|and|or)\b)",
             match.group(0),
             flags=re.IGNORECASE,
         )
@@ -890,11 +897,7 @@ def _has_positive_trove_high_signal(text: str) -> bool:
         )[0]
         if _RIGHT_NEGATION_RE.match(trailing):
             continue
-        if len(clauses) > 1 and any(
-            _CONTRAST_AUTH_ACTOR_RE.search(clause)
-            and not re.search(r"\bunauthenticated\b", clause, re.IGNORECASE)
-            for clause in clauses
-        ):
+        if _CONTRAST_AUTH_ACTOR_RE.search(match.group(0)):
             continue
         window = scoped_text[max(0, match.start() - 60) : match.start()]
         clause_prefix = re.split(r"[.!?\n;,]|\bbut\b", window, flags=re.IGNORECASE)[-1]

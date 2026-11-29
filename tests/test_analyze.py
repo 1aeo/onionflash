@@ -3115,6 +3115,19 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         crashes_not_yet_possible_trove,
     ) == "normal"
 
+    crashes_not_even_yet_possible_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42321",
+        title="TROVE-2026-051: Relay defensive hardening note",
+        content="Severity: low. Crashes are not even yet possible, even for unauthenticated users.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-051: Relay defensive hardening note", priority="normal"),
+        crashes_not_even_yet_possible_trove,
+    ) == "normal"
+
     # An unqualified draft headline ("Tor relays crash") must not override experimental-only
     # or test-only restrictions in the summary and grounded source.
     assert normalize_priority(
