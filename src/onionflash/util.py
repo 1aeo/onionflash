@@ -1330,11 +1330,15 @@ _HOUSEKEEPING_RUNTIME_GUARD_RE = re.compile(
 _HOUSEKEEPING_TITLE_PAT_RE = re.compile(
     r"(?:"
     r"\brelease\s+checklist\b|\bversion\s+bump\b|\bbump(?:ing)?\s+(?:version|deps|dependencies)\b"
-    r"|\bforward[- ]port\b.*\bchangelogs?\b|^update\s+changelogs?\b|^clean\s*up\s+comments?\b"
+    r"|\bforward[- ]port(?:ing)?\b.*\bchangelogs?\b|^update\s+changelogs?\b|^(?:[a-z0-9_./-]+:\s+)?clean\s*up\s+comments?\b"
     r"|^fix\s+(?:whitespace|formatting|lint(?:ing)?|clippy)\b|^bump\s+(?:cargo\.lock|lockfile)\b"
     r"|\b(?:cargo|package|yarn|poetry|uv)\.lock\b|\blockfile\b"
     r"|\b(?:dependabot|renovate)\b|^(?:chore|ci|typo|housekeeping|l10n|i18n|translations?)\s*:"
     r")|\bminor\s+typo\b|\bfix(?:es|ing)?\s+(?:a\s+)?typo\b",
+    re.I,
+)
+_DOC_SHOWCASE_RE = re.compile(
+    r"^(?:[a-z0-9_./-]+:\s+)?(?:add|create|update)\s+(?:\w+\s+)?showcase\b",
     re.I,
 )
 _DEPENDENCY_CHORE_RE = re.compile(
@@ -1353,6 +1357,10 @@ _INDIRECT_DEP_BUMP_RE = re.compile(
     r"|^(?:[a-z0-9_./-]+:\s+)?(?:bump|update|upgrade)\s+indirect\s+(?:go\s+modules?|dependencies|deps|crates?|packages?)\b"
     r"|^(?:[a-z0-9_./-]+:\s+)?(?:bump|update|upgrade)\s+[a-z0-9_./@-]+(?:\s+(?:crate|module|package|dep(?:endency)?))?\s+"
     r"from\s+v?\d+\.\d+[^\s]*\s+to\s+v?\d+\.\d+[^\s]*\b"
+    r"|^(?:[a-z0-9_./-]+:\s+)?(?:bump|update|upgrade)\s+"
+    r"(?:rust|go|python|node(?:\.js)?|npm|ruby|debian|alpine)\s+"
+    r"(?:crate|module|package|dep(?:endency)?|library)\s+[a-z0-9_./@-]+"
+    r"(?:\s+from\s+v?\d+\.\d+[^\s]*)?\s+to\s+v?\d+\.\d+[^\s]*\b"
     r")",
     re.I,
 )
@@ -1364,13 +1372,14 @@ _DEP_BUMP_RUNTIME_FIX_RE = re.compile(
 )
 _METRICS_GUARD_CHORE_RE = re.compile(
     r"^(?:[a-z0-9_./-]+:\s+)?"
-    r"(?:add|introduce|use|refactor|clean\s*up|implement|update|remove)\s+"
+    r"(?:adds?|introduces?|uses?|refactors?|clean(?:s|ing)?\s*up|implements?|updates?|removes?)\s+"
     r"(?:an?\s+)?(?:internal\s+)?"
     r"(?:"
-    r"(?-i:[A-Z][A-Za-z0-9]*Guard)\b.*\bmetrics?\b"
+    r"`?(?-i:[A-Z][A-Za-z0-9]*Guard)\b`?.*\bmetrics?\b"
     r"|(?:metrics?[- ]guard|drop[- ]guard)\b.*\bmetrics?\b"
     r"|\bmetrics?\b.*\b(?:drop[- ]guard|metrics?[- ]guard)\b"
     r"|metrics?\s+(?:counter|gauge|histogram|guard|plumbing|instrumentation)\b"
+    r"|(?:basic|internal)\s+(?:[a-z0-9_-]+\s+){0,2}metrics?\b"
     r")",
     re.I,
 )
@@ -1401,7 +1410,7 @@ _TEST_CHORE_RE = re.compile(
     re.I,
 )
 _INTERNAL_CLEANUP_RE = re.compile(
-    r"^(?!.*\b(?:security|advisory|vulnerabilit\w*|regression|api\s+break|breaking|bug|crash(?:es|ed|ing)?|"
+    r"^(?!.*\b(?:security|advisory|vulnerabilit\w*|regression|api\s+break|breaking|bug|bugfix(?:es)?|crash(?:es|ed|ing)?|"
     r"dos|ddos|panic\w*|leak\w*|overflow\w*|protocol|consensus|dirauth)\b)"
     r"(?:[a-z0-9_./-]+:\s+)?"
     r"(?:"
@@ -1567,6 +1576,14 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         return "skipped.gate.housekeeping", "Routine internal metrics instrumentation item"
     if not has_behavior_change and _TEST_CHORE_RE.search(cleaned_title):
         return "skipped.gate.housekeeping", "Routine test suite housekeeping item"
+    if (
+        not has_behavior_change
+        and not has_material_signal
+        and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
+        and not re.search(r"\brelease(?:d|s|ing)?\b", full_text, re.I)
+        and _DOC_SHOWCASE_RE.search(cleaned_title)
+    ):
+        return "skipped.gate.housekeeping", "Routine documentation showcase item"
     if (
         not has_behavior_change
         and not has_material_signal

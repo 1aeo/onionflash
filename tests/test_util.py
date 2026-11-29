@@ -1,0 +1,111 @@
+"""Tests for deterministic housekeeping filtering in `onionflash.util`."""
+
+from onionflash.util import is_housekeeping_item
+
+
+def _item(**overrides):
+    base = {
+        "source_id": "gitlab-tor",
+        "kind": "gitlab_mr",
+        "upstream_state": "merged",
+        "url": "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/9001",
+        "title": "Routine update",
+        "content": "Routine internal maintenance.",
+        "author": "contributor",
+        "labels": [],
+        "published_at": "2026-11-10T12:00:00Z",
+        "updated_at": "2026-11-10T12:00:00Z",
+        "public_comments": [],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_housekeeping_filters_renovate_language_prefixed_dep_bumps_preserving_safety():
+    """Skip Renovate-style language-prefixed dep bumps unless security, runtime-fix, or behavior signals exist."""
+    for title in (
+        "Update Rust crate clap to v4.6.8",
+        "Update Rust crate nix to 0.32.0",
+        "Update Rust crate anyhow to v1.0.105",
+        "deps: update go module golang.org/x/net from v0.30.0 to v0.34.0",
+    ):
+        assert is_housekeeping_item(_item(title=title)) == (
+            "skipped.gate.housekeeping",
+            "Routine non-security dependency update",
+        ), title
+
+    protected = [
+        _item(title="Update Rust crate clap to v4.6.8", labels=["Security"]),
+        _item(title="Update Rust crate clap to v4.6.8", content="Mitigates CVE-2026-12345."),
+        _item(title="Update Rust crate clap to v4.6.8", content="Fixes memory leak and runtime crash."),
+        _item(title="Update Rust crate clap to v4.6.8", content="Enables strict parser mode by default."),
+        _item(title="Update Rust crate clap to v4.6.8", content="Updates wire format parsing."),
+    ]
+    for safe_item in protected:
+        assert is_housekeeping_item(safe_item) is None, safe_item
+
+
+def test_housekeeping_filters_metrics_guard_variants_and_basic_metrics_helpers():
+    """Skip backticked/inflected metrics-guard MRs and basic telemetry helpers while guarding real features."""
+    for title in (
+        "Add `CircuitCloseGuard` for metrics",
+        "adds CircuitCloseGuard for circuit-close metrics",
+        "Add basic circuit metrics",
+    ):
+        assert is_housekeeping_item(_item(title=title)) == (
+            "skipped.gate.housekeeping",
+            "Routine internal metrics instrumentation item",
+        ), title
+
+    protected = [
+        _item(title="Add basic circuit metrics", content="Exposes a new Prometheus MetricsPort gauge."),
+        _item(title="Add basic circuit metrics", content="Adds a new torrc configuration option."),
+        _item(title="Add basic circuit metrics", content="Instruments EntryGuard selection rotation."),
+        _item(title="Add basic circuit metrics", content="Adjusts CBT circuit build timeout tracking."),
+        _item(title="Add basic circuit metrics", content="Adds user-visible operator metric output."),
+        _item(title="Add basic circuit metrics", content="Fixes wire protocol stall."),
+        _item(title="Add basic circuit metrics", kind="gitlab_issue", upstream_state="opened"),
+    ]
+    for safe_item in protected:
+        assert is_housekeeping_item(safe_item) is None, safe_item
+
+
+def test_housekeeping_filters_showcase_comment_cleanup_changelogs_and_narrow_todos():
+    """Skip doc showcases, comment cleanups, changelog forward-ports, and narrow TODO cleanups safely."""
+    assert is_housekeeping_item(
+        _item(title="Add Arti showcase", content="Adds an example showcase document.")
+    ) == ("skipped.gate.housekeeping", "Routine documentation showcase item")
+
+    assert is_housekeeping_item(
+        _item(title="forward-port 0.4.9.12 through 0.4.9.17 changelogs")
+    ) == ("skipped.gate.housekeeping", "Routine checklist or housekeeping item")
+
+    for title in (
+        "clean up comments from recent commits",
+        "tor-circmgr: clean up comments from recent commits",
+    ):
+        assert is_housekeeping_item(_item(title=title)) == (
+            "skipped.gate.housekeeping",
+            "Routine checklist or housekeeping item",
+        ), title
+
+    assert is_housekeeping_item(
+        _item(
+            title="chanmgr: Fix the channel selection TODOs",
+            content="Resolves remaining comment TODOs left during trait cleanup.",
+        )
+    ) == ("skipped.gate.housekeeping", "Routine internal refactor or TODO cleanup item")
+
+    protected = [
+        _item(title="Add Arti showcase", content="Demonstrates Tor 1.2.3 release."),
+        _item(title="Add Arti release showcase", content="Documents upcoming changes."),
+        _item(title="Add Arti showcase", content="Demonstrates wire protocol handshake."),
+        _item(title="Add Arti showcase", content="Covers security advisory mitigations."),
+        _item(title="chanmgr: Fix the channel selection TODOs (bugfix)"),
+        _item(title="chanmgr: Fix the channel selection TODOs", content="Fixes crash in channel selection."),
+        _item(title="chanmgr: Fix the channel selection TODOs", content="Changes wire protocol behavior."),
+        _item(title="chanmgr: Fix the channel selection TODOs", content="Fixes consensus dirauth selection."),
+        _item(title="chanmgr: Fix the channel selection TODOs", labels=["Security"]),
+    ]
+    for safe_item in protected:
+        assert is_housekeeping_item(safe_item) is None, safe_item
