@@ -3076,6 +3076,45 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         not_yet_possible_rce_trove,
     ) == "normal"
 
+    adversative_yet_crash_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42318",
+        title="TROVE-2026-048: Relay packet state flaw",
+        content="Severity: low. Unauthenticated attackers cannot induce packet reordering yet can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-048: Relay packet state flaw", priority="normal"),
+        adversative_yet_crash_trove,
+    ) == "high"
+
+    adversative_yet_auth_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42319",
+        title="TROVE-2026-049: Authenticated relay crash follow-up",
+        content="Severity: low. Unauthenticated users cannot induce packet reordering yet authenticated users can crash relays.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-049: Authenticated relay crash follow-up", priority="normal"),
+        adversative_yet_auth_trove,
+    ) == "normal"
+
+    crashes_not_yet_possible_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42320",
+        title="TROVE-2026-050: Relay defensive check note",
+        content="Severity: low. Crashes are not yet possible, even for unauthenticated users.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-050: Relay defensive check note", priority="normal"),
+        crashes_not_yet_possible_trove,
+    ) == "normal"
+
     # An unqualified draft headline ("Tor relays crash") must not override experimental-only
     # or test-only restrictions in the summary and grounded source.
     assert normalize_priority(
