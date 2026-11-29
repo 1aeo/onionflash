@@ -853,7 +853,9 @@ _IMPACT_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _RIGHT_NEGATION_RE = re.compile(
-    r"^\s*(?:is|are|was|were)\s+(?:not\b|never\b|no\s+longer\b|impossible\b)|^\s*(?:cannot|can't)\s+be\s+(?:triggered|exploited|caused|induced|reproduced|executed)\b",
+    r"^\s*(?:(?:is|are|was|were)\s+(?:(?:not|never|no\s+longer)\s+"
+    r"(?:possible|feasible|reachable|exploitable|triggered|caused|induced|reproducible)\b|impossible\b)"
+    r"|(?:cannot|can't)\s+be\s+(?:triggered|exploited|caused|induced|reproduced|executed)\b)",
     re.IGNORECASE,
 )
 _CONTRAST_AUTH_ACTOR_RE = re.compile(

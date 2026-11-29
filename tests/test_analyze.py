@@ -3011,6 +3011,32 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         auth_target_trove,
     ) == "high"
 
+    unblocked_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42313",
+        title="TROVE-2026-043: Sandbox bypass parser flaw",
+        content="Remote code execution is not blocked by the sandbox.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-043: Sandbox bypass parser flaw", priority="normal"),
+        unblocked_rce_trove,
+    ) == "high"
+
+    impossible_rce_trove = item(
+        kind="gitlab_issue",
+        authority="tor-core",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42314",
+        title="TROVE-2026-044: Minor parser hardening note",
+        content="Severity: low. Remote code execution is not possible.",
+        labels=["Security"],
+    )
+    assert normalize_priority(
+        analysis(title="TROVE-2026-044: Minor parser hardening note", priority="normal"),
+        impossible_rce_trove,
+    ) == "normal"
+
     # An unqualified draft headline ("Tor relays crash") must not override experimental-only
     # or test-only restrictions in the summary and grounded source.
     assert normalize_priority(
