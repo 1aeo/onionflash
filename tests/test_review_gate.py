@@ -3877,3 +3877,340 @@ def test_specialist_wave_multi_reask_resume_multiwave_and_budget(context):
     assert s21_rec["hold_code"] == "specialist_budget"
     assert s21_rec["untrusted_proposals"] == []
     assert review_gate.validate_review_state(s21_rec, "held", prep_s21["candidate"], prep_s21) is None
+
+
+def test_zombie_issue_materiality_gate_skips_non_material_comments_and_keeps_material_events(context):
+    """Skip >90-day-old issues whose recent comments lack material events while passing material updates."""
+    cfg, store = context
+    collected = "2026-11-11T15:00:00Z"
+    old_published = "2025-01-10T12:00:00Z"
+    recent_note_at = "2026-11-10T12:00:00Z"
+    issues = "https://gitlab.torproject.org/tpo/core/tor/-/work_items/"
+
+    # 1. Non-material planning comment on >90-day old issue skips deterministically (even if old body mentioned crash).
+    non_material = item(
+        id="zombie-non-material",
+        url=issues + "31001",
+        kind="gitlab_issue",
+        title="Long-term roadmap tracking item",
+        content="Historical crash discussion from 2025.",
+        published_at=old_published,
+        updated_at=recent_note_at,
+        comments_checked_at=collected,
+        comments_source_key="verified",
+        public_comments=[make_note(1, "O3 is planned for Q2 2027, pending O1.", author="nickm", created_at=recent_note_at, url=issues + "31001")],
+    )
+    row_skip = pending(store, non_material, at=collected, ready=collected)
+    writer_skip = Writer()
+    res_skip = run(cfg, store, row_skip, writer_skip, Reviewer(verdict()), collected)
+    assert res_skip == {"status": "ignored", "writer_calls": 0, "review_calls": 0, "cache_hit": False}
+    assert codes(store, row_skip) == ["skipped.gate.not_recent"]
+    skip_row_db = store.db.execute(
+        "SELECT detail_json FROM decision_log WHERE item_id=? ORDER BY id DESC LIMIT 1", (row_skip["id"],)
+    ).fetchone()
+    skip_detail = json.loads(skip_row_db[0])
+    assert skip_detail["developed_at"] == recent_note_at
+    assert skip_detail["skip_reason"] == "non_material_old_issue"
+    last_err = store.db.execute("SELECT last_error FROM items WHERE id=?", (row_skip["id"],)).fetchone()[0]
+    assert old_published in last_err and recent_note_at in last_err
+
+    # 2. Material technical signal in recent comment passes through to review/publish.
+    material = item(
+        id="zombie-material",
+        url=issues + "31002",
+        kind="gitlab_issue",
+        title="iOS memory limit tracking",
+        content="Tracks memory usage on iOS builds.",
+        published_at=old_published,
+        updated_at=recent_note_at,
+        comments_checked_at=collected,
+        comments_source_key="verified",
+        public_comments=[make_note(
+            2,
+            "Happy Families update helped, but Tor 0.4.9.16 is again using too much RAM near the 50 MB iOS limit.",
+            author="nickm",
+            created_at=recent_note_at,
+            url=issues + "31002",
+        )],
+    )
+    row_mat = pending(store, material, at=collected, ready=collected)
+    res_mat = run(cfg, store, row_mat, Writer(), Reviewer(verdict()), collected)
+    assert res_mat["status"] == "published" and res_mat["writer_calls"] == 1
+
+    # 3. Dirauth outage/incident note passes through, while non-material dirauth note skips.
+    dirauth_non_mat = item(
+        id="zombie-da-nonmat",
+        url=issues + "31003",
+        kind="gitlab_issue",
+        authority="dirauth-operator",
+        title="Authority schedule note",
+        content="Tracks authority planning.",
+        published_at=old_published,
+        updated_at=recent_note_at,
+        comments_checked_at=collected,
+        comments_source_key="verified",
+        dirauth_notes=[make_note(3, "O3 is planned for Q2 2027, pending O1.", author="weasel", created_at=recent_note_at, url=issues + "31003")],
+    )
+    row_da_skip = pending(store, dirauth_non_mat, at=collected, ready=collected)
+    assert run(cfg, store, row_da_skip, Writer(), Reviewer(verdict()), collected)["status"] == "ignored"
+    assert codes(store, row_da_skip) == ["skipped.gate.not_recent"]
+
+    dirauth_outage = item(
+        id="zombie-da-outage",
+        url=issues + "31004",
+        kind="gitlab_issue",
+        authority="dirauth-operator",
+        title="Authority voting monitoring",
+        content="Tracks voting issues.",
+        published_at=old_published,
+        updated_at=recent_note_at,
+        comments_checked_at=collected,
+        comments_source_key="verified",
+        dirauth_notes=[make_note(4, "Consensus voting disrupted across authorities.", author="weasel", created_at=recent_note_at, url=issues + "31004")],
+    )
+    row_da_ok = pending(store, dirauth_outage, at=collected, ready=collected)
+    assert run(cfg, store, row_da_ok, Writer(), Reviewer(verdict()), collected)["status"] == "published"
+
+    # 4. Existing story updates, recently closed issues, high/critical security issues, and <=90-day issues never skip.
+    story_id = seed_story(
+        store,
+        item(id="zombie-seed", url=issues + "31005", title="Existing story", published_at=collected, updated_at=collected),
+        analysis(title="Existing story"),
+        key="seed-k",
+        at=collected,
+    )["id"]
+    update_it = {**non_material, "id": "zombie-existing-upd", "url": issues + "31005-upd"}
+    row_upd = pending(store, update_it, at=collected, ready=collected)
+    with store.db:
+        store.db.execute("UPDATE items SET story_id=? WHERE id=?", (story_id, row_upd["id"]))
+    row_upd = item_row(store, row_upd["id"])
+    assert review_gate._not_recent(cfg, store, row_upd, update_it, collected) is None
+
+    recently_closed = {
+        **non_material,
+        "id": "zombie-closed",
+        "url": issues + "31006",
+        "upstream_state": "closed",
+        "closed_at": recent_note_at,
+    }
+    row_closed = pending(store, recently_closed, at=collected, ready=collected)
+    assert review_gate._not_recent(cfg, store, row_closed, recently_closed, collected) is None
+
+    sec_high = {**non_material, "id": "zombie-sec", "url": issues + "31007", "labels": ["Security", "Severity::high"]}
+    row_sec = pending(store, sec_high, at=collected, ready=collected)
+    assert review_gate._not_recent(cfg, store, row_sec, sec_high, collected) is None
+
+    within_90 = {**non_material, "id": "zombie-80d", "url": issues + "31008", "published_at": "2026-08-25T12:00:00Z"}
+    row_80 = pending(store, within_90, at=collected, ready=collected)
+    assert review_gate._not_recent(cfg, store, row_80, within_90, collected) is None
+
+    # 5. Canonical GitLab MR URLs in recent comments are material, while non-material issue URLs still skip.
+    mr_url_it = {
+        **non_material,
+        "id": "zombie-mr-url",
+        "url": issues + "31009",
+        "public_comments": [make_note(
+            5,
+            "Tracked in https://gitlab.torproject.org/tpo/core/tor/-/merge_requests/12345 for review.",
+            author="nickm",
+            created_at=recent_note_at,
+            url=issues + "31009",
+        )],
+    }
+    row_mr = pending(store, mr_url_it, at=collected, ready=collected)
+    assert run(cfg, store, row_mr, Writer(), Reviewer(verdict()), collected)["status"] == "published"
+
+    commit_url_it = {
+        **non_material,
+        "id": "zombie-commit-url",
+        "url": issues + "31014",
+        "public_comments": [make_note(
+            81,
+            "Landed in https://gitlab.torproject.org/tpo/core/tor/-/commit/abcdef1234 today.",
+            author="nickm",
+            created_at=recent_note_at,
+            url=issues + "31014",
+        )],
+    }
+    row_commit = pending(store, commit_url_it, at=collected, ready=collected)
+    assert run(cfg, store, row_commit, Writer(), Reviewer(verdict()), collected)["status"] == "published"
+
+    issue_url_it = {
+        **non_material,
+        "id": "zombie-issue-url",
+        "url": issues + "31010",
+        "public_comments": [make_note(
+            6,
+            "See https://gitlab.torproject.org/tpo/core/tor/-/issues/12345 for background.",
+            author="nickm",
+            created_at=recent_note_at,
+            url=issues + "31010",
+        )],
+    }
+    row_issue_url = pending(store, issue_url_it, at=collected, ready=collected)
+    assert run(cfg, store, row_issue_url, Writer(), Reviewer(verdict()), collected)["status"] == "ignored"
+    assert codes(store, row_issue_url) == ["skipped.gate.not_recent"]
+
+    # 6. Body-less dirauth_notes markers resolve via public_comments by note_key, and bypass only when truncated.
+    marker_non_mat = {
+        **non_material,
+        "id": "zombie-marker-nonmat",
+        "url": issues + "31011",
+        "authority": "dirauth-operator",
+        "public_comments": [make_note(
+            77, "O3 is planned for Q2 2027, pending O1.",
+            author="weasel", created_at=recent_note_at, url=issues + "31011", kind="DiscussionNote",
+        )],
+        "dirauth_notes": [{"id": "gid://gitlab/Note/77", "author": "weasel", "created_at": recent_note_at}],
+    }
+    row_m_nonmat = pending(store, marker_non_mat, at=collected, ready=collected)
+    assert run(cfg, store, row_m_nonmat, Writer(), Reviewer(verdict()), collected)["status"] == "ignored"
+    assert codes(store, row_m_nonmat) == ["skipped.gate.not_recent"]
+
+    marker_outage = {
+        **marker_non_mat,
+        "id": "zombie-marker-outage",
+        "url": issues + "31012",
+        "public_comments": [make_note(
+            78, "Consensus voting disrupted across authorities.",
+            author="weasel", created_at=recent_note_at, url=issues + "31012", kind="DiscussionNote",
+        )],
+        "dirauth_notes": [{"id": "gid://gitlab/Note/78", "author": "weasel", "created_at": recent_note_at}],
+    }
+    row_m_out = pending(store, marker_outage, at=collected, ready=collected)
+    assert review_gate._not_recent(cfg, store, row_m_out, marker_outage, collected) is None
+
+    marker_truncated = {
+        **marker_non_mat,
+        "id": "zombie-marker-trunc",
+        "url": issues + "31013",
+        "public_comments": [make_note(79, "O3 is planned for Q2 2027, pending O1.", author="nickm", created_at=recent_note_at, url=issues + "31013")],
+        "dirauth_notes": [{"id": "gid://gitlab/Note/80", "author": "weasel", "created_at": recent_note_at}],
+    }
+    row_m_trunc = pending(store, marker_truncated, at=collected, ready=collected)
+    assert review_gate._not_recent(cfg, store, row_m_trunc, marker_truncated, collected) is None
+
+
+def test_disagreed_news_fixes_for_specialist_tie_and_repaired_new_information(context):
+    """Allow specialist news_value ties (including first-entry specialists) and repaired new_information without false disagreed_news."""
+    cfg, store = context
+
+    # Bug A: _is_editorial_news_tie allows specialist verification splits and does not reject first.get("specialists").
+    fake_specs = [{"specialist": s, "request": idx + 2, "verdict": "approve", "same_story": None, "failed": []}
+                  for idx, s in enumerate(review.SPECIALISTS)]
+    assert review_gate._is_editorial_news_tie(
+        [
+            {"stage": "review", "specialists": fake_specs, "result": verdict()},
+            {"stage": "verification", "specialists": fake_specs, "result": verdict("skip", criterion="news_value")},
+        ],
+        mandatory=False,
+    ) is True
+
+    # Bug A integration: review=skip(news_value) vs specialists=approve triggers tiebreak and publishes cleanly.
+    def _skip_rev_approve_spec_factory():
+        class _SplitRevSpec:
+            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
+                       specialist=None, validation_error=None, on_request=None):
+                if on_request:
+                    on_request(1)
+                if not verification:
+                    return verdict("skip", criterion="news_value", update=update)
+                return verdict("approve", update=update)
+        return _SplitRevSpec()
+
+    class _ApproveTiebreakReviewer:
+        def __init__(self):
+            self.calls = []
+
+        def review(self, cand, packet, *, coverage=None, verification=False, issue=None,
+                   update=False, specialist=None, tiebreaker=False, validation_error=None, on_request=None):
+            if on_request:
+                on_request(1)
+            self.calls.append((verification, tiebreaker, specialist))
+            return verdict("approve", update=update)
+
+    row_a = pending(store, item(
+        id="https://example.org/spec-tie-skip-first",
+        url="https://example.org/spec-tie-skip-first",
+        authority="official",
+    ))
+    tb_rev = _ApproveTiebreakReviewer()
+    res_a = review_gate.process_item(
+        cfg, store, row_a, Writer(), tb_rev,
+        parallel_verify=True, reviewer_factory=_skip_rev_approve_spec_factory, specialists=3,
+    )
+    assert res_a["status"] == "published" and res_a["review_calls"] == 5
+    assert tb_rev.calls == [(True, True, None)]
+    assert audit(store, row_a["id"])["reviews"][2]["tiebreaker"] is True
+
+    # Bug B: reviews[0] revises new_information (with news_value=pass), verification approves repaired candidate -> publishes!
+    row_b = pending(store, item(id="https://example.org/repaired-new-info", url="https://example.org/repaired-new-info"))
+    res_b = run(
+        cfg, store, row_b, Writer(),
+        Reviewer(
+            verdict("revise", criterion="new_information", repair={"summary": "Highlights newly disclosed details."}),
+            verdict("approve"),
+        ),
+    )
+    assert res_b["status"] == "published" and res_b["review_calls"] == 2
+    assert audit(store, row_b["id"])["candidate"]["summary"] == "Highlights newly disclosed details."
+
+    # Bug B under specialists=3: review revises new_information -> specialist wave verifies repaired text -> publishes!
+    row_b_spec = pending(store, item(id="https://example.org/repaired-new-info-spec", url="https://example.org/repaired-new-info-spec"))
+
+    def _revise_ni_spec_factory():
+        class _ReviseNISpec:
+            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
+                       specialist=None, validation_error=None, on_request=None):
+                if on_request:
+                    on_request(1)
+                if not verification:
+                    rep = verdict("revise", criterion="new_information", repair={"summary": "Specialist-verified novelty."})
+                    return {**rep, "repair": {k: v for k, v in rep["repair"].items() if v is not None}}
+                return verdict("approve", update=update)
+        return _ReviseNISpec()
+
+    res_b_spec = review_gate.process_item(
+        cfg, store, row_b_spec, Writer(), _ApproveTiebreakReviewer(),
+        parallel_verify=True, reviewer_factory=_revise_ni_spec_factory, specialists=3,
+    )
+    assert res_b_spec["status"] == "published" and res_b_spec["review_calls"] == 7
+
+    # Bug B with mandatory news item (e.g. official release announcement): repaired new_information approves cleanly.
+    row_mand = pending(store, item(
+        id="https://example.org/repaired-mandatory",
+        url="https://example.org/repaired-mandatory",
+        kind="feed",
+        authority="official",
+        title="Tor 0.4.9.18 is released",
+        content="Tor 0.4.9.18 is released.",
+    ))
+    res_mand = run(
+        cfg, store, row_mand, Writer(),
+        Reviewer(
+            verdict("revise", criterion="new_information", repair={"summary": "Tor 0.4.9.18 release highlights."}),
+            verdict("approve"),
+        ),
+    )
+    assert res_mand["status"] == "published" and res_mand["review_calls"] == 2
+
+    # Negative controls: genuine news_value disagreement still holds as disagreed_news.
+    row_neg1 = pending(store, item(id="https://example.org/neg-nv-revise", url="https://example.org/neg-nv-revise"))
+    res_neg1 = run(
+        cfg, store, row_neg1, Writer(),
+        Reviewer(
+            verdict("revise", criterion="news_value", repair={"summary": "Attempts to raise news value."}),
+            verdict("approve"),
+        ),
+    )
+    assert res_neg1["status"] == "held" and codes(store, row_neg1) == ["held.verification.disagreed_news"]
+
+    row_neg2 = pending(store, item(id="https://example.org/neg-nv-skip", url="https://example.org/neg-nv-skip"))
+    res_neg2 = run(
+        cfg, store, row_neg2, Writer(),
+        Reviewer(
+            verdict("revise", criterion="new_information", repair={"summary": "Highlights newly disclosed details."}),
+            verdict("skip", criterion="news_value"),
+        ),
+    )
+    assert res_neg2["status"] == "held" and codes(store, row_neg2) == ["held.verification.disagreed_news"]

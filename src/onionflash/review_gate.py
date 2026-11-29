@@ -20,6 +20,7 @@ import threading
 
 from . import candidate as candidate_mod, decisions, editorial, review, source_packet
 from .analyze import MIN_EVIDENCE_CHARS, cache_key
+from .comments import note_key
 from .llm import AnalysisError, CompletionDeferred, RequestObserver, is_quoted_list_post, unquoted_mail_text
 from .schema import CATEGORIES, CONFIDENCES, PRIORITIES, PRODUCTS, SHA256_RE, STATES
 from .store import ITEM_SAFE_COLUMNS, decode_item_row, item_hash, item_hash_fields, set_job_stage
@@ -36,6 +37,7 @@ MAX_APPROVALS = 2000  # cached approvals kept besides those unfinished jobs pin
 # An item starts a new story only if its newest dated development is at most this many days older
 # than the collection of its current revision: the same window the collector's lookback uses.
 NEW_STORY_DAYS = 14
+OLD_ISSUE_DAYS = 90
 HIGH_SECURITY_SEVERITIES = frozenset({"severity::high", "severity::critical"})
 # The repairs that may follow the first review, a release-label repair request counting as one, each
 # checked by another fresh verification, plus at most one 3rd tiebreaker vote on news_value:
@@ -657,7 +659,7 @@ def _is_editorial_news_tie(reviews: list[dict], *, mandatory: bool) -> bool:
     if mandatory or len(reviews) != 2:
         return False
     first, second = reviews
-    if first.get("tiebreaker") or first.get("specialists") or second.get("tiebreaker"):
+    if first.get("tiebreaker") or second.get("tiebreaker"):
         return False
     if first.get("stage") != "review" or second.get("stage") != "verification":
         return False
@@ -734,7 +736,19 @@ def next_step(reviews, candidate, prepared, *, specialists: int = 1):
             return "tiebreak", candidate
         has_tiebreak = len(reviews) > 3 and (reviews[2].get("tiebreaker") or is_tiebreak_pair)
         news_anchor = reviews[2] if has_tiebreak else reviews[0]
-        if later and _news(result, mandatory=mandatory) != _news(news_anchor["result"], mandatory=mandatory):
+        anchor_repaired_new_info = (
+            not has_tiebreak
+            and news_anchor["result"]["verdict"] == "revise"
+            and news_anchor["result"]["criteria"]["new_information"]["outcome"] != "pass"
+            and latest.get("candidate_hash") != news_anchor.get("candidate_hash")
+            and result["criteria"]["new_information"]["outcome"] == "pass"
+        )
+        anchor_news = (
+            (mandatory or news_anchor["result"]["criteria"]["news_value"]["outcome"] == "pass")
+            if anchor_repaired_new_info
+            else _news(news_anchor["result"], mandatory=mandatory)
+        )
+        if later and _news(result, mandatory=mandatory) != anchor_news:
             return "hold", (stage, "disagreed_news")
     if _can_route(candidate, prepared, result, result.get("same_story")):
         return "route", result["same_story"]
@@ -1815,18 +1829,108 @@ def _deterministic_skip(config, store, row, item, observed, *, existing=candidat
         return "stale"
 
 
+_OLD_ISSUE_MATERIAL_RE = re.compile(
+    r"(?:"
+    r"(?<!\w)![0-9]+\b"
+    r"|/-/commit/[0-9a-f]{7,}\b"
+    r"|\b(?:"
+    r"fix(?:ed|es|ing)?|patch(?:ed|es|ing)?|merge(?:d|s|ing)?|"
+    r"commit\s+[0-9a-f]{7,}|mr\s*!?\d+|"
+    r"releas(?:e|ed|es|ing)|reopen(?:ed|ing|s)?|revert(?:ed|ing|s)?|regress(?:ion|es|ed|ing)?|"
+    r"cve-\d{4}-\d+|trove-\d{4}-\d+|rustsec-\d{4}-\d+|ghsa-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|"
+    r"vulnerabilit\w*|exploit\w*|crash(?:es|ed|ing)?|panic\w*|"
+    r"oom|memory\s+(?:limit|usage|pressure|leak)|50\s*mb|"
+    r"dos|ddos|attack(?:s|ed|ing)?|compromis\w*|incident\w*|outage\w*|down|unreachable|offline|"
+    r"disable[ds]?|revoke[ds]?|rotat(?:e|ed|es|ing|ion)|remov(?:e|ed|es|ing)|"
+    r"security|advisory|deadlock\w*|"
+    r"0\.[34]\.\d+\.\d+|\d+\.\d+\.\d+"
+    r")\b"
+    r")",
+    re.I,
+)
+_OLD_ISSUE_DIRAUTH_OUTAGE_RE = re.compile(
+    r"\b(?:consensus|dirauth|quorum|bwauth|dirvote|voting|emergency|degrad\w*|disrupt\w*)\b",
+    re.I,
+)
+
+
 def _not_recent(config, store, row, item, observed, *, existing=candidate_mod._UNSET) -> str | None:
     """Ignore, before any model call, an item that would start a story from an old development."""
-    def _skip_developed_at(r: dict, it: dict, story=candidate_mod._UNSET) -> str | None:
+    coll = config.get("collection") or {} if isinstance(config, dict) else {}
+    dirauth_users = dirauth_user_set(coll.get("dirauth_gitlab_users"))
+    tor_core_users = tor_core_user_set(coll.get("tor_core_gitlab_users"))
+
+    def _skip_developed_at(r: dict, it: dict, story=candidate_mod._UNSET) -> tuple[str, str] | None:
         if story is candidate_mod._UNSET:
             story = candidate_mod.existing_story(store.db, r)
         developed = developed_at(it)
-        if (developed >= after(-NEW_STORY_DAYS * 86400, r["last_seen"])
-                or _security_disclosure(it)
-                or story is not None
-                or _has_operator_retry(store.db, r)):
+        if _security_disclosure(it) or story is not None or _has_operator_retry(store.db, r):
             return None
-        return developed
+        recent_cutoff = after(-NEW_STORY_DAYS * 86400, r["last_seen"])
+        if developed < recent_cutoff:
+            return developed, "over_recency_window"
+        if (
+            it.get("kind") == "gitlab_issue"
+            and it["published_at"] < after(-OLD_ISSUE_DAYS * 86400, r["last_seen"])
+            and not (it.get("upstream_state") == "closed" and (it.get("closed_at") or "") >= recent_cutoff)
+        ):
+            public_comments = [c for c in (it.get("public_comments") or ()) if isinstance(c, dict)]
+            public_recent = [c for c in public_comments if (c.get("created_at") or "") >= recent_cutoff]
+            dirauth_recent = [
+                c for c in (it.get("dirauth_notes") or ())
+                if isinstance(c, dict) and (c.get("created_at") or "") >= recent_cutoff
+            ]
+            public_by_key = {
+                nkey: str(c.get("body") or c.get("text") or "").strip()
+                for c in public_comments
+                if (nkey := note_key(c.get("id")))
+            }
+            dirauth_resolved: list[tuple[dict, str]] = []
+            for marker in dirauth_recent:
+                inline = str(marker.get("body") or marker.get("text") or "").strip()
+                resolved = inline or public_by_key.get(note_key(marker.get("id")), "")
+                if not resolved:
+                    # Truncated recent dirauth marker with no retained body cannot be ruled non-material.
+                    return None
+                dirauth_resolved.append((marker, resolved))
+            dirauth_keys = {nkey for marker in dirauth_recent if (nkey := note_key(marker.get("id")))}
+            recent_with_text: list[tuple[dict, str, bool]] = [
+                (c, text, bool((nkey := note_key(c.get("id"))) and nkey in dirauth_keys))
+                for c in public_recent
+                if (text := str(c.get("body") or c.get("text") or "").strip())
+            ]
+            seen_keys = {nkey for c, _, _ in recent_with_text if (nkey := note_key(c.get("id")))}
+            for marker, resolved in dirauth_resolved:
+                mkey = note_key(marker.get("id"))
+                if not mkey or mkey not in seen_keys:
+                    recent_with_text.append((marker, resolved, True))
+            if recent_with_text:
+                item_official = it.get("authority") in OFFICIAL_AUTHORITIES
+                issue_url = it.get("url")
+
+                def _has_mr_url(note_text: str) -> bool:
+                    closing, mentioned = gitlab_refs({
+                        "url": issue_url, "title": "", "content": note_text, "source_content": note_text,
+                        "public_comments": [],
+                    })
+                    return any("/-/merge_requests/" in ref for ref in (*closing, *mentioned))
+
+                has_material = any(
+                    _OLD_ISSUE_MATERIAL_RE.search(text)
+                    or _has_mr_url(text)
+                    or (
+                        (
+                            is_da
+                            or item_official
+                            or str(c.get("author") or "").strip().casefold() in (dirauth_users | tor_core_users)
+                        )
+                        and _OLD_ISSUE_DIRAUTH_OUTAGE_RE.search(text)
+                    )
+                    for c, text, is_da in recent_with_text
+                )
+                if not has_material:
+                    return developed, "non_material_old_issue"
+        return None
 
     if _skip_developed_at(row, item, existing) is None:
         return None
@@ -1840,17 +1944,28 @@ def _not_recent(config, store, row, item, observed, *, existing=candidate_mod._U
         with store.db:
             current = store.require_pending_item(row, "Source item changed before recency skip")
             try:
-                current_developed = _skip_developed_at(current, json.loads(current["payload"]))
+                curr_payload = json.loads(current["payload"])
+                skip_info = _skip_developed_at(current, curr_payload)
             except editorial.RetiredStory:
                 raise
             except (ValueError, TypeError, KeyError):
                 return "stale"
-            if current_developed is None:
+            if skip_info is None:
                 return "stale"
-            reason = f"Not recent: newest dated development {current_developed} is over {NEW_STORY_DAYS} days before collection"
+            current_developed, skip_reason = skip_info
+            if skip_reason == "non_material_old_issue":
+                reason = (
+                    f"Not recent: issue published {curr_payload['published_at']} is over {OLD_ISSUE_DAYS} days "
+                    f"before collection with no material recent comment (newest {current_developed})"
+                )
+                extra_detail = {"skip_reason": skip_reason}
+            else:
+                reason = f"Not recent: newest dated development {current_developed} is over {NEW_STORY_DAYS} days before collection"
+                extra_detail = {}
             return _ignore_at_gate(store, row, observed, reason, "skipped.gate.not_recent",
                                    verified_pending=True, before_log=_maybe_check_comments,
-                                   developed_at=current_developed, collected_at=current["last_seen"])
+                                   developed_at=current_developed, collected_at=current["last_seen"],
+                                   **extra_detail)
     except candidate_mod.StaleCandidate:
         return "stale"
 
