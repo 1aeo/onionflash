@@ -2987,6 +2987,26 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
         ),
     ) == "critical"
 
+    assert normalize_priority(
+        analysis(title="Tor bug affects default builds and experimental mode", priority="high"),
+        item(
+            kind="issue",
+            title="Relay crash in default and experimental mode",
+            content="Default builds are affected, and experimental mode is also affected.",
+            labels=[],
+        ),
+    ) == "high"
+
+    assert normalize_priority(
+        analysis(title="Tor bug affects default builds only under experimental mode", priority="critical"),
+        item(
+            kind="issue",
+            title="Experimental-only crash clause",
+            content="Default builds are affected only when experimental mode is enabled.",
+            labels=[],
+        ),
+    ) == "normal"
+
     # Experimental-only reproduction of a production crash stays capped, whereas non-restricted reproduction stays uncapped.
     assert normalize_priority(
         analysis(title="Tor experimental mode crash reproduction", priority="critical"),

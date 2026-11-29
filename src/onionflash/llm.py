@@ -688,6 +688,16 @@ _NON_DEFAULT_EXPERIMENTAL_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_EXPERIMENTAL_RESTRICTION_RE = re.compile(
+    r"\b(?:"
+    r"only\s+(?:when|if|with|under|in)\b[^.!?\n]{0,40}\b(?:non[- ]default|not\s+(?:the\s+)?default|opt[- ]in|__is_experimental|experimental)"
+    r"|(?:only\s+non[- ]default|non[- ]default\s+only)"
+    r"|(?:requires?|needs?|depends\s+on)\s+(?:the\s+|an?\s+)?(?:non[- ]default|opt[- ]in|__is_experimental|experimental\s+(?:feature|flag|option|setting|component|mode|support))"
+    r"|when\s+(?:the\s+)?(?:non[- ]default|opt[- ]in|__is_experimental|experimental\s+(?:feature|flag|option|setting|component|mode|support))\s+(?:is\s+)?enabled"
+    r"|(?:disabled|off)\s+by\s+default"
+    r")\b",
+    re.IGNORECASE,
+)
 _SEVERE_GLOBAL_IMPACT_RE = re.compile(
     r"\b(?:"
     r"actively\s+exploited|active\s+attacks?|in\s+the\s+wild|"
@@ -773,17 +783,21 @@ def _has_default_production_impact(text: str) -> bool:
         return True
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
         sent = sentence.strip()
-        if not sent or _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
+        if not sent:
+            continue
+        if (
+            _has_positive_default_builds_affected(sent)
+            and not _TEST_MENTION_RE.search(sent)
+            and not _EXPERIMENTAL_RESTRICTION_RE.search(sent)
+        ):
+            return True
+        if _NON_DEFAULT_EXPERIMENTAL_RE.search(sent):
             continue
         if _REPRODUCED_PROD_CRASH_RE.search(sent):
             return True
         if _TEST_MENTION_RE.search(sent):
             continue
-        if (
-            _has_positive_default_builds_affected(sent)
-            or _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(sent)
-            or _RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE.search(sent)
-        ):
+        if _PRODUCTION_DEPLOYMENT_IMPACT_RE.search(sent) or _RUNTIME_RELAYS_OR_CLIENTS_CRASH_RE.search(sent):
             return True
     return False
 _TROVE_HIGH_OR_UNAUTH_RE = re.compile(
