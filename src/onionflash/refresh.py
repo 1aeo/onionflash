@@ -28,7 +28,8 @@ MAX_REFRESHES_PER_RUN = 4
 _ADVISORY_ID_RE = re.compile(r"\b(?:TROVE|CVE)-\d{4}-\d+\b", re.IGNORECASE)
 _PROSE_ONLY_FIELDS = frozenset({"title", "summary", "why_it_matters"})
 _LOWERCASE_TITLE_IDENTIFIERS = frozenset({"oniux"})
-_LEADING_LOWERCASE_TOKEN_RE = re.compile(r"[a-z][A-Za-z0-9._-]*")
+_LEADING_LOWERCASE_TOKEN_RE = re.compile(r"[a-z][A-Za-z0-9._:/-]*")
+_IDENTIFIER_SHAPE_RE = re.compile(r"[-_./\d]|::")
 
 REFRESH_SCHEMA = {
     "type": "object",
@@ -216,6 +217,8 @@ def _has_disallowed_lowercase_title(title: str, story_payload: dict, packet: dic
         return True
     if token in _LOWERCASE_TITLE_IDENTIFIERS:
         return False
+    if not _IDENTIFIER_SHAPE_RE.search(token):
+        return True
     token_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])")
     source_titles = (
         s.get("title")
@@ -233,7 +236,8 @@ def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) ->
             cleaned[key] = llm_mod.shorten_commit_hashes(cleaned[key])
     products = story_payload.get("products") or ()
     for key in ("title", "summary"):
-        if len(cleaned[key]) > FIELD_LIMITS[key]:
+        limit = REFRESH_SCHEMA["properties"][key]["maxLength"] if key == "title" else FIELD_LIMITS[key]
+        if len(cleaned[key]) > limit:
             raise AnalysisError(f"Refresh {key} exceeds public field limit", code="refresh.invalid_output")
         if has_shouting_caps(cleaned[key]) or has_malformed_tor_version(cleaned[key], products):
             raise AnalysisError(f"Refresh {key} failed normalization checks", code="refresh.invalid_output")

@@ -1671,6 +1671,9 @@ def test_trove_category_official_security_release_vs_advisory_only():
         {**adv_cand, "confidence": "confirmed", "state": "released"},
         {"packet": {"sources": [adv_list]}, "mode": "story", "payload": {"editorial_kind": "feed"}},
     )
+    update_norm = " ".join(review.UPDATE_SYSTEM_PROMPT.split())
+    assert 'official Tor Project release announcement or official release tag' in update_norm
+    assert '"security" or "release"' in update_norm
 
 
 def test_final_holds_excuses_resolved_and_fixed_only_for_matching_closed_refresh_prior_state():

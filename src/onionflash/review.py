@@ -469,7 +469,9 @@ Evaluate all nine criteria in order before choosing verdict:
    observer's relay or version, or invent "a new relay" from "with previous versions". Explicit title qualifiers
    such as "(Android Only)" or "alpha" govern over generic "for all platforms" template text.
    When a packet source has mandatory_news_rule="trove", candidate.category MUST be "security"
-   (fail source_support and revise category to "security" otherwise).
+   unless an official Tor Project release announcement or official release tag is also in the
+   packet (in which case category may be "security" or "release", as permitted by the repair
+   schema; fail source_support and revise category to "security" otherwise).
 2. actor_and_action: Preserve who did or said what. Check every named or implied speaker against that specific
    passage's author field (and unquoted_content on mailing-list replies); fail if one commenter's or >-quoted
    participant's statement is attributed to an adjacent commenter, the reply sender, the issue opener or official

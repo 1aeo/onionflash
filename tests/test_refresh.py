@@ -738,7 +738,7 @@ def test_refresh_prose_invariants_sha_tracker_opener_lowercase_and_filler():
         "sources": [
             {
                 **packet["sources"][0],
-                "title": "tor-netdoc: fix cert parser",
+                "title": "tor-netdoc: fix cert parser in v0.4.9.16",
             }
         ]
     }
@@ -752,6 +752,63 @@ def test_refresh_prose_invariants_sha_tracker_opener_lowercase_and_filler():
         src_token_pkt,
     )
     assert tok_res["title"] == "tor-netdoc: parser handles malformed certs"
+
+    ver_res = refresh.validate_refreshed_prose(
+        {
+            "title": "v0.4.9.16 addresses cert parser failure",
+            "summary": "Valid complete summary sentence.",
+            "why_it_matters": "",
+        },
+        story_payload,
+        src_token_pkt,
+    )
+    assert ver_res["title"] == "v0.4.9.16 addresses cert parser failure"
+
+    # Plain alphabetic lowercase words (even when verbatim in a source title) are rejected.
+    plain_word_pkt = {
+        "sources": [
+            {
+                **packet["sources"][0],
+                "title": "Tor 0.4.9.16 fixes relay consensus stall",
+            }
+        ]
+    }
+    with pytest.raises(AnalysisError, match="capital letter"):
+        refresh.validate_refreshed_prose(
+            {
+                "title": "fixes relay consensus stall in Tor",
+                "summary": "Valid complete summary sentence.",
+                "why_it_matters": "",
+            },
+            story_payload,
+            plain_word_pkt,
+        )
+
+    # _check_prose_invariants enforces the 110-char title ceiling even outside schema validation (e.g. reviewer revise).
+    with pytest.raises(AnalysisError, match="exceeds public field limit"):
+        refresh._check_prose_invariants(
+            {"title": "T" * 111, "summary": "Valid complete summary sentence.", "why_it_matters": ""},
+            story_payload,
+            packet,
+        )
+
+
+def test_refresh_revise_repair_over_110_chars_is_rejected(tmp_path):
+    """Reject a reviewer `revise` repair whose refreshed title exceeds 110 characters."""
+    with Store(tmp_path / "revise_title_limit.sqlite3") as store:
+        cand = _seed_refreshable_story(store, slug="rev-limit")
+
+        class _LongTitleReviseReviewer:
+            def review(self, *_a, **_kw):
+                return verdict(
+                    "revise",
+                    criterion="source_support",
+                    reason="Expand title.",
+                    repair={"title": "R" * 111},
+                )
+
+        out = refresh.refresh_story(store, cand, _ValidRefresher(), _LongTitleReviseReviewer(), LATER)
+        assert out == {"story_id": cand["story_id"], "status": "held", "reason": "review_revise"}
 
 
 def test_refresh_story_excuses_resolved_for_closed_issue_prior_state(tmp_path):
