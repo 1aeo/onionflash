@@ -22,7 +22,7 @@ from .llm import (
 from .schema import FIELD_LIMITS
 from .util import LIST_ARCHIVE_HOST, _url_host, safe_canonical_url
 
-REFRESH_VERSION = "onionflash-refresh-3"
+REFRESH_VERSION = "onionflash-refresh-4"
 MAX_REFRESHES_PER_RUN = 4
 
 _ADVISORY_ID_RE = re.compile(r"\b(?:TROVE|CVE)-\d{4}-\d+\b", re.IGNORECASE)
@@ -50,17 +50,19 @@ A published story has accumulated verified updates or undergone a material statu
 Synthesize `title`, `summary`, and `why_it_matters` into ONE cohesive, up-to-date narrative
 covering both the initial report/event and the verified developments recorded in
 `current_story.updates`, grounded strictly in `packet`:
-- title: Target <= 95 characters with an event-first headline naming the affected Tor software or
-  component, updated for clarity and `current_story.state` (for example, do not leave stale
-  "requests"/"proposes"/"asks"/"open issue" framing when `current_story.state` is `merged`,
-  `fixed`, `resolved`, or `released` and `packet` supports the settled outcome). Start with a
-  capital letter (unless opening with an exact lowercase identifier like `oniux`), use complete
-  grammatical phrasing without dangling clauses, shorten any standalone 40-char commit SHA outside
-  URLs to 8 chars, and use zero tracker openers ("Tor issue...", "Issue asks...", "Open issue...",
-  "Orbot feed item lists..."). Preserve the exact subject, any advisory/vulnerability identifiers
-  (`TROVE-...`, `CVE-...`), required hedges (`reported`, `suspected`, `plausibly`, `may`,
-  `proposed`, `unmerged`), and version qualifiers. Never invent ALL-CAPS shouting or 3-part C-Tor
-  version typos.
+- title: Target <= 95 characters with an event-first headline leading directly with the affected
+  Tor software or component + concrete event, updated for clarity and `current_story.state` (for
+  example, do not leave stale "requests"/"proposes"/"asks"/"open issue" framing when
+  `current_story.state` is `merged`, `fixed`, `resolved`, or `released` and `packet` supports the
+  settled outcome). Start with a capital letter (unless opening with an exact lowercase identifier
+  like `oniux`), use complete grammatical phrasing without dangling clauses, omit inline Markdown
+  backticks from `title` (keep backticks inside `summary` when appropriate), shorten any standalone
+  40-char commit SHA outside URLs to 8 chars, and use zero tracker openers ("Tor issue...", "Issue
+  asks...", "Open issue...", "Orbot feed item lists...") or contributor/domain-handle openers
+  ("arma reports...", "aayankarmali's merged...", "Opara reports...", "1aeo.com reply...").
+  Preserve the exact subject, any advisory/vulnerability identifiers (`TROVE-...`, `CVE-...`),
+  required hedges (`reported`, `suspected`, `plausibly`, `may`, `proposed`, `unmerged`), and
+  version qualifiers. Never invent ALL-CAPS shouting or 3-part C-Tor version typos.
 - summary: Write 2-4 clear, complete, punctuated sentences weaving the original event and the
   verified milestones from `current_story.updates` into a cohesive timeline narrative. Preserve
   who did what, explicit stated roles (never infer developer or relay-operator occupations not
@@ -92,11 +94,13 @@ Rewrite ONLY `title`, `summary`, and `why_it_matters` to eliminate EVERY cited d
 keeping the narrative grounded strictly in `packet` and `current_story.updates`:
 - Fix every unsupported claim, role title, unmerged completion verb, missing hedge/precondition,
   stale open-issue headline vs `current_story.state`, or ungrounded `why_it_matters`.
-- Keep `title` <= 95 characters, event-first naming the affected Tor software or component, starting
-  with a capital letter (unless opening with an exact lowercase identifier like `oniux`), with
-  complete grammatical phrasing and zero dangling clauses or tracker openers ("Tor issue...",
-  "Issue asks...", "Open issue...", "Orbot feed item lists..."). Shorten standalone 40-char commit
-  SHAs outside URLs to 8 chars across all prose fields.
+- Keep `title` <= 95 characters, event-first leading directly with the affected Tor software or
+  component + concrete event, starting with a capital letter (unless opening with an exact lowercase
+  identifier like `oniux`), with complete grammatical phrasing, zero inline Markdown backticks in
+  `title`, and zero dangling clauses, tracker openers ("Tor issue...", "Issue asks...", "Open
+  issue...", "Orbot feed item lists..."), or contributor/domain-handle openers ("arma reports...",
+  "aayankarmali's merged...", "Opara reports...", "1aeo.com reply..."). Shorten standalone 40-char
+  commit SHAs outside URLs to 8 chars across all prose fields.
 - If `why_it_matters` lacked exact unquoted packet support, omitted preconditions/hedges, or
   contained unstated operator advice, either rewrite it strictly from unquoted `packet` text
   preserving every qualifier or return "".
@@ -234,6 +238,10 @@ def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) ->
     for key in ("title", "summary", "why_it_matters"):
         if cleaned[key]:
             cleaned[key] = llm_mod.shorten_commit_hashes(cleaned[key])
+    if cleaned["title"]:
+        cleaned["title"] = llm_mod.strip_title_backticks(cleaned["title"])
+    if not cleaned["title"]:
+        raise AnalysisError("Invalid refresh title", code="refresh.invalid_output")
     products = story_payload.get("products") or ()
     for key in ("title", "summary"):
         limit = REFRESH_SCHEMA["properties"][key]["maxLength"] if key == "title" else FIELD_LIMITS[key]
@@ -244,6 +252,11 @@ def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) ->
 
     if llm_mod.has_tracker_opener(cleaned["title"]):
         raise AnalysisError("Refresh title must not open with tracker-log framing", code="refresh.tracker_opener")
+    if llm_mod.has_handle_led_title(cleaned["title"]):
+        raise AnalysisError(
+            "Refresh title must not open with a contributor or domain handle",
+            code="refresh.handle_led_title",
+        )
     if _has_disallowed_lowercase_title(cleaned["title"], story_payload, packet):
         raise AnalysisError(
             "Refresh title must start with a capital letter or source-verbatim lowercase identifier",
@@ -491,6 +504,7 @@ def refresh_story(
     try:
         refreshed_fields = refresher.synthesize(story_payload, packet)
         candidate_raw = {**copy.deepcopy(story_payload), **refreshed_fields}
+        llm_mod.normalize_priority(candidate_raw, packet)
         refreshed_public = render.prepare_story(
             candidate_raw,
             editorial=editorial.public_metadata(store.db, story_id),
@@ -628,6 +642,7 @@ def refresh_story(
         try:
             repaired_fields = refresher.repair(story_payload, refreshed_fields, synthetic_review, packet)
             repaired_raw = {**copy.deepcopy(story_payload), **repaired_fields}
+            llm_mod.normalize_priority(repaired_raw, packet)
             repaired_public = render.prepare_story(
                 repaired_raw,
                 editorial=editorial.public_metadata(store.db, story_id),
@@ -702,6 +717,7 @@ def refresh_story(
             return _record_verdict_rejection(verdict, refreshed_public)
         try:
             repaired_public = review_mod.apply_repair(refreshed_public, raw_repair, update=False)
+            llm_mod.normalize_priority(repaired_public, packet)
             checked_prose = _check_prose_invariants(
                 {k: repaired_public[k] for k in _PROSE_ONLY_FIELDS},
                 story_payload,

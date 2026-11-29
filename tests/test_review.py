@@ -820,7 +820,7 @@ def _specialist_verdict(action="approve", **kwargs):
 
 def test_reviewer_specialist_prompts_validation_and_policy_hash(monkeypatch):
     """Specialist lenses inject domain guidance, preserve default None, and affect policy_hash."""
-    assert review.REVIEW_VERSION == "onionflash-review-23"
+    assert review.REVIEW_VERSION == "onionflash-review-24"
     assert review.SPECIALISTS == (
         "grounding_status",
         "attribution_scope_advice",
@@ -1874,3 +1874,15 @@ def test_final_holds_and_prompts_allow_confirmed_on_official_psa_and_clamp_other
         {**cand, "confidence": "reported", "state": "resolved"},
         {"packet": {"sources": [h1_unit]}, "payload": {"editorial_kind": "hackerone"}},
     ) == []
+
+
+def test_review_priority_calibration_guidance_and_version():
+    """Verify bumped REVIEW_VERSION and aligned priority calibration guidance across review prompts."""
+    assert review.REVIEW_VERSION == "onionflash-review-24"
+    sys_norm = " ".join(review.SYSTEM_PROMPT.split())
+    ground_norm = " ".join(review.SPECIALIST_PROMPTS["grounding_status"].split())
+    for prompt in (sys_norm, ground_norm):
+        assert "active network-wide outage" in prompt
+        assert "official security releases" in prompt
+        assert "test-only crashes" in prompt
+        assert "non-default experimental component bugs" in prompt

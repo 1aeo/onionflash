@@ -340,7 +340,7 @@ def test_record_refresh_status_compat_and_transaction_atomicity(tmp_path, monkey
 def test_refresh_v2_constants_and_shared_is_refresh_eligible(tmp_path):
     """Enforce refresh constants and shared `is_refresh_eligible` across candidates and commit."""
     assert refresh.MAX_REFRESHES_PER_RUN == 4
-    assert refresh.REFRESH_VERSION == "onionflash-refresh-3"
+    assert refresh.REFRESH_VERSION == "onionflash-refresh-4"
     assert refresh.REFRESH_SCHEMA["properties"]["title"]["maxLength"] == 110
 
     base = {
@@ -885,3 +885,146 @@ def test_refresh_story_excuses_resolved_for_closed_issue_prior_state(tmp_path):
 
         res_hold = refresh.refresh_story(store, cand, _UnprovenPatchedRefresher(), ApprovingReviewer(), LATER)
         assert res_hold == {"story_id": seeded["id"], "status": "held", "reason": "final_check_completed_action"}
+
+
+def test_refresh_headline_backtick_stripping_handle_rejection_and_priority_calibration(tmp_path):
+    """Strip inline title backticks, reject handle-led refresh titles, and calibrate priority in refresh_story."""
+    story_payload = {
+        "id": "a" * 24,
+        "title": "Arti circuit-close metrics updated",
+        "summary": "Initial summary.",
+        "why_it_matters": "",
+        "products": ["arti"],
+        "sources": [{"url": "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/3400", "title": "Add `CircuitCloseGuard`"}],
+    }
+    packet = {
+        "sources": [
+            {
+                "id": "S1",
+                "url": "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/3400",
+                "title": "Add `CircuitCloseGuard`",
+                "kind": "gitlab_mr",
+                "authority": "tor-core",
+                "upstream_state": "merged",
+                "passages": [{"id": "S1:P1", "text": "Merged `CircuitCloseGuard` for circuit-close metrics."}],
+            }
+        ]
+    }
+
+    for prompt in (refresh.REFRESH_PROMPT, refresh.REFRESH_REPAIR_PROMPT):
+        norm = " ".join(prompt.split())
+        assert "backticks" in norm
+        assert "arma reports..." in norm
+
+    # 1. Strips inline Markdown backticks in title while keeping backticks intact inside summary.
+    cleaned = refresh.validate_refreshed_prose(
+        {
+            "title": "Arti merge adds `CircuitCloseGuard` for circuit-close metrics",
+            "summary": "The merged Arti change adds `CircuitCloseGuard` for circuit-close metrics.",
+            "why_it_matters": "",
+        },
+        story_payload,
+        packet,
+    )
+    assert cleaned["title"] == "Arti merge adds CircuitCloseGuard for circuit-close metrics"
+    assert "`CircuitCloseGuard`" in cleaned["summary"]
+
+    # 2. Rejects handle-led refresh titles while allowing technical crate/symbol/advisory identifiers.
+    for handle_title in (
+        "arma reports Arti circuit-close metrics update",
+        "aayankarmali's merged Arti change adds CircuitCloseGuard",
+        "Opara reports Arti circuit-close metrics update",
+        "1aeo.com reply offers BEGIN_DIR measurements",
+    ):
+        with pytest.raises(AnalysisError, match="handle") as err:
+            refresh.validate_refreshed_prose(
+                {
+                    "title": handle_title,
+                    "summary": "Valid complete summary sentence.",
+                    "why_it_matters": "",
+                },
+                story_payload,
+                packet,
+            )
+        assert err.value.code == "refresh.handle_led_title"
+
+    for allowed_title in (
+        "arti-relay adds CircuitCloseGuard for metrics",
+        "tor-netdoc: parser handles malformed certs",
+        "hs_address_is_valid validates v3 onion addresses",
+        "TROVE-2026-025: Conflux bug can crash relays",
+        "CVE-2026-1234 client vulnerability patched",
+    ):
+        tok_pkt = {
+            "sources": [{
+                **packet["sources"][0],
+                "title": allowed_title,
+            }]
+        }
+        res_ok = refresh.validate_refreshed_prose(
+            {
+                "title": allowed_title,
+                "summary": "Valid complete summary sentence.",
+                "why_it_matters": "",
+            },
+            story_payload,
+            tok_pkt,
+        )
+        assert res_ok["title"] == allowed_title
+
+    # 3. refresh_story preserves calibrated priority floor/cap rules on the verified candidate.
+    with Store(tmp_path / "refresh_prio.sqlite3") as store:
+        test_item = item(
+            kind="gitlab_issue",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42400",
+            title="OpenBSD TLS test SIGSEGV",
+            content="The OpenBSD .text TLS test fails with SIGSEGV.",
+            labels=[],
+        )
+        seeded = seed_story(
+            store,
+            test_item,
+            analysis(
+                title="OpenBSD TLS test SIGSEGV reported",
+                summary="An issue reports a SIGSEGV in an OpenBSD TLS test.",
+                priority="critical",
+                evidence=[test_item["content"]],
+            ),
+        )
+        for idx in range(1, 4):
+            ts = after(idx * 3600, DATE)
+            upd = item(
+                kind="gitlab_issue",
+                url=f"https://gitlab.torproject.org/tpo/core/tor/-/work_items/{42400 + idx}",
+                title=f"TLS test note {idx}",
+                content=f"Test failure note {idx} in OpenBSD TLS test.",
+                published_at=ts,
+                updated_at=ts,
+            )
+            row = pending(store, upd, at=ts, ready=ts, target=seeded["id"])
+            finish_reviewed(
+                store,
+                row,
+                update_analysis(update=f"Follow-up {idx} on OpenBSD TLS test.", evidence=[upd["content"]]),
+                cache_key(row, DEFAULTS["llm"]),
+                ts,
+            )
+        cand = store.refresh_candidates(limit=5)[0]
+        seen_priorities = []
+
+        class _PrioCaptureReviewer:
+            def review(self, cand_pub, _pkt, **_kw):
+                seen_priorities.append(cand_pub["priority"])
+                return verdict("approve")
+
+        class _TestRefresher:
+            def synthesize(self, *_a):
+                return {
+                    "title": "Tor OpenBSD TLS test SIGSEGV remains under review",
+                    "summary": "Multiple follow-ups track the OpenBSD TLS test SIGSEGV across test runs.",
+                    "why_it_matters": "",
+                }
+
+        out = refresh.refresh_story(store, cand, _TestRefresher(), _PrioCaptureReviewer(), LATER)
+        assert out["status"] == "refreshed"
+        assert seen_priorities == ["normal"]
