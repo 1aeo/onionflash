@@ -1560,6 +1560,16 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
         {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
     ]
     assert len(render.dedupe_updates(reopen_across_neg_fix)) == 2
+    for non_completed in (
+        "The bug is to be fixed in the next release.",
+        "The bug is being fixed upstream.",
+    ):
+        reopen_across_non_completed = [
+            {"at": "2026-11-10T09:00:00Z", "text": "Maintainers reopened the issue for regression testing.", "sources": [src_a]},
+            {"at": "2026-11-11T09:00:00Z", "text": non_completed, "sources": [src_a_note]},
+            {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
+        ]
+        assert len(render.dedupe_updates(reopen_across_non_completed)) == 2
 
     # 5 & 6. Negated/prospective fix statements stay resolved, affirmative fixed in -> fixed,
     # and malformed updates/state/linked-item fields in stored rows never raise TypeError.
@@ -1684,6 +1694,18 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             analysis(title="Relay fix with unaffected clients", summary="Clients are not affected.", state="fixed", evidence=["Tor 0.4.9.16 was released."]),
             key="linked-rel",
         )
+        s_shipped_without_fix = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43220",
+                title="Report closed without a fix",
+                content="Tor 0.4.9.16 shipped without a fix because this is not a bug.",
+            ),
+            analysis(title="Report closed without a fix", summary="Not affected; no fix included.", state="fixed", evidence=["not a bug"]),
+            key="ship-nofix",
+        )
         with store.db:
             raw_u = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_mal_updates["id"],)).fetchone()[0])
             raw_u["updates"] = 1
@@ -1698,7 +1720,7 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             store.db.execute("UPDATE items SET payload=? WHERE story_id=?", (json.dumps(raw_li), s_mal_linked["id"]))
 
         res = reconcile_story_states(store.db, LATER)
-        assert res["updated"] == 7
+        assert res["updated"] == 8
         by_id = {s["id"]: s["state"] for s in store.stories()}
         assert by_id[s_not_yet["id"]] == "resolved"
         assert by_id[s_will_only["id"]] == "resolved"
@@ -1710,6 +1732,7 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
         assert by_id[s_not_fp["id"]] == "fixed"
         assert by_id[s_aff_fp["id"]] == "resolved"
         assert by_id[s_fixed_with_linked_release["id"]] == "fixed"
+        assert by_id[s_shipped_without_fix["id"]] == "resolved"
 
         # Repeated reconciliation of unaffected-client fixture with linked fix evidence produces 0 transitions.
         res2 = reconcile_story_states(store.db, LATER)

@@ -339,17 +339,49 @@ _NEGATED_OR_PROSPECTIVE_FIX_RE = re.compile(
 )
 _MATCH_NEGATION_RE = re.compile(r"\b(?:not|no|never|unmerged)\b|n['’]t\b", re.IGNORECASE)
 _RELEASE_PROSE_RE = re.compile(r"\b(?:released|shipped)\b", re.IGNORECASE)
+_FIX_EXCLUDED_RELEASE_RE = re.compile(
+    r"(?:"
+    r"\bwithout\s+(?:a\s+|any\s+|this\s+|the\s+)?fix(?:ing|es)?\b"
+    r"|\bno\s+fix\b"
+    r"|\bnot\s+(?:a\s+)?fix(?:ed|ing)?\b"
+    r"|\b(?:does\s+not|did\s+not|doesn['’]t|didn['’]t)\s+(?:include|contain|ship|have)\s+(?:a\s+|the\s+)?fix\b"
+    r"|\b(?:excludes?|excluded|omits?|omitted|lacks?)\s+(?:a\s+|the\s+)?fix\b"
+    r"|\bnot\s+a\s+bug\b"
+    r")",
+    re.IGNORECASE,
+)
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?](?=\s|$)|\n")
 
 
-def _has_asserted_match(pattern: re.Pattern[str], text: str) -> bool:
+def _sentence_span(text: str, pos: int) -> tuple[int, int]:
+    start = 0
+    for sep in _SENTENCE_BOUNDARY_RE.finditer(text, 0, pos):
+        start = sep.end()
+    end_match = _SENTENCE_BOUNDARY_RE.search(text, pos)
+    end = end_match.start() if end_match is not None else len(text)
+    return start, end
+
+
+def _has_asserted_match(
+    pattern: re.Pattern[str],
+    text: str,
+    *,
+    sentence_reject: re.Pattern[str] | None = None,
+) -> bool:
     for match in pattern.finditer(text):
         if _MATCH_NEGATION_RE.search(match.group(0)):
             continue
         start = match.start()
-        clause_start = max((text.rfind(sep, 0, start) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
+        sent_start, sent_end = _sentence_span(text, start)
+        clause_start = max(sent_start, *(text.rfind(sep, sent_start, start) + 1 for sep in (";",)))
         window = text[max(clause_start, start - 60) : start]
-        if not _NEGATED_OR_PROSPECTIVE_FIX_RE.search(window):
-            return True
+        if _NEGATED_OR_PROSPECTIVE_FIX_RE.search(window):
+            continue
+        if sentence_reject is not None:
+            sentence = text[sent_start:sent_end]
+            if sentence_reject.search(sentence):
+                continue
+        return True
     return False
 
 
@@ -358,7 +390,7 @@ def _has_confirmed_fix(text: str) -> bool:
 
 
 def _has_release_evidence(text: str) -> bool:
-    return _has_asserted_match(_RELEASE_PROSE_RE, text)
+    return _has_asserted_match(_RELEASE_PROSE_RE, text, sentence_reject=_FIX_EXCLUDED_RELEASE_RE)
 
 
 def _unquoted_closure_text(text: object) -> str:

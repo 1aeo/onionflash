@@ -133,13 +133,14 @@ _RESOLVED_UPDATE_RE = re.compile(r"\bresolved\b", re.IGNORECASE)
 _CODE_SPAN_RE = re.compile(r"(`[^`]+`)")
 _NON_ASSERTED_LIFECYCLE_RE = re.compile(
     r"(?:\b(?:not|never|no|without|neither|nor|if|whether|unless|until|"
-    r"expected|planned|scheduled|proposed|pending|will|would|should|could|may|might|must|to)\b"
-    r"|n['’]t)\s*(?:[a-z]+\s+){0,4}$",
+    r"expected|planned|scheduled|proposed|pending|will|would|should|could|may|might|must|being|"
+    r"to\s+(?:[a-z]+\s+){0,2}be)\b|n['’]t)\s*(?:[a-z]+\s+){0,4}$",
     re.IGNORECASE,
 )
 _NON_ASSERTED_TOKEN_RE = re.compile(
     r"\b(?:not|never|no|without|neither|nor|if|whether|unless|until|"
-    r"expected|planned|scheduled|proposed|pending|will|would|should|could|may|might|must)\b|n['’]t\b",
+    r"expected|planned|scheduled|proposed|pending|will|would|should|could|may|might|must|being|"
+    r"to\s+(?:[a-z]+\s+){0,2}be)\b|n['’]t\b",
     re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*")
