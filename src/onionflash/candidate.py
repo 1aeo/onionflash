@@ -526,7 +526,10 @@ def _gitlab_issue_target_from_url(url: object) -> tuple[str, str, str] | None:
     return canon_origin, match.group(2).lower(), match.group(4)
 
 
-_FULL_HTTPS_URL_RE = re.compile(r"https://[^\s<>()\[\]\"']+", re.I)
+_FULL_HTTPS_URL_RE = re.compile(
+    r"https://[^\s<>()\[\]\"']+?(?=[.,;:!?)>\]]*(?:\s|,(?=https://)|$))",
+    re.I,
+)
 
 
 def _load_live_story_catalog(db) -> list[tuple[str, dict, set[tuple[str, str, str]], list[str]]]:
@@ -1013,8 +1016,9 @@ def release_story_key(cluster_key: str, story_obj: dict) -> str | None:
     if (isinstance(cluster_key, str) and cluster_key.startswith("prerelease:")) or _story_prerelease_info("", story_obj) is not None:
         return None
     if inferred_prod == "tails":
+        sources = story_obj.get("sources") if isinstance(story_obj.get("sources"), list) else []
         src_url = next(
-            (str(s.get("url") or "") for s in (story_obj.get("sources") or ()) if isinstance(s, dict) and s.get("url")),
+            (str(s.get("url") or "") for s in sources if isinstance(s, dict) and s.get("url")),
             "",
         )
         if fixed_ver := tails_advisory_target_version({
@@ -1044,27 +1048,34 @@ def _version_series(nums: tuple[int, ...]) -> tuple[int, ...]:
 
 
 _PRERELEASE_QUAL_RE = re.compile(
-    r"\d+(?:\.\d+)+[-._~ ]?(?:(alpha|beta|rc|pre|dev)(?:[-._~ ]?(\d+))?|([ab])(\d+))(?![a-z])",
+    r"(?<![\w.])v?(\d+(?:\.\d+)+)[-._~ ]?(?:(alpha|beta|rc|pre|dev)(?:[-._~ ]?(\d+))?|([ab])(\d+))(?![a-z])",
     re.I,
 )
 
 
-def _prerelease_order_key(raw: str) -> tuple[tuple[int, object], ...]:
+def _prerelease_order_key(raw: str, *, base_ver: str | None = None) -> tuple[tuple[int, object], ...]:
     if not raw:
         return ()
-    match = _PRERELEASE_QUAL_RE.search(raw)
-    if not match:
+    target_nums = _parse_version_nums(base_ver) if base_ver else None
+    matched_keys: list[tuple[tuple[int, object], ...]] = []
+    for match in _PRERELEASE_QUAL_RE.finditer(raw):
+        if target_nums is not None and _parse_version_nums(match.group(1)) != target_nums:
+            continue
+        kind = (match.group(2) or match.group(4) or "").lower()
+        if kind == "a":
+            kind = "alpha"
+        elif kind == "b":
+            kind = "beta"
+        num = match.group(3) or match.group(5)
+        key: list[tuple[int, object]] = [(1, kind)]
+        if num is not None:
+            key.append((0, int(num)))
+        matched_keys.append(tuple(key))
+    if not matched_keys:
         return ()
-    kind = (match.group(1) or match.group(3) or "").lower()
-    if kind == "a":
-        kind = "alpha"
-    elif kind == "b":
-        kind = "beta"
-    num = match.group(2) or match.group(4)
-    key: list[tuple[int, object]] = [(1, kind)]
-    if num is not None:
-        key.append((0, int(num)))
-    return tuple(key)
+    if base_ver is not None and len(set(matched_keys)) > 1:
+        return ()
+    return matched_keys[0]
 
 
 def _item_release_series_info(
@@ -1089,23 +1100,32 @@ def _item_release_series_info(
         or is_prerelease_version(url)
         or ck.startswith("prerelease:")
     )
-    pre_order = (_prerelease_order_key(tag) or _prerelease_order_key(title) or _prerelease_order_key(url)) if is_pre else ()
+
+    def _finish(nums: tuple[int, ...], *, force_pre: bool = False) -> tuple[str, tuple[int, ...], bool, tuple[tuple[int, object], ...]]:
+        pre = is_pre or force_pre
+        ver_str = ".".join(str(n) for n in nums)
+        pre_order = (
+            (_prerelease_order_key(tag, base_ver=ver_str) or _prerelease_order_key(title, base_ver=ver_str) or _prerelease_order_key(url, base_ver=ver_str))
+            if pre else ()
+        )
+        return prod, nums, pre, pre_order
+
     if ck.startswith(("release:", "prerelease:")):
         if nums := _parse_version_nums(ck.rsplit(":", 1)[-1]):
-            return prod, nums, is_pre, pre_order
+            return _finish(nums)
     if is_github_prerelease_item(item) or repo_and_tag is not None:
         if nums := (_parse_version_nums(tag) or _parse_version_nums(title)):
-            return prod, nums, is_pre, pre_order
+            return _finish(nums)
     if is_prerelease_version(title) or is_prerelease_version(url):
         if nums := (_parse_version_nums(title) or _parse_version_nums(url)):
-            return prod, nums, True, pre_order
+            return _finish(nums, force_pre=True)
     if is_official_release_announcement(item):
         for rel in release_mentions({"title": title}):
             _, rprod, rver = rel.split(":", 2)
             if rprod == prod and (nums := _parse_version_nums(rver)):
-                return prod, nums, is_pre, pre_order
+                return _finish(nums)
         if nums := _parse_version_nums(title):
-            return prod, nums, is_pre, pre_order
+            return _finish(nums)
     return None
 
 
@@ -1113,36 +1133,44 @@ def _story_prerelease_info(
     scluster: str, story_obj: dict
 ) -> tuple[set[str], tuple[int, ...], str, tuple[tuple[int, object], ...]] | None:
     title = str(story_obj.get("title") or "")
+    sources = story_obj.get("sources") if isinstance(story_obj.get("sources"), list) else []
     prods = {
         p
-        for p in infer_story_products(story_obj.get("products") or (), story_obj.get("sources") or (), title)
+        for p in infer_story_products(story_obj.get("products") or (), sources, title)
         if p in SOFTWARE
     }
     if not prods:
         return None
-    src_pre_order: tuple[tuple[int, object], ...] = ()
-    for src in (story_obj.get("sources") or ()):
-        if isinstance(src, dict) and (repo_tag := github_release_repo_and_tag(src.get("url"))):
-            if is_prerelease_version(repo_tag[1]):
-                src_pre_order = _prerelease_order_key(repo_tag[1])
-                break
+
+    def _src_pre_order(base_ver: str) -> tuple[tuple[int, object], ...]:
+        orders: list[tuple[tuple[int, object], ...]] = []
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            if repo_tag := github_release_repo_and_tag(src.get("url")):
+                if is_prerelease_version(repo_tag[1]) and (ord_key := _prerelease_order_key(repo_tag[1], base_ver=base_ver)):
+                    orders.append(ord_key)
+        return max(orders) if orders else ()
+
     if isinstance(scluster, str) and scluster.startswith("prerelease:"):
         base_ver = scluster.rsplit(":", 1)[-1]
         if nums := _parse_version_nums(base_ver):
-            return prods, nums, base_ver, _prerelease_order_key(title) or src_pre_order
+            return prods, nums, base_ver, _prerelease_order_key(title, base_ver=base_ver) or _src_pre_order(base_ver)
     if is_prerelease_version(title):
         if match := _GITHUB_BASE_VERSION_RE.search(title):
-            if nums := _parse_version_nums(match.group(1)):
-                return prods, nums, match.group(1), _prerelease_order_key(title) or src_pre_order
-    for src in (story_obj.get("sources") or ()):
+            base_ver = match.group(1)
+            if nums := _parse_version_nums(base_ver):
+                return prods, nums, base_ver, _prerelease_order_key(title, base_ver=base_ver) or _src_pre_order(base_ver)
+    for src in sources:
         if not isinstance(src, dict):
             continue
         if repo_tag := github_release_repo_and_tag(src.get("url")):
             _, tag = repo_tag
             if is_prerelease_version(tag):
                 if match := _GITHUB_BASE_VERSION_RE.search(tag):
-                    if nums := _parse_version_nums(match.group(1)):
-                        return prods, nums, match.group(1), _prerelease_order_key(tag)
+                    base_ver = match.group(1)
+                    if nums := _parse_version_nums(base_ver):
+                        return prods, nums, base_ver, _prerelease_order_key(tag, base_ver=base_ver)
     return None
 
 
@@ -1232,8 +1260,7 @@ def related(db, row: dict, item: dict, exclude: set[str] | frozenset[str] = froz
     release_keys = release_mentions(item)
     if fixed_ver := tails_advisory_target_version(item):
         tails_key = f"release:tails:{fixed_ver}"
-        if tails_key not in release_keys:
-            release_keys.insert(0, tails_key)
+        release_keys = [tails_key, *(k for k in release_keys if k != tails_key)]
     if (row.get("cluster_key") or "").startswith("release:") and row["cluster_key"] not in release_keys:
         release_keys.insert(0, row["cluster_key"])
     for key in release_keys:
@@ -1296,6 +1323,8 @@ def related(db, row: dict, item: dict, exclude: set[str] | frozenset[str] = froz
                 if item_prod not in cand_prods or _version_series(cand_nums) != item_series:
                     continue
                 if item_is_pre:
+                    if cand_nums == item_nums and not cand_pre_order:
+                        continue
                     if (cand_nums, 0, cand_pre_order) >= item_ord:
                         continue
                 elif cand_nums > item_nums:

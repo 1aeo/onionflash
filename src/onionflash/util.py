@@ -696,7 +696,7 @@ _TAILS_FIXED_EXPLICIT_PATTERNS = (
     re.compile(r"\b(?:fixed|resolved|addressed|patched|corrected)\s+in\s+tails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I),
     re.compile(r"\bupgrade\s+to\s+tails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I),
     re.compile(
-        r"\btails\s+v?(\d+\.\d+(?:\.\d+)?)\s+(?:fixes|resolves|addresses|patches|is\s+out|is\s+available|released)\b",
+        r"\btails\s+v?(\d+\.\d+(?:\.\d+)?)\s+(?:fixes|resolves|addresses|patches)\b",
         re.I,
     ),
     re.compile(r"\b(?:before|prior\s+to|<)\s+tails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I),
@@ -709,12 +709,20 @@ _TAILS_MENTION_VER_RE = re.compile(r"\btails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I)
 _TAILS_CLAUSE_SPLIT_RE = re.compile(r"[\n;!?]+|\.(?:\s+|$)")
 _TAILS_FIX_CUE_RE = re.compile(
     r"\b(?:fix(?:e[ds]|ing)?|resolv(?:e[ds]|ing)|address(?:e[ds]|ing)|patch(?:e[ds]|ing)|"
-    r"correct(?:e[ds]|ing)|upgrad(?:e[ds]?|ing)\s+to\s+tails|released|is\s+(?:now\s+)?available|is\s+out)\b",
+    r"correct(?:e[ds]|ing)|upgrad(?:e[ds]?|ing)\s+to\s+tails)\b",
     re.I,
 )
 _TAILS_DOC_ONLY_RE = re.compile(r"\b(?:documentation|manual|user\s+guide|faq|release\s+notes\s+link)\b", re.I)
 _TAILS_OTHER_PRODUCT_RE = re.compile(
     rf"\b(?:{'|'.join(_PRODUCT_NAMES.values())}|firefox|thunderbird|linux|kernel|openssl|chromium)\b",
+    re.I,
+)
+_TAILS_ANY_PRODUCT_RE = re.compile(
+    rf"\b(tails|{'|'.join(_PRODUCT_NAMES.values())}|firefox|thunderbird|linux|kernel|openssl|chromium)\b",
+    re.I,
+)
+_TAILS_RELATIVE_SUBCLAUSE_RE = re.compile(
+    r"^\s*(?:(?:all|most|some|several|many|both)\s+of\s+)?(?:which|that|these|they)\b",
     re.I,
 )
 _TAILS_NEGATED_FIX_RE = re.compile(
@@ -846,16 +854,27 @@ def duplicate_target_refs(item: dict) -> list[tuple[str, str, str]]:
 
 
 _TAILS_SUBCLAUSE_SPLIT_RE = re.compile(r"[,()]+|\b(?:but|however|while|whereas)\b", re.I)
-_TAILS_VER_AND_RE = re.compile(r"\d+\.\d+(?:\.\d+)?\s+and\b", re.I)
+_TAILS_NEW_FIX_STMT_RE = re.compile(
+    r"\band\s+(?:(?:are|were|is|was)\s+)?(?:fixed|resolved|addressed|patched|corrected|upgrad(?:e[ds]?|ing))\b",
+    re.I,
+)
 
 
 def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
     """Return whether `match` is directly qualified by a negative fix statement."""
     segment = subclause[: match.end()]
     last_end = 0
-    for prev in _TAILS_VER_AND_RE.finditer(segment[: match.start()]):
-        last_end = prev.end()
+    for prev in _TAILS_NEW_FIX_STMT_RE.finditer(segment):
+        if prev.start() <= match.start():
+            last_end = prev.start() + 3
     return bool(_TAILS_NEGATED_FIX_RE.search(segment[last_end:]))
+
+
+def _last_mentioned_product(text: str) -> str | None:
+    last_prod: str | None = None
+    for m in _TAILS_ANY_PRODUCT_RE.finditer(text):
+        last_prod = m.group(1).lower()
+    return last_prod
 
 
 def tails_advisory_target_version(item: dict) -> str | None:
@@ -892,8 +911,19 @@ def tails_advisory_target_version(item: dict) -> str | None:
         if (v := m.group(1) or m.group(2))
     }
     for clause in clauses:
-        for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
-            if not re.search(r"\btails\b", sub, re.I):
+        prev_sub = ""
+        for raw_sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
+            sub = raw_sub.strip()
+            if not sub:
+                continue
+            has_tails = bool(re.search(r"\btails\b", sub, re.I))
+            rel_to_tails = (
+                bool(_TAILS_RELATIVE_SUBCLAUSE_RE.match(sub))
+                and _last_mentioned_product(prev_sub) == "tails"
+                and not _TAILS_OTHER_PRODUCT_RE.search(sub)
+            )
+            prev_sub = sub
+            if not (has_tails or rel_to_tails):
                 continue
             for pat in _TAILS_FIXED_GENERIC_PATTERNS:
                 for m in pat.finditer(sub):
