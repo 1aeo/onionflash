@@ -1492,8 +1492,22 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
     ]
     assert len(render.dedupe_updates(reopen_no_opposite)) == 2
 
+    # Planned future closures must not suppress an asserted completed closure.
+    planned_then_closed = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Maintainers said the issue will be closed after the release audit.", "sources": [src_a]},
+        {"at": "2026-11-12T09:00:00Z", "text": "The issue was closed.", "sources": [src_a_note]},
+    ]
+    assert len(render.dedupe_updates(planned_then_closed)) == 2
+
+    # Swapped word-order statements with identical tokens must not collapse.
+    swapped_order = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Tor Browser now replaces Firefox as the default browser in the supported desktop release.", "sources": [src_a]},
+        {"at": "2026-11-10T10:00:00Z", "text": "Firefox now replaces Tor Browser as the default browser in the supported desktop release.", "sources": [src_a_note]},
+    ]
+    assert len(render.dedupe_updates(swapped_order)) == 2
+
     # 5 & 6. Negated/prospective fix statements stay resolved, affirmative fixed in -> fixed,
-    # and malformed updates/state fields in stored stories never raise TypeError.
+    # and malformed updates/state/linked-item fields in stored rows never raise TypeError.
     with Store(tmp_path / "reconcile_edges.sqlite3") as store:
         s_not_yet = seed_story(
             store,
@@ -1506,6 +1520,18 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             ),
             analysis(title="Pending fix check", summary="Not yet fixed.", state="developing", evidence=["not yet fixed in Tor 0.4.9.16"]),
             key="not-yet",
+        )
+        s_will_only = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43213",
+                title="Prospective adverb fix check",
+                content="The bug will only be fixed in Tor 0.4.9.16.",
+            ),
+            analysis(title="Prospective adverb fix check", summary="Will only be fixed later.", state="developing", evidence=["will only be fixed in Tor 0.4.9.16"]),
+            key="will-only",
         )
         s_mal_updates = seed_story(
             store,
@@ -1531,6 +1557,18 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             analysis(title="Malformed state story", summary="Closed issue.", state="developing", evidence=["Closed issue."]),
             key="mal-state",
         )
+        s_mal_linked = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43214",
+                title="Malformed linked item story",
+                content="Closed issue.",
+            ),
+            analysis(title="Malformed linked item story", summary="Closed issue.", state="developing", evidence=["Closed issue."]),
+            key="mal-linked",
+        )
         with store.db:
             raw_u = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_mal_updates["id"],)).fetchone()[0])
             raw_u["updates"] = 1
@@ -1540,9 +1578,15 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             raw_s["state"] = ["developing"]
             store.db.execute("UPDATE stories SET payload=? WHERE id=?", (json.dumps(raw_s), s_mal_state["id"]))
 
+            raw_li = json.loads(store.db.execute("SELECT payload FROM items WHERE story_id=?", (s_mal_linked["id"],)).fetchone()[0])
+            raw_li["upstream_state"] = []
+            store.db.execute("UPDATE items SET payload=? WHERE story_id=?", (json.dumps(raw_li), s_mal_linked["id"]))
+
         res = reconcile_story_states(store.db, LATER)
-        assert res["updated"] == 2
+        assert res["updated"] == 3
         by_id = {s["id"]: s["state"] for s in store.stories()}
         assert by_id[s_not_yet["id"]] == "resolved"
+        assert by_id[s_will_only["id"]] == "resolved"
         assert by_id[s_mal_updates["id"]] == "fixed"
         assert by_id[s_mal_state["id"]] == ["developing"]
+        assert by_id[s_mal_linked["id"]] == "developing"

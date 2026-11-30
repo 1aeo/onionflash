@@ -6,6 +6,7 @@ errors, credentials, and database records never enter the output directory.
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import email.utils
 import html
 import json
@@ -119,7 +120,12 @@ _GENERIC_LIFECYCLE_RE = re.compile(
 _CLOSED_UPDATE_RE = re.compile(r"\bclosed\b", re.IGNORECASE)
 _MERGED_UPDATE_RE = re.compile(r"\bmerged\b", re.IGNORECASE)
 _REOPENED_UPDATE_RE = re.compile(r"\breopened\b", re.IGNORECASE)
-_NEGATED_WINDOW_RE = re.compile(r"(?:\b(?:not|never|no|without|neither|nor)\b|n['’]t)\s*(?:[a-z]+\s+){0,3}$", re.IGNORECASE)
+_NON_ASSERTED_LIFECYCLE_RE = re.compile(
+    r"(?:\b(?:not|never|no|without|neither|nor|if|whether|unless|until|"
+    r"expected|planned|scheduled|proposed|pending|will|would|should|could|may|might|must|to)\b"
+    r"|n['’]t)\s*(?:[a-z]+\s+){0,4}$",
+    re.IGNORECASE,
+)
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
 _MATERIAL_QUALIFIER_TOKENS = frozenset({
     "not", "no", "never", "neither", "nor", "none", "without", "cannot", "cant",
@@ -136,8 +142,8 @@ def _has_affirmative_match(pattern: re.Pattern[str], text: str) -> bool:
     for match in pattern.finditer(text):
         start = match.start()
         clause_start = max((text.rfind(sep, 0, start) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
-        window = text[max(clause_start, start - 40) : start]
-        if not _NEGATED_WINDOW_RE.search(window):
+        window = text[max(clause_start, start - 50) : start]
+        if not _NON_ASSERTED_LIFECYCLE_RE.search(window):
             return True
     return False
 
@@ -209,6 +215,11 @@ def _qualifiers_differ(text_a: str, text_b: str, toks_a: list[str], toks_b: list
     return bool((set(toks_a) ^ set(toks_b)) & _MATERIAL_QUALIFIER_TOKENS)
 
 
+def _is_ordered_subsequence(shorter: list[str], longer: list[str]) -> bool:
+    it = iter(longer)
+    return all(tok in it for tok in shorter)
+
+
 def _adjacent_near_duplicate(a: dict, b: dict) -> str | None:
     """Return `'a'` or `'b'` to keep when adjacent entries are redundant, else `None`."""
     norm_a, norm_b = _norm_update_text(a["text"]), _norm_update_text(b["text"])
@@ -226,6 +237,7 @@ def _adjacent_near_duplicate(a: dict, b: dict) -> str | None:
     shorter_is_a = len(norm_a) <= len(norm_b)
     shorter_norm, longer_norm = (norm_a, norm_b) if shorter_is_a else (norm_b, norm_a)
     shorter_nums, longer_nums = (nums_a, nums_b) if shorter_is_a else (nums_b, nums_a)
+    shorter_toks, longer_toks = (toks_a, toks_b) if shorter_is_a else (toks_b, toks_a)
 
     if shorter_nums <= longer_nums and (shared_sources or a.get("at") == b.get("at")):
         if (
@@ -234,9 +246,10 @@ def _adjacent_near_duplicate(a: dict, b: dict) -> str | None:
             and (shared_sources or len(shorter_norm) >= 20)
         ):
             return "b" if shorter_is_a else "a"
-        set_a, set_b = set(toks_a), set(toks_b)
-        union = set_a | set_b
-        if union and (len(set_a & set_b) / len(union)) >= 0.85:
+        if (
+            _is_ordered_subsequence(shorter_toks, longer_toks)
+            and SequenceMatcher(None, toks_a, toks_b).ratio() >= 0.85
+        ):
             return "b" if shorter_is_a else "a"
     return None
 

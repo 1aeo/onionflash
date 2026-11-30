@@ -323,8 +323,8 @@ _CONFIRMED_FIX_RE = re.compile(
 )
 _NEGATED_OR_PROSPECTIVE_FIX_RE = re.compile(
     r"(?:\b(?:not|no|never|neither|nor|without|unless|if|whether|pending|unmerged|"
-    r"to\s+be|will\s+be|would\s+be|should\s+be|could\s+be|may\s+be|might\s+be|"
-    r"needs?\s+to\s+be|expected\s+to\s+be|planned\s+to\s+be)\b|n['’]t)\s*(?:[a-z]+\s+){0,4}$",
+    r"will|would|should|could|may|might|expected|planned|scheduled|proposed)\b"
+    r"|\bneeds?\s+to\b|\bto\s+(?:[a-z]+\s+){0,2}be\b|n['’]t)\s*(?:[a-z]+\s+){0,4}$",
     re.IGNORECASE,
 )
 _MATCH_NEGATION_RE = re.compile(r"\b(?:not|no|never|unmerged)\b|n['’]t\b", re.IGNORECASE)
@@ -389,10 +389,16 @@ def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
         return "resolved"
 
     # old_state == "developing"
-    if not linked_payloads or any(st not in {"published", "ignored"} for st, _ in linked_payloads):
+    if not linked_payloads or any(not isinstance(st, str) or st not in {"published", "ignored"} for st, _ in linked_payloads):
         return None
+    for _, p in linked_payloads:
+        if not isinstance(p.get("kind"), str):
+            return None
     gitlab_items = [p for _, p in linked_payloads if p.get("kind") in {"gitlab_issue", "gitlab_mr"}]
-    if not gitlab_items or any(p.get("upstream_state") not in {"closed", "merged"} for p in gitlab_items):
+    if not gitlab_items or any(
+        not isinstance(p.get("upstream_state"), str) or p.get("upstream_state") not in {"closed", "merged"}
+        for p in gitlab_items
+    ):
         return None
     if any(p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged" for p in gitlab_items):
         return "merged"
