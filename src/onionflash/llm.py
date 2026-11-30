@@ -417,7 +417,8 @@ _COMMIT_SHA_ALLOWED_PREFIX_RE = re.compile(
 )
 _TRACKER_PRODUCT_RE = (
     r"(?:tor(?:[- ]browser|[- ]project|[- ]spec(?:ification)?)?|arti|tails|snowflake|"
-    r"webtunnel|lyrebird|orbot|oniux|torspec|upstream|gitlab|github)"
+    r"webtunnel|lyrebird|orbot|oniux|torspec|obfs4(?:proxy)?|meek|conjure|"
+    r"ooni(?:probe)?|onionoo|stem|nyx|shadow|upstream|gitlab|github)"
 )
 _TRACKER_OPENER_RE = re.compile(
     r"^(?:"
@@ -426,10 +427,13 @@ _TRACKER_OPENER_RE = re.compile(
     r"(?:gitlab\s+|github\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)(?:\s+#?\d+)?\s+"
     r"(?:reports?|says?|states?|notes?|describes?|requests?|proposes?|flags?|warns?|highlights?|"
     r"details?|discusses?|asks?|suggests?|raises?|identifies?|opens?|tracks?|alleges?|claims?|announces?|"
+    r"investigates?|addresses?|outlines?|explains?|summarizes?|covers?|documents?|targets?|focuses?|"
     r"by\b|from\b|author(?:ed\s+by)?\b)"
-    rf"|(?:an?\s+)?(?:open|opened|closed|resolved)\s+(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
-    rf"|(?:a\s+)?merged\s+{_TRACKER_PRODUCT_RE}\s+(?:gitlab\s+)?(?:change|commit|patch)\b"
-    rf"|(?:a\s+)?merged\s+(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+)?(?:merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:an?\s+)?(?:open|opened|closed|resolved)\s+(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+|github\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:(?:a|the)\s+)?merged\s+{_TRACKER_PRODUCT_RE}\s+(?:gitlab\s+|github\s+)?(?:change|commit|patch)\b"
+    rf"|(?:(?:a|the)\s+)?merged\s+(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+|github\s+)?(?:merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:{_TRACKER_PRODUCT_RE})\s+merged\s+(?:a\s+|an\s+|the\s+)?(?:gitlab\s+|github\s+)?(?:change|commit|patch|merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:(?:an?|the)\s+)?(?:(?:open|opened|closed|resolved|merged|new)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab|github)\s+(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
     rf"|(?:(?:an?\s+)?(?:open|opened|closed|resolved|merged|new)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?"
     r"(?:gitlab\s+|github\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)"
     r"(?:\s+#?\d+)?(?:\s+(?:opened|open|closed|resolved|merged))?\s*:"
@@ -443,16 +447,19 @@ _TRACKER_SUMMARY_OPENER_RE = re.compile(
     r"(?:(?:a|an|the|this)\s+)?(?:(?:open|opened|closed|resolved|merged|new)\s+)?"
     rf"(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+|github\s+)?"
     r"(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)(?:\s+#?\d+)?\s+"
-    r"(?:opened\s+|closed\s+|resolved\s+|merged\s+|filed\s+|submitted\s+|created\s+)?"
-    r"(?:by|from|reports?|says?|states?|notes?|describes?|requests?|proposes?|flags?|warns?|highlights?|"
+    r"(?:(?:opened|closed|resolved|merged|filed|submitted|created)\s+)?"
+    r"(?:by|from|dated|reports?|says?|states?|notes?|describes?|requests?|proposes?|flags?|warns?|highlights?|"
     r"details?|discusses?|asks?|suggests?|raises?|identifies?|opens?|tracks?|alleges?|claims?|announces?|"
-    r"investigates?|addresses?)\b"
+    r"investigates?|addresses?|outlines?|explains?|summarizes?|covers?|documents?)\b"
     rf"|(?:a|an|the|this)\s+(?:open|opened|closed|resolved)\s+(?:{_TRACKER_PRODUCT_RE}\s+)?"
     r"(?:gitlab\s+|github\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
     rf"|(?:a|an|the|this)\s+merged\s+{_TRACKER_PRODUCT_RE}\s+(?:gitlab\s+|github\s+)?(?:change|commit|patch)\b"
     rf"|(?:a|an|the|this)\s+merged\s+(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+|github\s+)?(?:merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:(?:a|an|the|this)\s+)?(?:(?:open|opened|closed|resolved|merged|new)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab|github)\s+(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
     rf"|(?:(?:a|an|the|this)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?feed\s+item\s+"
     r"(?:lists?|shows?|records?|notes?|reports?|announces?|mentions?|links?|describes?)\b"
+    r"|(?:the|this)\s+(?:upstream\s+|linked\s+)?post\s+"
+    r"(?:says?|states?|notes?|reports?|asks?|describes?|requests?|outlines?|explains?|summarizes?)\b"
     r")",
     re.IGNORECASE,
 )
@@ -538,6 +545,7 @@ _NON_HANDLE_HEAD_WORDS = frozenset({
     "four", "five", "six", "seven", "eight", "nine", "ten", "some", "many", "several", "all",
     "most", "more", "other", "another", "both", "few", "no", "maatuska", "bastet", "sekhmet",
     "serge", "dannenberg", "dizum", "faravahar", "gabelmoo", "longclaw", "moria1", "tor26",
+    "mozilla", "whonix", "qubes", "nixos", "fdroid",
 })
 _KNOWN_TOR_HANDLES = (
     frozenset(u.lower() for u in (*DEFAULT_TOR_CORE_USERS, *DIRAUTH_GITLAB_USERS))
@@ -564,9 +572,25 @@ _HANDLE_FOLLOW_VERB_RE = re.compile(
     r"reverts?|reverted|replies|replied|reply|offers?|offered|shares?|shared|posts?|posted|"
     r"publishes?|published|observes?|observed|finds?|found|confirms?|confirmed|"
     r"disputes?|disputed|writes?|wrote|wants?|plans?|planned|tests?|tested|"
-    r"argues?|argued|alleges?|alleged|claims?|claimed|describes?|described|details?|detailed"
+    r"argues?|argued|alleges?|alleged|claims?|claimed|describes?|described|details?|detailed|"
+    r"explains?|explained|introduces?|introduced|implements?|implemented|addresses?|addressed|"
+    r"resolves?|resolved|demonstrates?|demonstrated|examines?|examined|replaces?|replaced|"
+    r"drops?|dropped|refactors?|refactored|simplifies?|simplified|measures?|measured|"
+    r"detects?|detected|documents?|documented|states?|stated|mentions?|mentioned|"
+    r"cites?|cited|points?|pointed|calls?|called|shows?|showed|traces?|traced"
     r")\b",
     re.IGNORECASE,
+)
+_LOWERCASE_LEAD_IDENTIFIERS = frozenset({
+    "oniux", "tor-dirauth", "tor-netdoc", "tor-hsservice", "tor-rtcompat", "arti-relay",
+    "obfs4", "obfs4proxy", "lyrebird",
+})
+_NON_CRATE_HYPHEN_PRODUCTS = frozenset({"tor-browser", "tor-project", "tor-spec", "tor-specification"})
+_CRATE_LEAD_RE = re.compile(r"^(?:tor|arti)-[a-z0-9-]+$")
+_AT_HANDLE_TOKEN_RE = re.compile(
+    r"(`+[^`\n]*?`+)"
+    r"|(https?://(?:[^\s<>\"'()]+|\([^\s<>\"'()]*\))+)"
+    r"|(?<![A-Za-z0-9._%+-])@([A-Za-z0-9][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-]*@)"
 )
 
 
@@ -576,6 +600,48 @@ def strip_title_backticks(title: str) -> str:
         return title
     cleaned = re.sub(r"`+([^`\n]*?)`+", lambda m: m.group(1).strip(), title).replace("`", "")
     return re.sub(r" {2,}", " ", cleaned).strip()
+
+
+def capitalize_title_lead(title: str) -> str:
+    """Capitalize accidental lowercase headline leads while preserving lowercase crate/tool names."""
+    if not isinstance(title, str) or not title:
+        return title
+    lead_len = len(title) - len(title.lstrip())
+    lead_ws = title[:lead_len]
+    rest = title[lead_len:]
+    if not rest or not rest[0].islower():
+        return title
+    if re.match(r"^https?://", rest, re.IGNORECASE):
+        return title
+    tok_match = re.match(r"^([A-Za-z0-9_.-]+)", rest)
+    if tok_match is not None:
+        token = tok_match.group(1)
+        if (
+            token in _LOWERCASE_LEAD_IDENTIFIERS
+            or (token not in _NON_CRATE_HYPHEN_PRODUCTS and _CRATE_LEAD_RE.match(token))
+            or "_" in token
+            or any(ch.isupper() for ch in token[1:])
+            or re.match(r"^v\d", token)
+            or ("." in token and token.rsplit(".", 1)[-1].lower() in _CODE_FILE_EXTENSIONS)
+        ):
+            return title
+    return lead_ws + rest[0].upper() + rest[1:]
+
+
+def strip_at_handles(text: str) -> str:
+    """Strip leading `@` from raw usernames in prose while preserving emails, URLs, and backticks."""
+    if not isinstance(text, str) or "@" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        code, url, handle = match.group(1), match.group(2), match.group(3)
+        if code is not None:
+            return code
+        if url is not None:
+            return url
+        return handle
+
+    return _AT_HANDLE_TOKEN_RE.sub(_replace, text)
 
 
 def has_handle_led_title(title: str) -> bool:
@@ -599,8 +665,10 @@ def has_handle_led_title(title: str) -> bool:
         return False
     head = tok_match.group("head")
     low = head.lower()
+    poss = tok_match.group("poss")
     if (
-        "_" in head
+        ("_" in head and not poss)
+        or ("." in head and head.rsplit(".", 1)[-1].lower() in _CODE_FILE_EXTENSIONS)
         or "::" in head
         or "/" in head
         or _TECHNICAL_ID_PREFIX_RE.match(head)
@@ -610,7 +678,7 @@ def has_handle_led_title(title: str) -> bool:
     ):
         return False
     rest = stripped[tok_match.end() :].lstrip()
-    if tok_match.group("poss"):
+    if poss:
         return True
     if tok_match.group("colon"):
         return low in _KNOWN_TOR_HANDLES or head[0].islower() or any(c.isdigit() for c in head)
@@ -663,6 +731,163 @@ def is_redundant_impact(summary: str, why_it_matters: str) -> bool:
         return False
     sum_tokens = _impact_overlap_tokens(sum_clean)
     return (len(wim_tokens & sum_tokens) / len(wim_tokens)) >= 0.80
+
+
+_SPECIFIC_VERSION_OR_ID_RE = re.compile(
+    r"\bv?\d+\.\d+(?:\.\d+)*(?:[-+.]?(?:alpha|beta|rc|pre|dev|esr)[0-9a-z.-]*)?\b"
+    r"|\b(?:CVE|TROVE|GHSA|RUSTSEC)-\d{4}-\d+\b",
+    re.IGNORECASE,
+)
+_SPECIFIC_CONSEQUENCE_RE = re.compile(
+    r"\b(?:"
+    r"crash\w*|panic\w*|leak\w*|bypass\w*|compromis\w*|dos|ddos|denial[- ]of[- ]service|"
+    r"outage\w*|unreachable|corrupt\w*|truncat\w*|exhaust\w*|deanonymiz\w*|vulnerabilit\w*|"
+    r"exploit\w*|stall\w*|fail(?:s|ed|ing|ure)?|cannot\s+connect|unable\s+to|evict\w*|"
+    r"degrad\w*|overload\w*|hang\w*|deadlock\w*|memory\s+exhaust\w*|"
+    r"no\s+longer\s+work\w*|stop\w*\s+working|cease\w*\s+working|break\w*|incompatib\w*|"
+    r"reject\w*|block\w*|expos\w*|risk\w*\s+(?:of|exposing|losing|breaking)|unless"
+    r")\b",
+    re.IGNORECASE,
+)
+_GENERIC_UPGRADE_EXHORTATION_RE = re.compile(
+    r"^(?:(?:the|this)\s+(?:announcement|post|notice|advisory|release(?:\s+notes)?|report|project|tor\s+project|maintainers?|developers?)\s+"
+    r"(?:asks?|urges?|advises?|encourages?|recommends?|instructs?|reminds?|prompts?|tells?)\s+(?:that\s+)?)?"
+    r"(?:(?:all|affected)\s+)?(?:(?:relay|bridge|directory\s+authority|dirauth|onion[- ]service|exit|guard|"
+    r"tor(?:\s+browser)?|arti|tails|orbot|snowflake|webtunnel|lyrebird)\s+)*"
+    r"(?:operators?|users?|maintainers?|admins?|administrators?|clients?|readers?|everyone)"
+    r"(?:\s+(?:are|were|is)\s+(?:being\s+|strongly\s+|urgently\s+|explicitly\s+)?"
+    r"(?:asked|advised|encouraged|urged|recommended|instructed|reminded|expected|told)\s+to"
+    r"|\s+(?:should|must|need\s+to|ought\s+to)|\s+to)"
+    r"\s+(?:urgently\s+|immediately\s+|promptly\s+|quickly\s+)?"
+    r"(?:upgrade|update|patch|apply\s+(?:the\s+|this\s+)?(?:update|patch|release)|"
+    r"install\s+(?:the\s+|this\s+)?(?:update|new\s+release|latest\s+(?:version|release)))"
+    r"(?:\s+(?:their|the|all|your)?\s*(?:relays?|bridges?|clients?|nodes?|software|installations?|deployments?|browsers?|systems?|packages?|"
+    r"tor(?:\s+browser)?|arti|tails|orbot|snowflake|webtunnel|lyrebird))?"
+    r"(?:\s+to\s+(?:the\s+)?(?:new|latest|newest|updated|patched|fixed|current)\s+(?:version|release|software|build))?"
+    r"(?:\s+(?:as\s+soon\s+as\s+possible|at\s+the\s+earliest\s+opportunity|when\s+possible|right\s+away|without\s+delay|immediately|promptly|soon|now|asap))?"
+    r"(?:\s+to\s+(?:stay\s+(?:safe|secure|protected)|maintain\s+(?:security|privacy|stability|reliability)|"
+    r"improve\s+(?:security|privacy|stability|reliability)|"
+    r"get\s+(?:the\s+)?(?:latest\s+)?(?:bug\s+|security\s+)?fixes?|"
+    r"receive\s+(?:the\s+)?(?:latest\s+)?(?:security\s+)?(?:fixes?|updates?)))?"
+    r"\s*[.!]?$",
+    re.IGNORECASE,
+)
+
+
+def is_generic_impact_boilerplate(summary: str, why_it_matters: str) -> bool:
+    """Return whether `why_it_matters` is a standalone generic upgrade/update exhortation lacking specifics."""
+    if not isinstance(why_it_matters, str):
+        return False
+    wim = why_it_matters.strip()
+    if not wim:
+        return False
+    if _SPECIFIC_VERSION_OR_ID_RE.search(wim) or _SPECIFIC_CONSEQUENCE_RE.search(wim):
+        return False
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", wim) if s.strip()]
+    if len(sentences) != 1:
+        return False
+    return bool(_GENERIC_UPGRADE_EXHORTATION_RE.match(sentences[0]))
+
+
+_ANDROID_RE = re.compile(r"\bandroid\b", re.IGNORECASE)
+_ANDROID_NEGATED_RE = re.compile(
+    r"\b(?:not|except|excluding|other\s+than|rather\s+than|instead\s+of)\s+(?:on\s+|for\s+)?android\b",
+    re.IGNORECASE,
+)
+_DESKTOP_PLATFORM_RE = re.compile(r"\b(?:desktop|windows|macos|linux)\b", re.IGNORECASE)
+_DESKTOP_PLATFORM_NEGATED_RE = re.compile(
+    r"\b(?:not|except|excluding|other\s+than|rather\s+than|instead\s+of)\s+(?:on\s+|for\s+)?(?:desktop|windows|macos|linux)\b",
+    re.IGNORECASE,
+)
+_FIREFOX_ESR_RE = re.compile(
+    r"\bfirefox(?:\s+to)?(?:\s+v?\d+(?:\.\d+)*(?:esr)?)?\s+esr\b"
+    r"|\bfirefox\s+(?:to\s+)?v?\d+(?:\.\d+)*esr\b"
+    r"|\b\d+(?:\.\d+)+esr\b",
+    re.IGNORECASE,
+)
+_FIREFOX_ANY_RE = re.compile(r"\bfirefox\b|\b\d+(?:\.\d+)+esr\b", re.IGNORECASE)
+_FIREFOX_NEGATED_RE = re.compile(
+    r"\b(?:not|unlike|rather\s+than|instead\s+of)\s+(?:desktop\s+)?(?:firefox\b|\d+(?:\.\d+)+esr\b)",
+    re.IGNORECASE,
+)
+_ANDROID_ONLY_COMPONENT_RE = re.compile(
+    r"\b(?:geckoview|jetpack\s+compose|material\s+design(?:\s+3)?)\b",
+    re.IGNORECASE,
+)
+_PLATFORM_CLAUSE_SPLIT_RE = re.compile(
+    r";\s*|,?\s+(?:while|whereas|but)\b"
+    r"|,?\s+and\s+(?=(?:(?:(?:for|on|in)\s+)?(?:android|desktop|mobile|windows|macos|linux)\s+)?"
+    r"(?:updates?|brings?|adds?|ships?|uses?|switches?|migrates?|adopts?|replaces?|drops?|includes?|receives?|gets?|moves?|bases?)\b)",
+    re.IGNORECASE,
+)
+_AND_SPLIT_RE = re.compile(r",?\s+and\s+", re.IGNORECASE)
+
+
+def _split_platform_clauses(text: str) -> list[str]:
+    clauses: list[str] = []
+    for sent in re.split(r"(?<=[.!?])\s+|\n+", text):
+        sent = sent.strip()
+        if not sent:
+            continue
+        for raw_clause in _PLATFORM_CLAUSE_SPLIT_RE.split(sent):
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+            parts = _AND_SPLIT_RE.split(clause)
+            if len(parts) > 1:
+                rebuilt = [parts[0]]
+                for part in parts[1:]:
+                    if (
+                        _DESKTOP_PLATFORM_RE.search(rebuilt[-1])
+                        and _ANDROID_ONLY_COMPONENT_RE.search(part)
+                        and _ANDROID_RE.search(part)
+                    ):
+                        rebuilt.append(part)
+                    else:
+                        rebuilt[-1] = rebuilt[-1] + " and " + part
+                clauses.extend(p.strip() for p in rebuilt if p.strip())
+            else:
+                clauses.append(clause)
+    return clauses
+
+
+def _has_unnegated_match(clause: str, pos_re: re.Pattern[str], neg_re: re.Pattern[str]) -> bool:
+    neg_spans = [(m.start(), m.end()) for m in neg_re.finditer(clause)]
+    for match in pos_re.finditer(clause):
+        if not any(start <= match.start() and match.end() <= end for start, end in neg_spans):
+            return True
+    return False
+
+
+def has_platform_component_conflation(text: str, packet_or_item: dict) -> bool:
+    """Detect attributing desktop Firefox ESR to Android (or Android UI components to desktop) when source separates them."""
+    if not isinstance(text, str) or not text.strip() or not isinstance(packet_or_item, dict):
+        return False
+    src = _unquoted_source_text(packet_or_item)
+    if not src or not _ANDROID_RE.search(src) or not _FIREFOX_ESR_RE.search(src):
+        return False
+    src_has_android_comp = bool(_ANDROID_ONLY_COMPONENT_RE.search(src))
+    if not src_has_android_comp and not _DESKTOP_PLATFORM_RE.search(src):
+        return False
+    if any(
+        _has_unnegated_match(c, _FIREFOX_ESR_RE, _FIREFOX_NEGATED_RE)
+        and _has_unnegated_match(c, _ANDROID_RE, _ANDROID_NEGATED_RE)
+        for c in _split_platform_clauses(src)
+    ):
+        return False
+    ff_re = _FIREFOX_ANY_RE if src_has_android_comp else _FIREFOX_ESR_RE
+    for clause in _split_platform_clauses(text):
+        has_android = _has_unnegated_match(clause, _ANDROID_RE, _ANDROID_NEGATED_RE)
+        if has_android and _has_unnegated_match(clause, ff_re, _FIREFOX_NEGATED_RE):
+            return True
+        if (
+            src_has_android_comp
+            and not has_android
+            and _ANDROID_ONLY_COMPONENT_RE.search(clause)
+            and _has_unnegated_match(clause, _DESKTOP_PLATFORM_RE, _DESKTOP_PLATFORM_NEGATED_RE)
+        ):
+            return True
+    return False
 
 
 _TEST_ONLY_FAILURE_RE = re.compile(
@@ -984,7 +1209,12 @@ def normalize_priority(draft: dict, source: dict) -> str:
 def _source_item_unquoted_text(source: dict) -> str:
     url = str(source.get("url") or "")
     parts = [source["title"]] if isinstance(source.get("title"), str) and source["title"] else []
-    body_key = next((k for k in ("source_content", "content", "unquoted_content") if isinstance(source.get(k), str)), None)
+    if isinstance(source.get("unquoted_content"), str) and source["unquoted_content"] and (
+        not url or is_quoted_list_post(url, str(source.get("content") or ""))
+    ):
+        body_key = "unquoted_content"
+    else:
+        body_key = next((k for k in ("source_content", "content", "unquoted_content") if isinstance(source.get(k), str)), None)
     body = source[body_key] if body_key is not None else ""
     passages = source.get("passages") if isinstance(source.get("passages"), list) else ()
     if not body and passages:
