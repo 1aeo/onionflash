@@ -1755,6 +1755,14 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
         **advisory,
         "content": "These issues are resolved by upgrading to Tails 7.18.",
     }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "This vulnerability is not fixed in Tails 7.17.1, but it is fixed in Tails 7.18.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Not fixed in Tails 7.17.1 and fixed in Tails 7.18.",
+    }) == "7.18"
 
     adv_row = pending(store, advisory, LATER)
     assert adv_row["cluster_key"] == "release:tails:7.18"
@@ -1991,6 +1999,36 @@ def test_explicit_gitlab_duplicate_target_refs_and_cross_cluster_routing(context
     )
     assert mr_other["id"] != canon_story["id"]
     assert candidate.associate(store.db, split_dup) == (None, None)
+
+    # Per-target precedence: direct match on #41240 + prose-only match on #41241 preserves both -> ambiguous (None, None).
+    prose_41241 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            url="https://example.org/prose-41241",
+            title="Prose report tracking tor#41241",
+            content="Tracks tor#41241 separately.",
+        ),
+        draft=analysis(
+            title="Prose report tracking tor#41241",
+            summary="Tracks tor#41241 separately.",
+            evidence=["Tracks tor#41241 separately."],
+        ),
+    )
+    mixed_dup = pending(
+        store,
+        item(
+            kind="gitlab_issue",
+            upstream_state="closed",
+            labels=["Security"],
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41250",
+            title="Mixed direct+prose duplicate",
+            content="Closed as duplicate of #41240 and #41241.",
+        ),
+        LATER,
+    )
+    assert prose_41241["id"] != canon_story["id"]
+    assert candidate.associate(store.db, mixed_dup) == (None, None)
 
     # Outer loop stops cleanly at RELATED_LIMIT.
     many_refs_item = item(

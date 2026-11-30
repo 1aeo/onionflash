@@ -834,6 +834,18 @@ def duplicate_target_refs(item: dict) -> list[tuple[str, str, str]]:
     return []
 
 
+_TAILS_SUBCLAUSE_SPLIT_RE = re.compile(r"[,()]+|\b(?:but|however|while|whereas)\b", re.I)
+_TAILS_VER_AND_RE = re.compile(r"\d+\.\d+(?:\.\d+)?\s+and\b", re.I)
+
+
+def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
+    """Return whether `match` is directly qualified by a negative fix statement."""
+    segment = subclause[: match.end()]
+    for prev in _TAILS_VER_AND_RE.finditer(segment[: match.start()]):
+        segment = segment[prev.end() :]
+    return bool(_TAILS_NEGATED_FIX_RE.search(segment))
+
+
 def tails_advisory_target_version(item: dict) -> str | None:
     """Extract the fixed-in Tails release version from a `tails-security` advisory, or `None`."""
     if not isinstance(item, dict) or item.get("kind") not in {"feed", None}:
@@ -857,33 +869,35 @@ def tails_advisory_target_version(item: dict) -> str | None:
     combined = f"{title}\n{body}"
     clauses = [c.strip() for c in _TAILS_CLAUSE_SPLIT_RE.split(combined) if c.strip()]
     for clause in clauses:
-        if _TAILS_NEGATED_FIX_RE.search(clause):
-            continue
-        for pat in _TAILS_FIXED_EXPLICIT_PATTERNS:
-            if (m := pat.search(clause)) and _VERSION.fullmatch(m.group(1)):
-                return m.group(1)
+        for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
+            for pat in _TAILS_FIXED_EXPLICIT_PATTERNS:
+                for m in pat.finditer(sub):
+                    if _VERSION.fullmatch(m.group(1)) and not _is_negated_tails_match(sub, m):
+                        return m.group(1)
     vuln_versions = {
         v
         for m in _TAILS_VULN_VER_RE.finditer(f"{url_path}\n{combined}")
         if (v := m.group(1) or m.group(2))
     }
     for clause in clauses:
-        if _TAILS_NEGATED_FIX_RE.search(clause) or not re.search(r"\btails\b", clause, re.I):
+        if not re.search(r"\btails\b", clause, re.I):
             continue
-        for pat in _TAILS_FIXED_GENERIC_PATTERNS:
-            for m in pat.finditer(clause):
-                ver = m.group(1)
-                if ver not in vuln_versions and _VERSION.fullmatch(ver):
-                    prefix = clause[max(0, m.start() - 40) : m.start()].lower()
-                    if not any(re.search(rf"\b{p}\b", prefix) for p in _PRODUCT_NAMES.values()):
-                        return ver
+        for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
+            for pat in _TAILS_FIXED_GENERIC_PATTERNS:
+                for m in pat.finditer(sub):
+                    ver = m.group(1)
+                    if ver not in vuln_versions and _VERSION.fullmatch(ver) and not _is_negated_tails_match(sub, m):
+                        prefix = sub[max(0, m.start() - 40) : m.start()].lower()
+                        if not any(re.search(rf"\b{p}\b", prefix) for p in _PRODUCT_NAMES.values()):
+                            return ver
     for clause in clauses:
-        if _TAILS_NEGATED_FIX_RE.search(clause) or not _TAILS_FIX_CUE_RE.search(clause):
-            continue
-        for m in _TAILS_MENTION_VER_RE.finditer(clause):
-            ver = m.group(1)
-            if ver not in vuln_versions and _VERSION.fullmatch(ver):
-                return ver
+        for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
+            if not _TAILS_FIX_CUE_RE.search(sub):
+                continue
+            for m in _TAILS_MENTION_VER_RE.finditer(sub):
+                ver = m.group(1)
+                if ver not in vuln_versions and _VERSION.fullmatch(ver) and not _is_negated_tails_match(sub, m):
+                    return ver
     return None
 
 

@@ -527,71 +527,75 @@ def _stories_for_duplicate_targets(db, target_refs: list[tuple[str, str, str]]) 
     """Match live non-retracted stories owning or citing canonical GitLab `(origin, project, iid)` targets."""
     if not target_refs:
         return []
-    target_set = {(orig.lower(), proj.lower(), str(iid)) for orig, proj, iid in target_refs if orig and proj and iid}
-    if not target_set:
+    targets = list(dict.fromkeys(
+        (orig.lower(), proj.lower(), str(iid))
+        for orig, proj, iid in target_refs
+        if orig and proj and iid
+    ))
+    if not targets:
         return []
-    urls = [f"{orig}/{proj}/-/work_items/{iid}" for orig, proj, iid in target_set]
-    matched_ids = [s["id"] for s in _stories_for_urls(db, urls)]
     live_rows = db.execute(
         "SELECT s.id,CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload "
         "FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id "
         "WHERE COALESCE(e.retracted,0)=0 ORDER BY s.updated_at DESC, s.id"
     ).fetchall()
-    parsed_stories: list[tuple[str, dict]] = []
+    parsed_stories: list[tuple[str, dict, set[tuple[str, str, str]], list[str]]] = []
     for srow in live_rows:
         story = saved_object(srow["payload"])
         if not story:
             continue
-        parsed_stories.append((srow["id"], story))
-        if any(_gitlab_issue_target_from_url(src.get("url")) in target_set for src in _iter_story_sources(story)):
-            matched_ids.append(srow["id"])
-    url_matches = _live_non_retracted_stories(db, matched_ids)
-    if url_matches:
-        return url_matches
+        src_entries = list(_iter_story_sources(story))
+        src_targets = {t for src in src_entries if (t := _gitlab_issue_target_from_url(src.get("url"))) is not None}
+        src_urls = [src["url"] for src in src_entries if isinstance(src.get("url"), str) and src["url"]]
+        parsed_stories.append((srow["id"], story, src_targets, src_urls))
 
-    # Fall back to live stories whose prose/citations explicitly reference the target `(origin, project, iid)`.
-    text_ids: list[str] = []
-    for sid, story in parsed_stories:
-        src_urls = [
-            src["url"]
-            for src in _iter_story_sources(story)
-            if isinstance(src.get("url"), str) and src["url"]
-        ]
-        projects = {(t[0], t[1]) for u in src_urls if (t := _gitlab_issue_target_from_url(u))}
-        context_proj = next(iter(projects)) if len(projects) == 1 else None
-        context_url = next(
-            (u for u in src_urls if _gitlab_issue_target_from_url(u) is not None),
-            "",
-        ) if context_proj is not None else ""
-        story_text = _safe_story_text(story)
-        closing, mentioned = gitlab_refs({"url": context_url, "title": "", "content": story_text})
-        cited = {
-            t
-            for ref in (*closing, *mentioned, *src_urls)
-            if (t := _gitlab_issue_target_from_url(ref)) is not None
-        }
-        if cited & target_set:
-            text_ids.append(sid)
+    resolved_ids: list[str] = []
+    for target in targets:
+        orig, proj, iid = target
+        direct_ids = [s["id"] for s in _stories_for_urls(db, [f"{orig}/{proj}/-/work_items/{iid}"])]
+        for sid, _, src_targets, _ in parsed_stories:
+            if target in src_targets:
+                direct_ids.append(sid)
+        direct_matches = _live_non_retracted_stories(db, direct_ids)
+        if direct_matches:
+            resolved_ids.extend(s["id"] for s in direct_matches)
             continue
-        for orig, proj, iid in target_set:
+
+        # Fall back to prose/citation lookup only for targets without a direct URL/source match.
+        leaf = proj.rsplit("/", 1)[-1]
+        for sid, story, _, src_urls in parsed_stories:
+            projects = {(t[0], t[1]) for u in src_urls if (t := _gitlab_issue_target_from_url(u))}
+            context_proj = next(iter(projects)) if len(projects) == 1 else None
+            context_url = next(
+                (u for u in src_urls if _gitlab_issue_target_from_url(u) is not None),
+                "",
+            ) if context_proj is not None else ""
+            story_text = _safe_story_text(story)
+            closing, mentioned = gitlab_refs({"url": context_url, "title": "", "content": story_text})
+            cited = {
+                t
+                for ref in (*closing, *mentioned, *src_urls)
+                if (t := _gitlab_issue_target_from_url(ref)) is not None
+            }
+            if target in cited:
+                resolved_ids.append(sid)
+                continue
             expected_origin = context_proj[0] if context_proj is not None else "https://gitlab.torproject.org"
             if orig != expected_origin:
                 continue
             if re.search(rf"(?<![\w/#!.-]){re.escape(proj)}#{re.escape(iid)}\b", story_text, re.I):
-                text_ids.append(sid)
-                break
-            leaf = proj.rsplit("/", 1)[-1]
+                resolved_ids.append(sid)
+                continue
             if context_proj is not None:
-                if context_proj[1].rsplit("/", 1)[-1] == leaf and context_proj != (orig, proj):
+                if context_proj[1].rsplit("/", 1)[-1] == leaf and context_proj != target[:2]:
                     continue
-                if context_proj != (orig, proj) and not (
+                if context_proj != target[:2] and not (
                     orig == "https://gitlab.torproject.org" and _SHORT_GITLAB_PROJECTS.get(leaf) == proj
                 ):
                     continue
             if re.search(rf"(?<![\w/#!.-]){re.escape(leaf)}#{re.escape(iid)}\b", story_text, re.I):
-                text_ids.append(sid)
-                break
-    return _live_non_retracted_stories(db, text_ids)
+                resolved_ids.append(sid)
+    return _live_non_retracted_stories(db, resolved_ids)
 
 
 def _thread_candidates(db, row: dict, item: dict, *, mapped_only: bool) -> list[tuple[str | None, dict, bool]]:
