@@ -1801,6 +1801,10 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
     }) is None
     assert tails_advisory_target_version({
         **advisory,
+        "content": "Tails 7.18 does not include security fixes for these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
         "content": "Tails 7.18 lacks fixes for these vulnerabilities.",
     }) is None
     assert tails_advisory_target_version({
@@ -1818,6 +1822,10 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
     assert tails_advisory_target_version({
         **advisory,
         "content": "Tails 7.18 fixes an issue not fixed in 7.17.1.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 includes security fixes for vulnerabilities not fixed in 7.17.1.",
     }) == "7.18"
 
     adv_row = pending(store, advisory, LATER)

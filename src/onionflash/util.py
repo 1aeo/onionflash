@@ -725,16 +725,21 @@ _TAILS_RELATIVE_SUBCLAUSE_RE = re.compile(
     r"^\s*(?:(?:all|most|some|several|many|both)\s+of\s+)?(?:which|that|these|they)\b",
     re.I,
 )
+_TAILS_FIX_OBJ = (
+    r"(?:(?!no\b|not\b|never\b|without\b|neither\b|none\b|zero\b|"
+    r"and\b|or\b|that\b|which\b|for\b|to\b|in\b|on\b|with\b|from\b|if\b)[a-z-]+\s+){0,3}"
+    r"fix(?:es)?\b"
+)
 _TAILS_NEGATED_FIX_RE = re.compile(
-    r"\b(?:not\s+(?:yet\s+)?(?:fixed|resolved|addressed|patched|corrected)|"
-    r"(?:does|did|will|would|could|should|can|has|have|is|are|was|were)\s+not\s+(?:yet\s+)?"
-    r"(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*|(?:include|contain|ship|have|provide)\s+(?:a\s+|any\s+)?fix\w*)|"
-    r"(?:doesn't|didn't|won't|wouldn't|couldn't|shouldn't|can't|cannot|hasn't|haven't|isn't|aren't|wasn't|weren't)\s+(?:yet\s+)?"
-    r"(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*|(?:include|contain|ship|have|provide)\s+(?:a\s+|any\s+)?fix\w*)|"
-    r"fails?\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
-    r"failed\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
-    r"(?:no|lacks?|without)\s+(?:a\s+|any\s+)?fix(?:es)?|never\s+(?:fixed|resolved|addressed|patched|corrected)|"
-    r"unpatched|unaffected)\b",
+    rf"\b(?:not\s+(?:yet\s+)?(?:fixed|resolved|addressed|patched|corrected)|"
+    rf"(?:does|did|will|would|could|should|can|has|have|is|are|was|were)\s+not\s+(?:yet\s+)?"
+    rf"(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*|(?:include|contain|ship|have|provide)\s+{_TAILS_FIX_OBJ})|"
+    rf"(?:doesn't|didn't|won't|wouldn't|couldn't|shouldn't|can't|cannot|hasn't|haven't|isn't|aren't|wasn't|weren't)\s+(?:yet\s+)?"
+    rf"(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*|(?:include|contain|ship|have|provide)\s+{_TAILS_FIX_OBJ})|"
+    rf"fails?\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
+    rf"failed\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
+    rf"(?:no|lacks?|without)\s+{_TAILS_FIX_OBJ}|never\s+(?:fixed|resolved|addressed|patched|corrected)|"
+    rf"unpatched|unaffected)\b",
     re.I,
 )
 _DIRAUTH_SECURITY_OR_DOS_RE = re.compile(
@@ -871,8 +876,8 @@ _TAILS_POST_BOUNDARY_RE = re.compile(
     re.I,
 )
 _TAILS_AFFIRMATIVE_TAIL_RE = re.compile(
-    r"^\s*(?:now\s+|finally\s+|also\s+|fully\s+)?(?:fixes|resolves|addresses|patches|corrects|"
-    r"(?:includes?|contains?|ships?|provides?)\s+(?:a\s+|the\s+)?fix(?:es)?)\b",
+    rf"^\s*(?:now\s+|finally\s+|also\s+|fully\s+)?(?:(?:fixes|resolves|addresses|patches|corrects)\b|"
+    rf"(?:includes?|contains?|ships?|provides?)\s+{_TAILS_FIX_OBJ})",
     re.I,
 )
 
