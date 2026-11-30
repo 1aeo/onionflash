@@ -885,7 +885,7 @@ _TAILS_AFFIRMATIVE_TAIL_RE = re.compile(
 
 
 _TAILS_OTHER_VER_NEG_RE = re.compile(
-    r"\b(?:not\s+(?:yet\s+)?(?:fixed|resolved|addressed|patched|corrected)|unpatched|unaffected)\s+"
+    r"\b(?:(?:not\s+(?:yet\s+)?|never\s+)(?:fixed|resolved|addressed|patched|corrected)|unpatched|unaffected)\s+"
     r"in\s+(?:tails\s+)?v?(\d+\.\d+(?:\.\d+)?)\b",
     re.I,
 )
