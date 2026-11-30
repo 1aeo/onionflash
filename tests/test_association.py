@@ -1763,6 +1763,14 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
         **advisory,
         "content": "Not fixed in Tails 7.17.1 and fixed in Tails 7.18.",
     }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "In Tails 7.17.1, Firefox is fixed in 128.9. We updated the documentation for Tails 7.18.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Not fixed in Tails 7.17.1 and 7.17.2, fixed in Tails 7.18.",
+    }) == "7.18"
 
     adv_row = pending(store, advisory, LATER)
     assert adv_row["cluster_key"] == "release:tails:7.18"
@@ -1790,8 +1798,45 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
         verdict("skip", criterion="new_information", same_story=release_story["id"]),
         release_story["id"],
     ) is True
-    # Reverse order: if advisory is published first, release_story_key and cluster lookup find it for Tails 7.18.
+    # Reverse order: if advisory is published first, release_story_key and candidate.related find it for Tails 7.19.
     assert candidate.release_story_key("", adv_draft) == "release:tails:7.18"
+    adv_719 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            source_id="tails-security",
+            authority="official",
+            product="tails",
+            url="https://tails.net/security/known_security_vulnerabilities_in_7.18.1/",
+            title="Known security vulnerabilities in 7.18.1",
+            content="Fixed in Tails 7.19.",
+            published_at=DATE,
+            updated_at=DATE,
+        ),
+        draft=analysis(
+            title="Known security vulnerabilities in Tails 7.18.1",
+            summary="Fixed in Tails 7.19.",
+            category="security",
+            tags=["security"],
+            confidence="confirmed",
+            state="released",
+            products=["tails"],
+            evidence=["Fixed in Tails 7.19."],
+        ),
+        at=DATE,
+    )
+    rel_719_item = item(
+        kind="feed",
+        authority="official",
+        product="tails",
+        url="https://tails.net/news/version_7.19/",
+        title="New Release: Tails 7.19",
+        content="Tails 7.19 is now available.",
+        published_at=LATER,
+        updated_at=LATER,
+    )
+    rel_719_row = pending(store, rel_719_item, LATER)
+    assert (adv_719["id"], "mentions tails 7.19") in candidate.related(store.db, rel_719_row, rel_719_item)
 
 
 def test_explicit_gitlab_duplicate_target_refs_and_cross_cluster_routing(context):
@@ -1833,6 +1878,26 @@ def test_explicit_gitlab_duplicate_target_refs_and_cross_cluster_routing(context
         url="https://gitlab.example.org/grp/proj/-/issues/10",
         content="Closed as duplicate of #20.",
     )) == [("https://gitlab.example.org", "grp/proj", "20")]
+    # Canonical port stripping/retention, comma-delimited full URLs, and record-boundary isolation.
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed",
+        url="https://gitlab.example.org:443/grp/proj/-/issues/10",
+        content="Closed as duplicate of https://gitlab.example.org:443/grp/proj/-/issues/20, https://gitlab.example.org:8443/grp/proj/-/issues/21.",
+    )) == [("https://gitlab.example.org", "grp/proj", "20")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed",
+        url="https://gitlab.example.org:8443/grp/proj/-/issues/10",
+        content="Closed as duplicate of #20, https://gitlab.example.org:8443/grp/proj/-/issues/21.",
+    )) == [("https://gitlab.example.org:8443", "grp/proj", "20"), ("https://gitlab.example.org:8443", "grp/proj", "21")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        content="Closed as duplicate of https://gitlab.torproject.org/tpo/core/tor/-/work_items/41240, https://gitlab.torproject.org/tpo/core/arti/-/work_items/123.",
+    )) == [(tpo, "tpo/core/tor", "41240"), (tpo, "tpo/core/arti", "123")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        title="Closed as duplicate of", content="#41240",
+        public_comments=[make_note(1, "Duplicate of", url=tor_41244), make_note(2, "#41241", url=tor_41244)],
+    )) == []
 
     # Seed a story with a different cluster key that cites tpo/core/tor/-/issues/41240 in sources.
     canon_story = seed_source_story(
@@ -2030,6 +2095,40 @@ def test_explicit_gitlab_duplicate_target_refs_and_cross_cluster_routing(context
     assert prose_41241["id"] != canon_story["id"]
     assert candidate.associate(store.db, mixed_dup) == (None, None)
 
+    # Full URL in story prose without GitLab sources matches exact origin; unknown non-GitLab shorthand leaf does not match.
+    blog_custom_url = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            url="https://blog.torproject.org/custom-origin-ref",
+            title="Note citing custom origin issue",
+            content="See https://gitlab.example.org/grp/customproj/-/issues/888 for details.",
+        ),
+        draft=analysis(
+            title="Note citing custom origin issue",
+            summary="See https://gitlab.example.org/grp/customproj/-/issues/888 for details.",
+            evidence=["See https://gitlab.example.org/grp/customproj/-/issues/888 for details."],
+        ),
+    )
+    assert [s["id"] for s in candidate._stories_for_duplicate_targets(store.db, [("https://gitlab.example.org", "grp/customproj", "888")])] == [blog_custom_url["id"]]
+    assert candidate._stories_for_duplicate_targets(store.db, [(tpo, "grp/customproj", "888")]) == []
+    blog_unknown_leaf = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            url="https://blog.torproject.org/leaf-ref",
+            title="Note mentioning unknownleaf#777",
+            content="Mentions unknownleaf#777 without full project.",
+        ),
+        draft=analysis(
+            title="Note mentioning unknownleaf#777",
+            summary="Mentions unknownleaf#777 without full project.",
+            evidence=["Mentions unknownleaf#777 without full project."],
+        ),
+    )
+    assert blog_unknown_leaf["id"]
+    assert candidate._stories_for_duplicate_targets(store.db, [(tpo, "tpo/other/unknownleaf", "777")]) == []
+
     # Outer loop stops cleanly at RELATED_LIMIT.
     many_refs_item = item(
         kind="gitlab_issue",
@@ -2200,6 +2299,31 @@ def test_prerelease_rc_supersession_related_coverage(store):
         at="2026-11-06T10:00:00Z",
     )
 
+    rc3_1799 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="orbot",
+            url="https://github.com/guardianproject/orbot/releases/tag/17.9.9-RC-3",
+            title="Orbot 17.9.9 RC 3",
+            content="Orbot 17.9.9 RC 3 pre-release build.",
+            published_at="2026-11-06T12:00:00Z",
+            updated_at="2026-11-06T12:00:00Z",
+        ),
+        draft=analysis(
+            title="Orbot 17.9.9 RC 3 tagged",
+            summary="Orbot 17.9.9 RC 3 pre-release.",
+            category="release",
+            tags=["release"],
+            confidence="reported",
+            state="tagged",
+            products=["orbot"],
+            evidence=["Orbot 17.9.9 RC 3 pre-release build."],
+        ),
+        at="2026-11-06T12:00:00Z",
+    )
+
     rc2_1799 = item(
         kind="feed",
         authority="official",
@@ -2214,6 +2338,7 @@ def test_prerelease_rc_supersession_related_coverage(store):
     assert story_cluster(rc2_1799) == "prerelease:github:guardianproject/orbot-android:17.9.9"
     rc2_rel = dict(candidate.related(store.db, pending(store, rc2_1799, "2026-11-07T10:00:00Z"), rc2_1799))
     assert rc_1799["id"] in rc2_rel and rc_1798["id"] in rc2_rel
+    assert rc3_1799["id"] not in rc2_rel
     assert unrelated_major["id"] not in rc2_rel
 
     final_1799 = item(
@@ -2230,6 +2355,6 @@ def test_prerelease_rc_supersession_related_coverage(store):
     final_row = pending(store, final_1799, LATER)
     final_rel = candidate.related(store.db, final_row, final_1799)
     final_ids = [sid for sid, _ in final_rel]
-    assert rc_1799["id"] in final_ids and rc_1798["id"] in final_ids
-    assert final_ids.index(rc_1799["id"]) < final_ids.index(rc_1798["id"])
+    assert rc3_1799["id"] in final_ids and rc_1799["id"] in final_ids and rc_1798["id"] in final_ids
+    assert final_ids.index(rc3_1799["id"]) < final_ids.index(rc_1799["id"]) < final_ids.index(rc_1798["id"])
     assert unrelated_major["id"] not in final_ids

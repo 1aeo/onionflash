@@ -7,6 +7,7 @@ import copy
 import json
 import math
 import re
+from urllib.parse import urlsplit
 
 from . import editorial, render, source_packet
 from .analyze import MIN_EVIDENCE_CHARS
@@ -517,13 +518,41 @@ def _gitlab_issue_target_from_url(url: object) -> tuple[str, str, str] | None:
     canon = safe_canonical_url(url)
     if not canon:
         return None
+    parsed = urlsplit(canon)
+    canon_origin = f"{parsed.scheme}://{parsed.netloc}".lower()
     match = _GITLAB_URL_REF.match(canon.split("#", 1)[0].split("?", 1)[0])
     if not match or match.group(3).lower() not in {"issues", "work_items"}:
         return None
-    return match.group(1).lower(), match.group(2).lower(), match.group(4)
+    return canon_origin, match.group(2).lower(), match.group(4)
 
 
-def _stories_for_duplicate_targets(db, target_refs: list[tuple[str, str, str]]) -> list[dict]:
+_FULL_HTTPS_URL_RE = re.compile(r"https://[^\s<>()\[\]\"']+", re.I)
+
+
+def _load_live_story_catalog(db) -> list[tuple[str, dict, set[tuple[str, str, str]], list[str]]]:
+    live_rows = db.execute(
+        "SELECT s.id,CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload "
+        "FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id "
+        "WHERE COALESCE(e.retracted,0)=0 ORDER BY s.updated_at DESC, s.id"
+    ).fetchall()
+    catalog: list[tuple[str, dict, set[tuple[str, str, str]], list[str]]] = []
+    for srow in live_rows:
+        story = saved_object(srow["payload"])
+        if not story:
+            continue
+        src_entries = list(_iter_story_sources(story))
+        src_targets = {t for src in src_entries if (t := _gitlab_issue_target_from_url(src.get("url"))) is not None}
+        src_urls = [src["url"] for src in src_entries if isinstance(src.get("url"), str) and src["url"]]
+        catalog.append((srow["id"], story, src_targets, src_urls))
+    return catalog
+
+
+def _stories_for_duplicate_targets(
+    db,
+    target_refs: list[tuple[str, str, str]],
+    *,
+    catalog: list[tuple[str, dict, set[tuple[str, str, str]], list[str]]] | None = None,
+) -> list[dict]:
     """Match live non-retracted stories owning or citing canonical GitLab `(origin, project, iid)` targets."""
     if not target_refs:
         return []
@@ -534,20 +563,7 @@ def _stories_for_duplicate_targets(db, target_refs: list[tuple[str, str, str]]) 
     ))
     if not targets:
         return []
-    live_rows = db.execute(
-        "SELECT s.id,CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload "
-        "FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id "
-        "WHERE COALESCE(e.retracted,0)=0 ORDER BY s.updated_at DESC, s.id"
-    ).fetchall()
-    parsed_stories: list[tuple[str, dict, set[tuple[str, str, str]], list[str]]] = []
-    for srow in live_rows:
-        story = saved_object(srow["payload"])
-        if not story:
-            continue
-        src_entries = list(_iter_story_sources(story))
-        src_targets = {t for src in src_entries if (t := _gitlab_issue_target_from_url(src.get("url"))) is not None}
-        src_urls = [src["url"] for src in src_entries if isinstance(src.get("url"), str) and src["url"]]
-        parsed_stories.append((srow["id"], story, src_targets, src_urls))
+    parsed_stories = catalog if catalog is not None else _load_live_story_catalog(db)
 
     resolved_ids: list[str] = []
     for target in targets:
@@ -564,20 +580,28 @@ def _stories_for_duplicate_targets(db, target_refs: list[tuple[str, str, str]]) 
         # Fall back to prose/citation lookup only for targets without a direct URL/source match.
         leaf = proj.rsplit("/", 1)[-1]
         for sid, story, _, src_urls in parsed_stories:
+            story_text = _safe_story_text(story)
+            cited = {
+                t
+                for raw in (*src_urls, *_FULL_HTTPS_URL_RE.findall(story_text))
+                if (t := _gitlab_issue_target_from_url(raw.rstrip(".,;:!?)>]"))) is not None
+            }
+            if target in cited:
+                resolved_ids.append(sid)
+                continue
             projects = {(t[0], t[1]) for u in src_urls if (t := _gitlab_issue_target_from_url(u))}
             context_proj = next(iter(projects)) if len(projects) == 1 else None
             context_url = next(
                 (u for u in src_urls if _gitlab_issue_target_from_url(u) is not None),
                 "",
             ) if context_proj is not None else ""
-            story_text = _safe_story_text(story)
             closing, mentioned = gitlab_refs({"url": context_url, "title": "", "content": story_text})
-            cited = {
+            ctx_cited = {
                 t
-                for ref in (*closing, *mentioned, *src_urls)
+                for ref in (*closing, *mentioned)
                 if (t := _gitlab_issue_target_from_url(ref)) is not None
             }
-            if target in cited:
+            if target in ctx_cited:
                 resolved_ids.append(sid)
                 continue
             expected_origin = context_proj[0] if context_proj is not None else "https://gitlab.torproject.org"
@@ -586,7 +610,10 @@ def _stories_for_duplicate_targets(db, target_refs: list[tuple[str, str, str]]) 
             if re.search(rf"(?<![\w/#!.-]){re.escape(proj)}#{re.escape(iid)}\b", story_text, re.I):
                 resolved_ids.append(sid)
                 continue
-            if context_proj is not None:
+            if context_proj is None:
+                if not (orig == "https://gitlab.torproject.org" and _SHORT_GITLAB_PROJECTS.get(leaf) == proj):
+                    continue
+            else:
                 if context_proj[1].rsplit("/", 1)[-1] == leaf and context_proj != target[:2]:
                     continue
                 if context_proj != target[:2] and not (
@@ -983,6 +1010,8 @@ def release_story_key(cluster_key: str, story_obj: dict) -> str | None:
     clustered = item_cluster({"kind": "feed", "title": title, "content": "", "url": "", "product": inferred_prod})
     if clustered.startswith("release:"):
         return clustered
+    if (isinstance(cluster_key, str) and cluster_key.startswith("prerelease:")) or _story_prerelease_info("", story_obj) is not None:
+        return None
     if inferred_prod == "tails":
         src_url = next(
             (str(s.get("url") or "") for s in (story_obj.get("sources") or ()) if isinstance(s, dict) and s.get("url")),
@@ -1014,7 +1043,33 @@ def _version_series(nums: tuple[int, ...]) -> tuple[int, ...]:
     return nums[:3] if len(nums) >= 4 else nums[:2]
 
 
-def _item_release_series_info(item: dict, cluster_key: str | None) -> tuple[str, tuple[int, ...]] | None:
+_PRERELEASE_QUAL_RE = re.compile(
+    r"\d+(?:\.\d+)+[-._~ ]?(?:(alpha|beta|rc|pre|dev)(?:[-._~ ]?(\d+))?|([ab])(\d+))(?![a-z])",
+    re.I,
+)
+
+
+def _prerelease_order_key(raw: str) -> tuple[tuple[int, object], ...]:
+    if not raw:
+        return ()
+    match = _PRERELEASE_QUAL_RE.search(raw)
+    if not match:
+        return ()
+    kind = (match.group(1) or match.group(3) or "").lower()
+    if kind == "a":
+        kind = "alpha"
+    elif kind == "b":
+        kind = "beta"
+    num = match.group(2) or match.group(4)
+    key: list[tuple[int, object]] = [(1, kind)]
+    if num is not None:
+        key.append((0, int(num)))
+    return tuple(key)
+
+
+def _item_release_series_info(
+    item: dict, cluster_key: str | None
+) -> tuple[str, tuple[int, ...], bool, tuple[tuple[int, object], ...]] | None:
     if not isinstance(item, dict) or item.get("kind") not in {"feed", "tag", None}:
         return None
     title = str(item.get("title") or "")
@@ -1028,26 +1083,35 @@ def _item_release_series_info(item: dict, cluster_key: str | None) -> tuple[str,
     repo_and_tag = github_release_repo_and_tag(url)
     tag = repo_and_tag[1] if repo_and_tag else ""
     ck = cluster_key or ""
+    is_pre = bool(
+        is_github_prerelease_item(item)
+        or is_prerelease_version(title)
+        or is_prerelease_version(url)
+        or ck.startswith("prerelease:")
+    )
+    pre_order = (_prerelease_order_key(tag) or _prerelease_order_key(title) or _prerelease_order_key(url)) if is_pre else ()
     if ck.startswith(("release:", "prerelease:")):
         if nums := _parse_version_nums(ck.rsplit(":", 1)[-1]):
-            return prod, nums
+            return prod, nums, is_pre, pre_order
     if is_github_prerelease_item(item) or repo_and_tag is not None:
         if nums := (_parse_version_nums(tag) or _parse_version_nums(title)):
-            return prod, nums
+            return prod, nums, is_pre, pre_order
     if is_prerelease_version(title) or is_prerelease_version(url):
         if nums := (_parse_version_nums(title) or _parse_version_nums(url)):
-            return prod, nums
+            return prod, nums, True, pre_order
     if is_official_release_announcement(item):
         for rel in release_mentions({"title": title}):
             _, rprod, rver = rel.split(":", 2)
             if rprod == prod and (nums := _parse_version_nums(rver)):
-                return prod, nums
+                return prod, nums, is_pre, pre_order
         if nums := _parse_version_nums(title):
-            return prod, nums
+            return prod, nums, is_pre, pre_order
     return None
 
 
-def _story_prerelease_info(scluster: str, story_obj: dict) -> tuple[set[str], tuple[int, ...], str] | None:
+def _story_prerelease_info(
+    scluster: str, story_obj: dict
+) -> tuple[set[str], tuple[int, ...], str, tuple[tuple[int, object], ...]] | None:
     title = str(story_obj.get("title") or "")
     prods = {
         p
@@ -1056,14 +1120,20 @@ def _story_prerelease_info(scluster: str, story_obj: dict) -> tuple[set[str], tu
     }
     if not prods:
         return None
+    src_pre_order: tuple[tuple[int, object], ...] = ()
+    for src in (story_obj.get("sources") or ()):
+        if isinstance(src, dict) and (repo_tag := github_release_repo_and_tag(src.get("url"))):
+            if is_prerelease_version(repo_tag[1]):
+                src_pre_order = _prerelease_order_key(repo_tag[1])
+                break
     if isinstance(scluster, str) and scluster.startswith("prerelease:"):
         base_ver = scluster.rsplit(":", 1)[-1]
         if nums := _parse_version_nums(base_ver):
-            return prods, nums, base_ver
+            return prods, nums, base_ver, _prerelease_order_key(title) or src_pre_order
     if is_prerelease_version(title):
         if match := _GITHUB_BASE_VERSION_RE.search(title):
             if nums := _parse_version_nums(match.group(1)):
-                return prods, nums, match.group(1)
+                return prods, nums, match.group(1), _prerelease_order_key(title) or src_pre_order
     for src in (story_obj.get("sources") or ()):
         if not isinstance(src, dict):
             continue
@@ -1072,7 +1142,7 @@ def _story_prerelease_info(scluster: str, story_obj: dict) -> tuple[set[str], tu
             if is_prerelease_version(tag):
                 if match := _GITHUB_BASE_VERSION_RE.search(tag):
                     if nums := _parse_version_nums(match.group(1)):
-                        return prods, nums, match.group(1)
+                        return prods, nums, match.group(1), _prerelease_order_key(tag)
     return None
 
 
@@ -1135,13 +1205,15 @@ def related(db, row: dict, item: dict, exclude: set[str] | frozenset[str] = froz
         seen.add(live["id"])
         pairs.append((live["id"], reason))
 
-    for orig, proj, iid in duplicate_target_refs(item):
-        if len(pairs) >= RELATED_LIMIT:
-            break
-        for match in _stories_for_duplicate_targets(db, [(orig, proj, iid)]):
-            _add(match["id"], f"duplicate of #{iid}")
+    if dup_targets := duplicate_target_refs(item):
+        dup_catalog = _load_live_story_catalog(db)
+        for orig, proj, iid in dup_targets:
             if len(pairs) >= RELATED_LIMIT:
                 break
+            for match in _stories_for_duplicate_targets(db, [(orig, proj, iid)], catalog=dup_catalog):
+                _add(match["id"], f"duplicate of #{iid}")
+                if len(pairs) >= RELATED_LIMIT:
+                    break
     closing, mentioned = gitlab_refs(item)
     for ref in (*closing, *mentioned):
         number = ref.rsplit("/", 1)[-1]
@@ -1208,9 +1280,10 @@ def related(db, row: dict, item: dict, exclude: set[str] | frozenset[str] = froz
                 cutoff_45d = None
                 cutoff_90d = None
         if len(pairs) < RELATED_LIMIT and (series_info := _item_release_series_info(item, row.get("cluster_key"))) is not None:
-            item_prod, item_nums = series_info
+            item_prod, item_nums, item_is_pre, item_pre_order = series_info
             item_series = _version_series(item_nums)
-            pre_matches: list[tuple[tuple[int, ...], str, str, str]] = []
+            item_ord = (item_nums, 0, item_pre_order)
+            pre_matches: list[tuple[tuple[int, ...], tuple[tuple[int, object], ...], str, str, str]] = []
             for sid, scluster, upd_at, _, story_obj in candidates:
                 if sid in seen:
                     continue
@@ -1219,11 +1292,17 @@ def related(db, row: dict, item: dict, exclude: set[str] | frozenset[str] = froz
                 cand_pre = _story_prerelease_info(scluster, story_obj)
                 if cand_pre is None:
                     continue
-                cand_prods, cand_nums, cand_label = cand_pre
-                if item_prod in cand_prods and _version_series(cand_nums) == item_series and cand_nums <= item_nums:
-                    pre_matches.append((cand_nums, upd_at if isinstance(upd_at, str) else "", sid, cand_label))
+                cand_prods, cand_nums, cand_label, cand_pre_order = cand_pre
+                if item_prod not in cand_prods or _version_series(cand_nums) != item_series:
+                    continue
+                if item_is_pre:
+                    if (cand_nums, 0, cand_pre_order) >= item_ord:
+                        continue
+                elif cand_nums > item_nums:
+                    continue
+                pre_matches.append((cand_nums, cand_pre_order, upd_at if isinstance(upd_at, str) else "", sid, cand_label))
             pre_matches.sort(reverse=True)
-            for _, _, sid, cand_label in pre_matches:
+            for _, _, _, sid, cand_label in pre_matches:
                 _add(sid, f"earlier {item_prod.replace('-', ' ')} pre-release {cand_label}")
                 if len(pairs) >= RELATED_LIMIT:
                     break

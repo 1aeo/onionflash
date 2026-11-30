@@ -671,7 +671,7 @@ _DUPLICATE_ISSUE_SPAN_RE = re.compile(
 )
 _SHORT_GITLAB_PROJECTS = {slug: path for path, slug in GITLAB_SOFTWARE_PROJECTS.items()}
 _DUP_TARGET_TOKEN = (
-    rf"(?:https://[^\s<>()\[\]\"']+"
+    rf"(?:https://[^\s<>()\[\]\"']+?(?=[.,;:!?)>\]]*(?:\s|,|$))"
     rf"|(?<![\w/#!.-]){GITLAB_PROJECT_PATH}#\d+\b"
     rf"|(?<![\w/#!.-])[A-Za-z0-9_.-]+#\d+\b"
     rf"|(?<![\w/#!])#\d+\b)"
@@ -709,7 +709,12 @@ _TAILS_MENTION_VER_RE = re.compile(r"\btails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I)
 _TAILS_CLAUSE_SPLIT_RE = re.compile(r"[\n;!?]+|\.(?:\s+|$)")
 _TAILS_FIX_CUE_RE = re.compile(
     r"\b(?:fix(?:e[ds]|ing)?|resolv(?:e[ds]|ing)|address(?:e[ds]|ing)|patch(?:e[ds]|ing)|"
-    r"correct(?:e[ds]|ing)|upgrad(?:e[ds]?|ing)|updat(?:e[ds]?|ing)|released|is\s+(?:now\s+)?available|is\s+out)\b",
+    r"correct(?:e[ds]|ing)|upgrad(?:e[ds]?|ing)\s+to\s+tails|released|is\s+(?:now\s+)?available|is\s+out)\b",
+    re.I,
+)
+_TAILS_DOC_ONLY_RE = re.compile(r"\b(?:documentation|manual|user\s+guide|faq|release\s+notes\s+link)\b", re.I)
+_TAILS_OTHER_PRODUCT_RE = re.compile(
+    rf"\b(?:{'|'.join(_PRODUCT_NAMES.values())}|firefox|thunderbird|linux|kernel|openssl|chromium)\b",
     re.I,
 )
 _TAILS_NEGATED_FIX_RE = re.compile(
@@ -759,8 +764,15 @@ def duplicate_target_refs(item: dict) -> list[tuple[str, str, str]]:
         return []
     if item.get("upstream_state") == "opened":
         return []
-    _, full_text = _item_texts(item)
-    if _NOT_DUP_RE.search(full_text):
+    title = item["title"] if isinstance(item.get("title"), str) else ""
+    body = next((item[k] for k in ("source_content", "content") if isinstance(item.get(k), str)), "")
+    comments = [
+        str(note.get("body") or "")
+        for note in (item.get("public_comments") if isinstance(item.get("public_comments"), list) else ())
+        if isinstance(note, dict)
+    ]
+    segments = [seg for seg in (title, body, *comments) if seg]
+    if any(_NOT_DUP_RE.search(seg) for seg in segments):
         return []
     own_url = str(item.get("url") or "")
     own_match = _GITLAB_OWN.match(own_url)
@@ -770,30 +782,31 @@ def duplicate_target_refs(item: dict) -> list[tuple[str, str, str]]:
         if own_match and not any(p in {".", ".."} for p in own_match.group(2).split("/"))
         else None
     )
-    own_url_match = _GITLAB_URL_REF.match(own_url.rstrip("/").split("#", 1)[0].split("?", 1)[0])
-    own_target = (
-        (own_url_match.group(1).lower(), own_url_match.group(2).lower(), own_url_match.group(4))
-        if own_url_match and own_url_match.group(3).lower() in {"issues", "work_items"}
-        else None
-    )
+
+    def _canon_target(raw_url: str) -> tuple[str, str, str] | None:
+        canon = safe_canonical_url(raw_url)
+        if not canon:
+            return None
+        parsed = urlsplit(canon)
+        canon_origin = f"{parsed.scheme}://{parsed.netloc}".lower()
+        cmatch = _GITLAB_URL_REF.match(canon.split("#", 1)[0].split("?", 1)[0])
+        if not cmatch or cmatch.group(3).lower() not in {"issues", "work_items"}:
+            return None
+        proj = cmatch.group(2).lower()
+        if any(p in {".", ".."} for p in proj.split("/")):
+            return None
+        return canon_origin, proj, cmatch.group(4)
+
+    own_target = _canon_target(own_url) if own_url.lower().startswith("https://") else None
+    if own_target is not None:
+        origin = own_target[0]
 
     def _resolve(token: str) -> tuple[str, str, str] | None:
         if token.lower().startswith("https://"):
-            match = _GITLAB_URL_REF.match(token.rstrip(".,;:!?)>]").split("#", 1)[0].split("?", 1)[0])
-            if not match:
+            resolved = _canon_target(token.rstrip(".,;:!?)>]"))
+            if resolved is None or resolved[0] not in {"https://gitlab.torproject.org", origin}:
                 return None
-            ref_origin, project, kind_seg, number = match.groups()
-            ref_origin_l = ref_origin.lower()
-            if ref_origin_l not in {"https://gitlab.torproject.org", origin}:
-                return None
-            if kind_seg.lower() not in {"issues", "work_items"}:
-                return None
-            proj_lower = project.lower()
-            if any(p in {".", ".."} for p in proj_lower.split("/")):
-                return None
-            if not safe_canonical_url(f"{ref_origin_l}/{proj_lower}/-/work_items/{number}"):
-                return None
-            return ref_origin_l, proj_lower, number
+            return resolved
         short_match = _DUP_SHORT_PARSE_RE.match(token)
         if not short_match:
             return None
@@ -814,11 +827,9 @@ def duplicate_target_refs(item: dict) -> list[tuple[str, str, str]]:
                 project = ""
         if not project or any(p in {".", ".."} for p in project.split("/")):
             return None
-        if not safe_canonical_url(f"{target_origin}/{project}/-/work_items/{number}"):
-            return None
-        return target_origin, project, number
+        return _canon_target(f"{target_origin}/{project}/-/work_items/{number}")
 
-    matches = list(_DUPLICATE_TARGET_SPAN_RE.finditer(full_text))
+    matches = [m for seg in segments for m in _DUPLICATE_TARGET_SPAN_RE.finditer(seg)]
     if matches:
         tokens = [
             tok.group(0)
@@ -828,7 +839,7 @@ def duplicate_target_refs(item: dict) -> list[tuple[str, str, str]]:
         resolved = [ref for tok in tokens if (ref := _resolve(tok)) and ref != own_target]
         return list(dict.fromkeys(resolved))
     if item.get("upstream_state") == "closed" and (folded_labels(item) & _DUP_LABELS):
-        tokens = [tok.group(0) for tok in _DUP_TARGET_REF_RE.finditer(full_text)]
+        tokens = [tok.group(0) for seg in segments for tok in _DUP_TARGET_REF_RE.finditer(seg)]
         resolved = list(dict.fromkeys(ref for tok in tokens if (ref := _resolve(tok)) and ref != own_target))
         return resolved if len(resolved) == 1 else []
     return []
@@ -841,9 +852,10 @@ _TAILS_VER_AND_RE = re.compile(r"\d+\.\d+(?:\.\d+)?\s+and\b", re.I)
 def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
     """Return whether `match` is directly qualified by a negative fix statement."""
     segment = subclause[: match.end()]
+    last_end = 0
     for prev in _TAILS_VER_AND_RE.finditer(segment[: match.start()]):
-        segment = segment[prev.end() :]
-    return bool(_TAILS_NEGATED_FIX_RE.search(segment))
+        last_end = prev.end()
+    return bool(_TAILS_NEGATED_FIX_RE.search(segment[last_end:]))
 
 
 def tails_advisory_target_version(item: dict) -> str | None:
@@ -880,19 +892,19 @@ def tails_advisory_target_version(item: dict) -> str | None:
         if (v := m.group(1) or m.group(2))
     }
     for clause in clauses:
-        if not re.search(r"\btails\b", clause, re.I):
-            continue
         for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
+            if not re.search(r"\btails\b", sub, re.I):
+                continue
             for pat in _TAILS_FIXED_GENERIC_PATTERNS:
                 for m in pat.finditer(sub):
                     ver = m.group(1)
                     if ver not in vuln_versions and _VERSION.fullmatch(ver) and not _is_negated_tails_match(sub, m):
                         prefix = sub[max(0, m.start() - 40) : m.start()].lower()
-                        if not any(re.search(rf"\b{p}\b", prefix) for p in _PRODUCT_NAMES.values()):
+                        if not _TAILS_OTHER_PRODUCT_RE.search(prefix):
                             return ver
     for clause in clauses:
         for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
-            if not _TAILS_FIX_CUE_RE.search(sub):
+            if not _TAILS_FIX_CUE_RE.search(sub) or _TAILS_DOC_ONLY_RE.search(sub):
                 continue
             for m in _TAILS_MENTION_VER_RE.finditer(sub):
                 ver = m.group(1)
