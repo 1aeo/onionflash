@@ -739,7 +739,7 @@ _TAILS_NEGATED_FIX_RE = re.compile(
     rf"fails?\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
     rf"failed\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
     rf"(?:no|lacks?|without)\s+{_TAILS_FIX_OBJ}|never\s+(?:fixed|resolved|addressed|patched|corrected)|"
-    rf"unpatched|unaffected)\b",
+    rf"unpatched|unaffected|unrelated)\b",
     re.I,
 )
 _DIRAUTH_SECURITY_OR_DOS_RE = re.compile(
@@ -882,6 +882,13 @@ _TAILS_AFFIRMATIVE_TAIL_RE = re.compile(
 )
 
 
+_TAILS_OTHER_VER_NEG_RE = re.compile(
+    r"\b(?:not\s+(?:yet\s+)?(?:fixed|resolved|addressed|patched|corrected)|unpatched|unaffected)\s+"
+    r"in\s+(?:tails\s+)?v?(\d+\.\d+(?:\.\d+)?)\b",
+    re.I,
+)
+
+
 def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
     """Return whether `match` is directly qualified by a negative fix statement."""
     segment = subclause[: match.end()]
@@ -891,11 +898,13 @@ def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
             last_end = prev.start() + 3
     if _TAILS_NEGATED_FIX_RE.search(segment[last_end:]):
         return True
-    if match.end() > match.end(1):
-        return False
-    tail = _TAILS_POST_BOUNDARY_RE.split(subclause[match.end() :], maxsplit=1)[0]
-    if _TAILS_AFFIRMATIVE_TAIL_RE.match(tail):
-        return False
+    raw_after = subclause[match.end() :]
+    if match.end() > match.end(1) or _TAILS_AFFIRMATIVE_TAIL_RE.match(raw_after):
+        raw_after = _TAILS_OTHER_VER_NEG_RE.sub(
+            lambda m: " " if m.group(1) != match.group(1) else m.group(0),
+            raw_after,
+        )
+    tail = _TAILS_POST_BOUNDARY_RE.split(raw_after, maxsplit=1)[0]
     return bool(_TAILS_NEGATED_FIX_RE.search(tail))
 
 
