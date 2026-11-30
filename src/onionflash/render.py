@@ -9,6 +9,7 @@ from __future__ import annotations
 import email.utils
 import html
 import json
+import re
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 
@@ -103,6 +104,172 @@ def _sources(values: list, limit: int) -> list[dict]:
     return list(sources.values())
 
 
+_PROTECTED_PROSE_SPAN_RE = re.compile(r"(`[^`]+`|https?://\S+)")
+_AT_HANDLE_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-/])@((?=[A-Za-z0-9_.-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)"
+)
+_GENERIC_LIFECYCLE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:maintainers?\s+(?P<m_kind>closed|reopened|merged)\s+(?:the\s+)?(?:issue|ticket|bug|report|merge\s+request|mr)\b)"
+    r"|(?:(?:the\s+|this\s+|an?\s+)?(?:issue|ticket|bug|report|merge\s+request|mr|pull\s+request)\s*(?:#?\d+\s*)?"
+    r"(?:was|is|has\s+been)\s+(?P<kind>closed|merged|reopened|resolved|fixed)(?:\s+(?:as\s+completed|upstream))?)"
+    r")\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+_CLOSED_UPDATE_RE = re.compile(r"(?<!\bnot\s)\b(?:was|is|has\s+been|were)?\s*closed\b", re.IGNORECASE)
+_MERGED_UPDATE_RE = re.compile(r"(?<!\bnot\s)(?<!\bun)\b(?:was|is|has\s+been|were)?\s*merged\b", re.IGNORECASE)
+_REOPENED_UPDATE_RE = re.compile(r"\breopened\b", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
+
+
+def _strip_at_handles(text: object) -> str:
+    """Strip bare `@` before usernames outside backticks, URLs, and email addresses."""
+    if not isinstance(text, str) or not text:
+        return ""
+    parts = _PROTECTED_PROSE_SPAN_RE.split(text)
+    return "".join(
+        part if idx % 2 == 1 else _AT_HANDLE_RE.sub(r"\1", part)
+        for idx, part in enumerate(parts)
+    )
+
+
+def _update_base_urls(entry: dict) -> set[str]:
+    urls: set[str] = set()
+    for src in entry.get("sources") or ():
+        if not isinstance(src, dict):
+            continue
+        raw_url = src.get("url")
+        url = _public_url(raw_url) or (raw_url if isinstance(raw_url, str) else "")
+        base = url.split("#", 1)[0]
+        if base:
+            urls.add(base)
+    return urls
+
+
+def _merge_update_sources(primary: list, secondary: list) -> list[dict]:
+    merged: dict[str, dict] = {}
+    for src in (*primary, *secondary):
+        if not isinstance(src, dict):
+            continue
+        raw_url = src.get("url")
+        url = _public_url(raw_url) or (raw_url if isinstance(raw_url, str) else "")
+        if url and url not in merged:
+            merged[url] = dict(src)
+            if len(merged) >= FIELD_LIMITS["max_update_sources"]:
+                break
+    return list(merged.values())
+
+
+def _norm_update_text(text: str) -> str:
+    return " ".join(text.split()).strip().rstrip(".!?").casefold()
+
+
+def _generic_lifecycle_kind(text: str) -> str | None:
+    match = _GENERIC_LIFECYCLE_RE.match(text)
+    if match is None:
+        return None
+    return (match.group("m_kind") or match.group("kind") or "").lower() or None
+
+
+def _update_lifecycle_kind(text: str) -> str | None:
+    if _REOPENED_UPDATE_RE.search(text):
+        return "reopened"
+    if _CLOSED_UPDATE_RE.search(text) and not _MERGED_UPDATE_RE.search(text):
+        return "closed"
+    if _MERGED_UPDATE_RE.search(text) and not _CLOSED_UPDATE_RE.search(text):
+        return "merged"
+    return _generic_lifecycle_kind(text)
+
+
+def _adjacent_near_duplicate(a: dict, b: dict) -> str | None:
+    """Return `'a'` or `'b'` to keep when adjacent entries are redundant, else `None`."""
+    norm_a, norm_b = _norm_update_text(a["text"]), _norm_update_text(b["text"])
+    if not norm_a or not norm_b:
+        return None
+    shared_sources = bool(_update_base_urls(a) & _update_base_urls(b))
+    if norm_a == norm_b and (shared_sources or a.get("at") == b.get("at")):
+        return "b" if len(b["text"]) > len(a["text"]) else "a"
+
+    toks_a, toks_b = _TOKEN_RE.findall(a["text"].casefold()), _TOKEN_RE.findall(b["text"].casefold())
+    nums_a = {t for t in toks_a if any(c.isdigit() for c in t)}
+    nums_b = {t for t in toks_b if any(c.isdigit() for c in t)}
+    shorter_is_a = len(norm_a) <= len(norm_b)
+    shorter_norm, longer_norm = (norm_a, norm_b) if shorter_is_a else (norm_b, norm_a)
+    shorter_nums, longer_nums = (nums_a, nums_b) if shorter_is_a else (nums_b, nums_a)
+
+    if shorter_nums <= longer_nums and (shared_sources or a.get("at") == b.get("at")):
+        if (
+            longer_norm.startswith(shorter_norm)
+            and (len(longer_norm) == len(shorter_norm) or longer_norm[len(shorter_norm)] in " ,;:")
+            and (shared_sources or len(shorter_norm) >= 20)
+        ):
+            return "b" if shorter_is_a else "a"
+        set_a, set_b = set(toks_a), set(toks_b)
+        union = set_a | set_b
+        if union and (len(set_a & set_b) / len(union)) >= 0.85:
+            return "b" if shorter_is_a else "a"
+    return None
+
+
+def dedupe_updates(updates: list[dict]) -> list[dict]:
+    """Strip bare `@handles` and collapse redundant lifecycle or duplicate update entries."""
+    if not isinstance(updates, list) or not updates:
+        return []
+    cleaned: list[dict] = []
+    for entry in updates:
+        if not isinstance(entry, dict) or not isinstance(entry.get("text"), str):
+            continue
+        text = _strip_at_handles(entry["text"]).strip()
+        if not text:
+            continue
+        sources = list(entry.get("sources")) if isinstance(entry.get("sources"), list) else []
+        cleaned.append({**entry, "text": text, "sources": sources})
+    if len(cleaned) <= 1:
+        return cleaned
+
+    # Pass 1: Collapse generic lifecycle-only updates (e.g. "The issue was closed.")
+    # when a richer update for the same lifecycle event and source exists without
+    # an intervening opposite transition (such as a reopen).
+    dropped: set[int] = set()
+    kinds = [_update_lifecycle_kind(item["text"]) for item in cleaned]
+    generic_kinds = [_generic_lifecycle_kind(item["text"]) for item in cleaned]
+    base_sets = [_update_base_urls(item) for item in cleaned]
+    for idx, g_kind in enumerate(generic_kinds):
+        if g_kind is None:
+            continue
+        for jdx, item_other in enumerate(cleaned):
+            if jdx == idx or jdx in dropped:
+                continue
+            if kinds[jdx] != g_kind or generic_kinds[jdx] is not None:
+                continue
+            lo, hi = min(idx, jdx), max(idx, jdx)
+            if not (base_sets[idx] & base_sets[jdx]) and hi - lo != 1:
+                continue
+            if any(kinds[mid] == "reopened" for mid in range(lo + 1, hi)) and g_kind != "reopened":
+                continue
+            cleaned[jdx]["sources"] = _merge_update_sources(cleaned[jdx]["sources"], cleaned[idx]["sources"])
+            dropped.add(idx)
+            break
+
+    # Pass 2: Collapse exact or near-duplicate adjacent entries while preserving sources.
+    result: list[dict] = []
+    for idx, entry in enumerate(cleaned):
+        if idx in dropped:
+            continue
+        if not result:
+            result.append(entry)
+            continue
+        keep = _adjacent_near_duplicate(result[-1], entry)
+        if keep is None:
+            result.append(entry)
+        elif keep == "a":
+            result[-1]["sources"] = _merge_update_sources(result[-1]["sources"], entry["sources"])
+        else:
+            entry["sources"] = _merge_update_sources(entry["sources"], result[-1]["sources"])
+            result[-1] = entry
+    return result
+
+
 def _update(value: object) -> dict | None:
     """One dated update with its own citations; a malformed entry is dropped."""
     if not isinstance(value, dict) or not isinstance(value.get("sources"), list):
@@ -111,11 +278,18 @@ def _update(value: object) -> dict | None:
         at = _iso(_date(value.get("at")))
     except ValueError:
         return None
-    text, sources = _text(value.get("text"), UPDATE_CHARS), _sources(value["sources"], FIELD_LIMITS["max_update_sources"])
+    text = _text(_strip_at_handles(value.get("text")), UPDATE_CHARS)
+    sources = _sources(value["sources"], FIELD_LIMITS["max_update_sources"])
     return {"at": at, "text": text, "sources": sources} if text and sources else None
 
 
-def prepare_story(story: dict, *, editorial: dict | None = None, allow_empty_sources: bool = False) -> dict:
+def prepare_story(
+    story: dict,
+    *,
+    editorial: dict | None = None,
+    allow_empty_sources: bool = False,
+    dedupe: bool = False,
+) -> dict:
     """Validate and normalize a stored story dictionary into its public representation."""
     story_id = _story_id(story.get("id", ""))
     category = story.get("category", "network")
@@ -159,6 +333,8 @@ def prepare_story(story: dict, *, editorial: dict | None = None, allow_empty_sou
     }
     updates = story.get("updates")
     updates = [entry for entry in map(_update, updates if isinstance(updates, list) else []) if entry]
+    if dedupe:
+        updates = dedupe_updates(updates)
     if updates and not is_retracted:
         public["updates"] = updates
     raw_notes = story.get("alert_notes")
@@ -211,7 +387,7 @@ def _source_links(story: dict, *, expanded: bool = False) -> str:
 
 def _newest_updates(story: dict) -> list[dict]:
     # Stored order is append order, so the later entry comes first on a tie.
-    return sorted(reversed(story.get("updates") or ()), key=lambda update: update["at"], reverse=True)
+    return sorted(reversed(dedupe_updates(story.get("updates") or [])), key=lambda update: update["at"], reverse=True)
 
 
 def _latest_update(story: dict) -> str:

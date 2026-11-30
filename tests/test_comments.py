@@ -1699,3 +1699,110 @@ def test_graphql_issue_lifecycle_sync_transitions_and_prioritizes_developing_sto
     c_client2 = _Issues()
     enrich_with_client(cfg, store, c_client2, "2026-11-12T00:05:00Z")
     assert [iid for _, iid in c_client2.seen] == ["5006", "5005"]
+
+
+def test_pinned_note_urls_recover_windowed_comments_and_pin_within_budget(tmp_path, monkeypatch):
+    """Recover windowed `#note_<id>` comments from analysis snapshots and pin them ahead of budget limits."""
+    with Store(tmp_path / "pinned_notes.sqlite3") as store:
+        issue_url = "https://gitlab.torproject.org/tpo/core/tor/-/work_items/42500"
+        old_note = make_note(
+            101,
+            "Root cause confirmed in circuit padding scheduler.",
+            author="dgoulet",
+            created_at="2026-11-08T10:00:00Z",
+            url=issue_url,
+        )
+        newer_notes = [
+            make_note(
+                200 + idx,
+                f"Follow-up discussion comment {idx} " + ("padding " * 60),
+                author="nickm",
+                created_at=f"2026-11-09T10:{idx:02d}:00Z",
+                url=issue_url,
+            )
+            for idx in range(12)
+        ]
+        # Analyze early snapshot containing old_note so analyses.source_payload retains it.
+        early_item = _compose(
+            _issue(url=issue_url, title="Circuit padding stall", content="Long description. " * 40),
+            [old_note],
+            DATE,
+            source_key="k",
+        )
+        seeded = seed_story(
+            store,
+            early_item,
+            analysis(
+                title="Circuit padding stall",
+                summary="Root cause confirmed in circuit padding scheduler.",
+                evidence=[old_note["body"]],
+            ),
+            at=DATE,
+        )
+        writer_id = seeded["editorial_item"]
+
+        # Update item row with newer windowed comments that drop old_note from public_comments.
+        windowed_item = _compose(
+            _issue(id=writer_id, url=issue_url, title="Circuit padding stall", content="Long description. " * 40, updated_at=LATER),
+            newer_notes,
+            LATER,
+            source_key="k",
+        )
+        with store.db:
+            store.db.execute(
+                "UPDATE items SET payload=? WHERE id=?",
+                (json.dumps(windowed_item, ensure_ascii=False), writer_id),
+            )
+
+        note_ref = {
+            "id": f"{writer_id}:{old_note['id']}",
+            "source_item_id": writer_id,
+            "url": old_note["url"],
+            "title": old_note["title"],
+            "published_at": old_note["created_at"],
+        }
+        story_payload = {**seeded, "sources": [note_ref]}
+        public_payload = {**seeded, "sources": [{"url": old_note["url"], "title": old_note["title"]}]}
+
+        # Backward compatibility: without pinned_note_urls, old_note missing from public_comments is flagged.
+        pkt_unpinned, _ = source_packet.build_packet(
+            store.db, windowed_item, story_payload, public_payload, writer_id, update=False
+        )
+        assert old_note["url"] in pkt_unpinned["missing_sources"]
+
+        # With pinned_note_urls + tight passage/char budget, old_note is recovered and pinned first.
+        monkeypatch.setattr(
+            source_packet,
+            "LIMITS",
+            {"max_sources": 4, "max_passages": 4, "passage_chars": 600, "max_source_chars": 900},
+        )
+        pkt_pinned, _ = source_packet.build_packet(
+            store.db,
+            windowed_item,
+            story_payload,
+            public_payload,
+            writer_id,
+            update=False,
+            pinned_note_urls={old_note["url"]},
+        )
+        assert pkt_pinned["missing_sources"] == []
+        passages = pkt_pinned["sources"][0]["passages"]
+        assert passages[1]["url"] == old_note["url"]
+        assert "Root cause confirmed" in passages[1]["text"]
+
+        # Fallback to item["comments"] when public_comments is absent.
+        comments_only_item = {
+            **{k: v for k, v in windowed_item.items() if k != "public_comments"},
+            "comments": [old_note],
+        }
+        pkt_comments, _ = source_packet.build_packet(
+            None,
+            comments_only_item,
+            story_payload,
+            public_payload,
+            writer_id,
+            update=False,
+            pinned_note_urls={old_note["url"]},
+        )
+        assert pkt_comments["missing_sources"] == []
+        assert any(p.get("url") == old_note["url"] for p in pkt_comments["sources"][0]["passages"])

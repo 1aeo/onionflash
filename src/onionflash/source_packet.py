@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 import re
+import sqlite3
 
 from .comments import analysis_context
 from .llm import is_quoted_list_post, unquoted_mail_text
@@ -168,6 +169,70 @@ def _thread_context_metadata(thread_root: dict | None) -> dict | None:
     return ctx if any(ctx.values()) else None
 
 
+def _item_notes(item: dict) -> list[dict]:
+    """Return valid comment dicts from `item['public_comments']` (or `item['comments']`)."""
+    raw = item.get("public_comments")
+    if not isinstance(raw, list):
+        raw = item.get("comments")
+    if not isinstance(raw, list):
+        return []
+    return [
+        note
+        for note in raw
+        if isinstance(note, dict) and isinstance(note.get("url"), str) and isinstance(note.get("body"), str)
+    ]
+
+
+def _resolve_item_notes(
+    db,
+    item: dict,
+    source_id: str | None,
+    pinned_note_keys: set[str],
+) -> list[dict]:
+    """Return `item` notes plus any pinned `#note_<id>` notes recovered from stored analysis snapshots."""
+    notes = list(_item_notes(item))
+    if not pinned_note_keys:
+        return notes
+    base_key = _citation_url_key((item.get("url") or "").split("#", 1)[0])
+    if not base_key:
+        return notes
+    wanted_keys = {k for k in pinned_note_keys if "#note_" in k and k.split("#", 1)[0] == base_key}
+    if not wanted_keys:
+        return notes
+    present_keys = {_citation_url_key(n["url"]) or _safe_canonical(n["url"]) for n in notes}
+    missing_keys = wanted_keys - present_keys
+    if not missing_keys or db is None:
+        return notes
+    resolved_id = item.get("id") or source_id
+    if not resolved_id:
+        return notes
+    try:
+        rows = db.execute(
+            """SELECT CAST(source_payload AS BLOB) AS source_payload FROM analyses
+               WHERE source_item_id=? AND source_payload IS NOT NULL
+               ORDER BY created_at DESC, cache_key DESC""",
+            (resolved_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = ()
+    for arow in rows:
+        hist = saved_object(arow["source_payload"])
+        if not isinstance(hist, dict):
+            continue
+        hist_base = _citation_url_key((hist.get("url") or "").split("#", 1)[0])
+        if hist_base != base_key and hist.get("id") != resolved_id:
+            continue
+        for note in _item_notes(hist):
+            nkey = _citation_url_key(note["url"]) or _safe_canonical(note["url"])
+            if nkey in missing_keys:
+                notes.append(note)
+                present_keys.add(nkey)
+                missing_keys.discard(nkey)
+        if not missing_keys:
+            break
+    return notes
+
+
 def build_packet(
     db,
     incoming: dict,
@@ -179,10 +244,18 @@ def build_packet(
     dirauth_users: Iterable[str] | None = None,
     tor_core_users: Iterable[str] | None = None,
     thread_root: dict | None = None,
+    pinned_note_urls: Iterable[str] | None = None,
 ):
     """Assemble the bounded numbered source packet and durable bindings for final review."""
     missing, bindings, units, truncated = [], {}, [], False
     loaded_cache: dict[tuple[str | None, str, str | None], tuple | None] = {}
+    resolved_notes_cache: dict[tuple[str | None, str], list[dict]] = {}
+    pinned_ref_keys = {
+        key
+        for raw_url in (pinned_note_urls or ())
+        if isinstance(raw_url, str) and raw_url and (key := _citation_url_key(raw_url) or _safe_canonical(raw_url))
+    }
+    pinned_note_keys = {k for k in pinned_ref_keys if "#note_" in k}
     required_ids = {incoming["id"], writer_id}
     # Legacy grouped stories may predate writer provenance. Their complete
     # collected source set can still support a fresh review of the final prose;
@@ -191,7 +264,10 @@ def build_packet(
     # Required sources come first, so the max_sources cap below drops optional links before them.
     references = sorted(payload["sources"], key=lambda source: (
         source.get("source_item_id", source.get("id")) not in required_ids,
-        source.get("source_item_id", source.get("id")) != writer_id, source["url"]))
+        source.get("source_item_id", source.get("id")) != writer_id,
+        ((_citation_url_key(source["url"]) or _safe_canonical(source["url"])) not in pinned_ref_keys) if pinned_ref_keys else False,
+        source["url"],
+    ))
     public_urls = {_safe_canonical(source["url"]) for source in public["sources"]}
     update_urls = {_safe_canonical(source["url"]) for source in public["updates"][-1]["sources"]} if update and public.get("updates") else set()
     bare_parent_ids = {
@@ -200,15 +276,21 @@ def build_packet(
         if not ref.get("network_key")
         and not ref.get("source_item_id")
         and ref.get("id")
-        and (require_all or ref.get("id") in required_ids or _safe_canonical(ref["url"]) in public_urls)
+        and (
+            require_all
+            or ref.get("id") in required_ids
+            or _safe_canonical(ref["url"]) in public_urls
+            or (_citation_url_key(ref["url"]) or _safe_canonical(ref["url"])) in pinned_ref_keys
+        )
     }
     emitted_ids: set[str] = set()
     for source in references:
         if source.get("network_key"):
             continue
         source_id = source.get("source_item_id", source.get("id"))
+        source_key = _citation_url_key(source["url"]) or _safe_canonical(source["url"])
         required = require_all or source_id in required_ids
-        if not required and _safe_canonical(source["url"]) not in public_urls:
+        if not required and _safe_canonical(source["url"]) not in public_urls and source_key not in pinned_ref_keys:
             continue
         if source_id == incoming["id"]:
             loaded = (incoming, [{"table": "items", "key": incoming["id"], "hash": source_fingerprint(incoming)}], "current", None)
@@ -226,12 +308,15 @@ def build_packet(
         item, source_bindings, snapshot, captured = loaded
         if not source.get("source_item_id") and item.get("id") in emitted_ids:
             continue
+        notes_cache_key = (item.get("id") or source_id, _citation_url_key((item.get("url") or "").split("#", 1)[0]))
+        if notes_cache_key not in resolved_notes_cache:
+            resolved_notes_cache[notes_cache_key] = _resolve_item_notes(db, item, source_id, pinned_note_keys)
+        resolved_notes = resolved_notes_cache[notes_cache_key]
         if source.get("source_item_id"):
             # A cited note is supplied with the text of its parent issue.
             source_canon = _safe_canonical(source["url"])
-            source_key = _citation_url_key(source["url"]) or source_canon
             if not any((_citation_url_key(note["url"]) or _safe_canonical(note["url"])) == source_key
-                       for note in item.get("public_comments", [])):
+                       for note in resolved_notes):
                 truncated = True
                 if required and (not update or require_all or source_canon in update_urls):
                     missing.append(source["url"])
@@ -275,17 +360,44 @@ def build_packet(
             unit["unquoted_content"] = plain_text(unquoted, LIMITS["max_source_chars"], html=False)
         if item.get("id") == incoming.get("id") and (thread_ctx := _thread_context_metadata(thread_root)) is not None:
             unit["thread_context"] = thread_ctx
-        # First the text a writer sees for this item: its title, every note and its
-        # description window; then the rest of the description. A share too small
-        # for the whole source cuts description text before any note.
+        # First the text a writer sees for this item: its title, pinned cited notes,
+        # remaining notes and its description window; then the rest of the description.
+        # A share too small for the whole source cuts description text before pinned notes.
         description, _ = analysis_context(item)
         size = LIMITS["passage_chars"]
-        view = _passages(item["title"], size) + [
-            passage for note in item.get("public_comments", [])
-            for passage in _passages(note["body"], size, author=note["author"], created_at=note["created_at"], url=note["url"])
-        ] + _passages(description, size)
-        units.append((unit, view + _passages(body[len(description):], size), required, source_bindings,
-                      view if writer_id and item.get("id") == writer_id else []))
+        if pinned_note_keys:
+            pinned_notes = [
+                n for n in resolved_notes
+                if (_citation_url_key(n["url"]) or _safe_canonical(n["url"])) in pinned_note_keys
+            ]
+            other_notes = [
+                n for n in resolved_notes
+                if (_citation_url_key(n["url"]) or _safe_canonical(n["url"])) not in pinned_note_keys
+            ]
+        else:
+            pinned_notes, other_notes = [], resolved_notes
+        title_passages = _passages(item["title"], size)
+        pinned_passages = [
+            passage for note in pinned_notes
+            for passage in _passages(
+                note["body"], size,
+                author=note.get("author", ""), created_at=note.get("created_at", ""), url=note["url"],
+            )
+        ]
+        other_note_passages = [
+            passage for note in other_notes
+            for passage in _passages(
+                note["body"], size,
+                author=note.get("author", ""), created_at=note.get("created_at", ""), url=note["url"],
+            )
+        ]
+        view = title_passages + pinned_passages + other_note_passages + _passages(description, size)
+        floor = (
+            view
+            if writer_id and item.get("id") == writer_id
+            else (title_passages + pinned_passages if pinned_passages else [])
+        )
+        units.append((unit, view + _passages(body[len(description):], size), required, source_bindings, floor))
     if writer_id and not any(ref.get("source_item_id", ref.get("id")) == writer_id for ref in references):
         missing.append("retained-writer-source-unavailable")
     cap = min(LIMITS["max_sources"], LIMITS["max_passages"] // 2, LIMITS["max_source_chars"] // 2)

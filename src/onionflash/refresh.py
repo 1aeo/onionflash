@@ -22,7 +22,7 @@ from .llm import (
 from .schema import FIELD_LIMITS
 from .util import LIST_ARCHIVE_HOST, _url_host, safe_canonical_url
 
-REFRESH_VERSION = "onionflash-refresh-4"
+REFRESH_VERSION = "onionflash-refresh-5"
 MAX_REFRESHES_PER_RUN = 4
 
 _ADVISORY_ID_RE = re.compile(r"\b(?:TROVE|CVE)-\d{4}-\d+\b", re.IGNORECASE)
@@ -54,12 +54,15 @@ covering both the initial report/event and the verified developments recorded in
   Tor software or component + concrete event, updated for clarity and `current_story.state` (for
   example, do not leave stale "requests"/"proposes"/"asks"/"open issue" framing when
   `current_story.state` is `merged`, `fixed`, `resolved`, or `released` and `packet` supports the
-  settled outcome). Start with a capital letter (unless opening with an exact lowercase identifier
-  like `oniux`), use complete grammatical phrasing without dangling clauses, omit inline Markdown
-  backticks from `title` (keep backticks inside `summary` when appropriate), shorten any standalone
-  40-char commit SHA outside URLs to 8 chars, and use zero tracker openers ("Tor issue...", "Issue
-  asks...", "Open issue...", "Orbot feed item lists...") or contributor/domain-handle openers
-  ("arma reports...", "aayankarmali's merged...", "Opara reports...", "1aeo.com reply...").
+  settled outcome). Drop stale date or period qualifiers from `title` when newer updates extend
+  the event (for example, do not keep "in June–July 2026" after later updates extend the timeline).
+  Start with a capital letter (unless opening with an exact lowercase identifier like `oniux`), use
+  complete grammatical phrasing without dangling clauses, omit inline Markdown backticks from
+  `title` (keep backticks inside `summary` when appropriate), shorten any standalone 40-char
+  commit SHA outside URLs to 8 chars, never emit raw `@username` handles or unexplained raw
+  vote-metric ratios (such as `197020/456033`), and use zero tracker openers ("Tor issue...",
+  "Issue asks...", "Open issue...", "Orbot feed item lists...") or contributor/domain-handle
+  openers ("arma reports...", "aayankarmali's merged...", "Opara reports...", "1aeo.com reply...").
   Preserve the exact subject, any advisory/vulnerability identifiers (`TROVE-...`, `CVE-...`),
   required hedges (`reported`, `suspected`, `plausibly`, `may`, `proposed`, `unmerged`), and
   version qualifiers. Never invent ALL-CAPS shouting or 3-part C-Tor version typos.
@@ -67,18 +70,22 @@ covering both the initial report/event and the verified developments recorded in
   verified milestones from `current_story.updates` into a cohesive timeline narrative. Preserve
   who did what, explicit stated roles (never infer developer or relay-operator occupations not
   stated in `packet`), lifecycle status, preconditions, version/platform scope, dates, and
-  material maintainer disagreement. Shorten standalone 40-char commit SHAs outside URLs to 8 chars.
-  Respect `unquoted_content` on mailing-list posts and never present unmerged issues as
-  fixed/removed/resolved unless a merged MR, official release, or explicit packet passage confirms it.
-- why_it_matters: Write 1 concise, complete, punctuated sentence stating the concrete operational,
-  security, or user consequence (or explicit reader action) directly supported by unquoted text in
-  `packet`, preserving preconditions, hedges, scope, and material disagreement; or return "" when
-  no concrete consequence is supported or when all sources are untrusted `community` posts on
-  `lists.torproject.org`. Never write generic filler ("improves reliability/security/privacy") or
-  unstated operator advice. Shorten standalone 40-char commit SHAs outside URLs to 8 chars. When
-  restating an official upgrade notice, preserve the source's own directive phrasing (e.g.,
-  "encourages" or "recommends") rather than inventing "advises" or "instructs", and never
-  introduce completed-action verbs ("fixed", "resolved", "removed", "deployed", "shipped") on
+  material maintainer disagreement. Write contributor names without leading `@` (`dgoulet`, not
+  `@dgoulet`), omit unexplained raw vote-metric ratios (such as `197020/456033`), and shorten
+  standalone 40-char commit SHAs outside URLs to 8 chars. Respect `unquoted_content` on
+  mailing-list posts and never present unmerged issues as fixed/removed/resolved unless a merged
+  MR, official release, or explicit packet passage confirms it.
+- why_it_matters: Write 1 concise, non-redundant, complete, punctuated sentence stating the
+  concrete operational, security, or user consequence (or explicit reader action) directly
+  supported by unquoted text in `packet` without merely repeating `summary`, preserving
+  preconditions, hedges, scope, and material disagreement; or return "" when no distinct concrete
+  consequence is supported or when all sources are untrusted `community` posts on
+  `lists.torproject.org`. Never write generic filler ("improves reliability/security/privacy"),
+  raw `@username` handles, unexplained raw vote-metric ratios, or unstated operator advice.
+  Shorten standalone 40-char commit SHAs outside URLs to 8 chars. When restating an official
+  upgrade notice, preserve the source's own directive phrasing (e.g., "encourages" or
+  "recommends") rather than inventing "advises" or "instructs", and never introduce
+  completed-action verbs ("fixed", "resolved", "removed", "deployed", "shipped") on
   issue/HackerOne stories unless literally stated in a packet passage or merged MR title.
 
 Return only the JSON object matching REFRESH_SCHEMA, without Markdown or extra prose.
@@ -93,17 +100,19 @@ Fresh verification held `previous_draft` on the factual criteria listed in `fail
 Rewrite ONLY `title`, `summary`, and `why_it_matters` to eliminate EVERY cited defect while
 keeping the narrative grounded strictly in `packet` and `current_story.updates`:
 - Fix every unsupported claim, role title, unmerged completion verb, missing hedge/precondition,
-  stale open-issue headline vs `current_story.state`, or ungrounded `why_it_matters`.
+  stale open-issue headline or stale date/period qualifier vs `current_story.state` and later
+  updates, or ungrounded/redundant `why_it_matters`.
 - Keep `title` <= 95 characters, event-first leading directly with the affected Tor software or
   component + concrete event, starting with a capital letter (unless opening with an exact lowercase
   identifier like `oniux`), with complete grammatical phrasing, zero inline Markdown backticks in
   `title`, and zero dangling clauses, tracker openers ("Tor issue...", "Issue asks...", "Open
   issue...", "Orbot feed item lists..."), or contributor/domain-handle openers ("arma reports...",
-  "aayankarmali's merged...", "Opara reports...", "1aeo.com reply..."). Shorten standalone 40-char
-  commit SHAs outside URLs to 8 chars across all prose fields.
-- If `why_it_matters` lacked exact unquoted packet support, omitted preconditions/hedges, or
-  contained unstated operator advice, either rewrite it strictly from unquoted `packet` text
-  preserving every qualifier or return "".
+  "aayankarmali's merged...", "Opara reports...", "1aeo.com reply..."). Strip raw `@username`
+  handles, omit unexplained raw vote-metric ratios, and shorten standalone 40-char commit SHAs
+  outside URLs to 8 chars across all prose fields.
+- If `why_it_matters` lacked exact unquoted packet support, repeated `summary`, omitted
+  preconditions/hedges, or contained unstated operator advice, either rewrite it strictly from
+  unquoted `packet` text preserving every qualifier or return "".
 - Preserve all advisory/vulnerability IDs (`TROVE-...`, `CVE-...`), version qualifiers, dates,
   and material maintainer disagreement without introducing ALL-CAPS shouting or 3-part C-Tor
   version typos.
@@ -162,6 +171,14 @@ def build_story_refresh_packet(
     if loaded is None or not isinstance(loaded[0], dict) or not loaded[0].get("id"):
         return None, "missing_sources"
 
+    cited_urls: list[str] = [s["url"] for s in (public.get("sources") or ()) if isinstance(s, dict) and isinstance(s.get("url"), str)]
+    for upd in public.get("updates") or ():
+        if isinstance(upd, dict):
+            for us in upd.get("sources") or ():
+                if isinstance(us, dict) and isinstance(us.get("url"), str):
+                    cited_urls.append(us["url"])
+    pinned_note_urls = {url for url in cited_urls if "#note_" in url}
+
     incoming = loaded[0]
     packet, _bindings = source_packet.build_packet(
         db,
@@ -172,6 +189,7 @@ def build_story_refresh_packet(
         update=False,
         dirauth_users=dirauth_users,
         tor_core_users=tor_core_users,
+        pinned_note_urls=pinned_note_urls or None,
     )
     if packet.get("missing_sources") or not packet.get("sources"):
         return None, "missing_sources"
@@ -181,13 +199,6 @@ def build_story_refresh_packet(
         base = str(unit.get("url") or "").split("#", 1)[0]
         if key := _citation_key(base):
             units_by_base[key] = unit
-
-    cited_urls: list[str] = [s["url"] for s in (public.get("sources") or ()) if isinstance(s, dict) and isinstance(s.get("url"), str)]
-    for upd in public.get("updates") or ():
-        if isinstance(upd, dict):
-            for us in upd.get("sources") or ():
-                if isinstance(us, dict) and isinstance(us.get("url"), str):
-                    cited_urls.append(us["url"])
 
     for cited_url in cited_urls:
         base_url = cited_url.split("#", 1)[0]
