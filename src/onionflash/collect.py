@@ -235,8 +235,35 @@ _MAX_TAG_COMPARE_CALLS = 5
 _MAX_GITHUB_COMPARE_CALLS = 3
 _MAX_TAG_COMPARE_COMMITS = 20
 _MAX_TAG_ENRICHED_CHARS = 3500
+_ADVISORY_MIN_CONTENT_CHARS = 1500
+_MAX_ADVISORY_ENRICH_CHARS = 2000
+_MAX_ADVISORY_FETCH_BYTES = 256 * 1024
+_ADVISORY_FETCH_TIMEOUT_SECONDS = 5.0
+_MAX_ADVISORY_ENRICH_CALLS = 5
 _GITHUB_HOST = "github.com"
 _GITHUB_RELEASES_ATOM_RE = re.compile(r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases\.atom$", re.I)
+_GITLAB_ADVISORY_PATH_RE = re.compile(
+    r"^/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/-/"
+    r"(?:(?:tags|releases|work_items|issues)/\S+|(?:blob|raw)/[^?#]*changelog[^?#]*)$",
+    re.I,
+)
+_HTML_HREF_RE = re.compile(r"""href\s*=\s*(?:"([^"<>]+)"|'([^'<>]+)')""", re.I)
+_PLAIN_URL_RE = re.compile(r"https://[^\s<>()\[\]\"']+", re.I)
+_ADVISORY_SIGNAL_LINE_RE = re.compile(
+    r"(?:"
+    r"\b(?:CVE-\d{4}-\d{4,7}|TROVE-\d{4}-\d{3,5}|MFSA\d{4}-\d+|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|RUSTSEC-\d{4}-\d{4,})\b"
+    r"|\b(?:vulnerabilit\w*|security|fixed\s+in|upgrade\s+to|affected|severity|critical|high|moderate|"
+    r"remote\s+code|use[- ]after[- ]free|overflow|bypass|crash|dos|denial[- ]of[- ]service|"
+    r"leak|arbitrary|sandbox|privileg\w*|mitigat\w*)\b"
+    r"|\b(?:tails|tor\s+browser|tor|firefox|thunderbird|linux|kernel|openssl|snowflake|webtunnel|lyrebird|arti|orbot)\s+v?\d+\.\d+"
+    r"|^\s*(?:[-*•]|\d+\.)\s+\S+"
+    r")",
+    re.I,
+)
+_ADVISORY_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:skip\s+to\s+(?:main\s+)?content|menu|home|download|donate|about|documentation|support|blog|news|contact|search|toggle\s+navigation)$",
+    re.I,
+)
 
 
 def _gitlab_tags_project_path(url: str) -> str | None:
@@ -776,6 +803,152 @@ def enrich_stored_gitlab_tags(
     return upgraded, checked_ids
 
 
+def _allowlisted_advisory_url(raw_url: object) -> str | None:
+    """Validate and return canonical HTTPS URL when it targets an allowlisted official changelog/advisory path."""
+    canon = safe_canonical_url(raw_url)
+    if not canon:
+        return None
+    try:
+        parts = urlsplit(canon)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    path = parts.path or "/"
+    if any(seg in {".", ".."} for seg in unquote(path).split("/")):
+        return None
+    if host in {"tails.net", "www.tails.net"} and path not in {"", "/"}:
+        return canon
+    if host == "blog.torproject.org" and path not in {"", "/"}:
+        return canon
+    if host == "gitlab.torproject.org" and _GITLAB_ADVISORY_PATH_RE.match(path):
+        return canon
+    if host == "www.mozilla.org" and "/security/advisories/" in path.lower():
+        return canon
+    return None
+
+
+def _candidate_advisory_url(item: dict, raw_content: str = "", entry_links: Iterable[object] = ()) -> str | None:
+    """Return the first allowlisted official advisory/changelog URL for `item`, preferring `item['url']`."""
+    if direct := _allowlisted_advisory_url(item.get("url")):
+        return direct
+    candidates: list[str] = []
+    for link_obj in entry_links or ():
+        if isinstance(link_obj, dict) and isinstance(link_obj.get("href"), str):
+            candidates.append(link_obj["href"])
+    if isinstance(raw_content, str) and raw_content:
+        for m in _HTML_HREF_RE.finditer(raw_content):
+            candidates.append(unescape(m.group(1) or m.group(2) or ""))
+        for m in _PLAIN_URL_RE.finditer(raw_content):
+            candidates.append(m.group(0).rstrip(".,;:!?)>]"))
+    if isinstance(item.get("content"), str) and item["content"]:
+        for m in _PLAIN_URL_RE.finditer(item["content"]):
+            candidates.append(m.group(0).rstrip(".,;:!?)>]"))
+    for raw in candidates:
+        if resolved := _allowlisted_advisory_url(raw):
+            return resolved
+    return None
+
+
+def _extract_advisory_bullets(body_bytes: bytes, *, content_type: str = "", limit: int = _MAX_ADVISORY_ENRICH_CHARS) -> str:
+    """Extract bounded vulnerability/CVE/version/component bullets from fetched advisory or changelog content."""
+    if not isinstance(body_bytes, (bytes, bytearray)) or not body_bytes:
+        return ""
+    raw_text = bytes(body_bytes[:_MAX_ADVISORY_FETCH_BYTES]).decode("utf-8", errors="replace")
+    looks_html = "html" in content_type.lower() or bool(re.search(r"<(?:html|body|p|li|div|h[1-6])\b", raw_text[:4096], re.I))
+    cleaned = plain_text(raw_text, 16000, html=looks_html)
+    if not cleaned:
+        return ""
+    bullets: list[str] = []
+    seen_lines: set[str] = set()
+    for raw_line in cleaned.splitlines():
+        line = " ".join(raw_line.split()).strip()
+        if len(line) < 10 or _ADVISORY_BOILERPLATE_LINE_RE.match(line):
+            continue
+        if not _ADVISORY_SIGNAL_LINE_RE.search(line):
+            continue
+        bullet = line if line.startswith(("- ", "* ", "• ")) else f"- {line}"
+        key = bullet.casefold()
+        if key in seen_lines:
+            continue
+        seen_lines.add(key)
+        bullets.append(bullet)
+    if not bullets:
+        return ""
+    cap = min(max(limit, 1), _MAX_ADVISORY_ENRICH_CHARS)
+    out_lines: list[str] = []
+    total = 0
+    for bullet in bullets:
+        added = len(bullet) + (1 if out_lines else 0)
+        if total + added > cap:
+            if not out_lines:
+                out_lines.append(bullet[:cap].rstrip())
+            break
+        out_lines.append(bullet)
+        total += added
+    return "\n".join(out_lines).strip()
+
+
+def _fetch_advisory_page(client: HttpClient, target_url: str):
+    """Perform a single bounded GET with a strict per-item deadline when `client` tracks deadlines."""
+    has_deadline = hasattr(client, "deadline") and hasattr(client, "clock") and callable(client.clock)
+    if not has_deadline:
+        return client.request("GET", target_url)
+    orig_deadline = client.deadline
+    orig_dl_reached = getattr(client, "deadline_reached", False)
+    per_item_deadline = client.clock() + _ADVISORY_FETCH_TIMEOUT_SECONDS
+    client.deadline = min(orig_deadline, per_item_deadline) if orig_deadline is not None else per_item_deadline
+    try:
+        return client.request("GET", target_url)
+    finally:
+        client.deadline = orig_deadline
+        if orig_deadline is None or client.clock() < orig_deadline:
+            client.deadline_reached = orig_dl_reached
+
+
+def _enrich_thin_advisory_links(
+    client: HttpClient,
+    items: list[dict],
+    entry_meta: dict[str, tuple[str, list]],
+    settings: dict,
+) -> None:
+    """Fail-soft enrich thin `feed` items from allowlisted official changelog/advisory URLs."""
+    if not items:
+        return
+    content_limit = int(settings.get("content_chars") or _MAX_ADVISORY_ENRICH_CHARS)
+    bullet_limit = min(content_limit, _MAX_ADVISORY_ENRICH_CHARS)
+    fetches = 0
+    for item in items:
+        if fetches >= _MAX_ADVISORY_ENRICH_CALLS:
+            break
+        if (
+            item.get("kind") != "feed"
+            or item.get("tag_enriched") is True
+            or item.get("advisory_enriched") is True
+            or len(str(item.get("content") or "")) >= _ADVISORY_MIN_CONTENT_CHARS
+        ):
+            continue
+        raw_content, entry_links = entry_meta.get(str(item.get("url") or ""), ("", []))
+        target_url = _candidate_advisory_url(item, raw_content, entry_links)
+        if not target_url:
+            continue
+        fetches += 1
+        try:
+            resp = _fetch_advisory_page(client, target_url)
+            if getattr(resp, "status", 200) >= 400:
+                continue
+            headers = getattr(resp, "headers", None) or {}
+            ctype = next((str(v) for k, v in headers.items() if str(k).lower() == "content-type"), "")
+            bullets = _extract_advisory_bullets(getattr(resp, "body", b""), content_type=ctype, limit=bullet_limit)
+        except Exception:
+            continue
+        if not bullets:
+            continue
+        existing = str(item.get("content") or "").strip()
+        merged = f"{existing}\n\n{bullets}" if existing else bullets
+        item["content"] = merged[: max(content_limit, len(existing))]
+        item["advisory_enriched"] = True
+
+
 def _feed(
     client: HttpClient,
     source: dict,
@@ -811,6 +984,7 @@ def _feed(
     cutoff = after(-settings["lookback_days"] * 86400, started)
     staged: list[tuple[dict, tuple[str, str] | None]] = []
     fallback_contents: dict[tuple[str, str], tuple[str, str] | None] = {}
+    entry_meta: dict[str, tuple[str, list]] = {}
     skipped = 0
     for index, entry in enumerate(feed.entries):
         published = _entry_time(entry, "published", _entry_time(entry, "updated", ""))
@@ -840,7 +1014,8 @@ def _feed(
         except ValueError:
             continue
         content_parts = entry.get("content") or []
-        content = content_parts[0].get("value", "") if content_parts else entry.get("summary", "")
+        raw_content = content_parts[0].get("value", "") if content_parts else entry.get("summary", "")
+        content = raw_content
         if discourse_feed and isinstance(content, str):
             content = _without_discourse_footer(content, entry_url)
         text = plain_text(
@@ -872,6 +1047,10 @@ def _feed(
         ) is not None:
             item["authority"] = sender_auth
             item["sender_domain"] = _hyperkitty_address(rss_authors[index]).lower().partition("@")[2]
+        entry_meta.setdefault(
+            item["url"],
+            (raw_content if isinstance(raw_content, str) else "", list(entry.get("links") or ())),
+        )
         # Some Atom archives omit alternate links and reuse an ID for distinct
         # events. Do not silently choose one event when that fallback is ambiguous.
         fallback_key = None
@@ -889,6 +1068,8 @@ def _feed(
         _enrich_gitlab_tags(client, url, items, settings)
     elif items and _github_releases_repo(url) is not None:
         _enrich_github_releases(client, url, items, settings)
+    elif items and source.get("kind", "feed") == "feed":
+        _enrich_thin_advisory_links(client, items, entry_meta, settings)
     return cached_result(url, response, state, items, skipped=skipped)
 
 

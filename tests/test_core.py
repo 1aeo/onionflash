@@ -2823,3 +2823,115 @@ def test_hackerone_collector_preserves_scan_progress_and_watermarks(tmp_path):
         assert item_offsets == [0, 10]
         assert len(res_tail["items"]) == 5
         assert res_tail["watermark"] == "2026-11-10T11:10:00Z"
+
+
+def test_feed_thin_advisory_link_enrichment_allowlist_bounds_and_fail_soft():
+    """Enrich thin feed items from allowlisted official links with bounded bullets and fail-soft on errors."""
+    feed_url = "https://tails.net/security/index.en.rss"
+    adv_url = "https://tails.net/security/known_security_vulnerabilities_in_7.17.1/"
+    adv_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Tails Security</title><link>https://tails.net/security/</link><description>Advisories</description>
+<item>
+  <title>Known security vulnerabilities in 7.17.1</title>
+  <link>{adv_url}</link>
+  <description>Several security holes affect Tails 7.17.1.</description>
+  <pubDate>Sun, 08 Nov 2026 12:00:00 GMT</pubDate>
+</item>
+</channel></rss>""".encode("utf-8")
+    adv_html = b"""<html><body>
+<nav>Home</nav><nav>Download</nav>
+<p>These vulnerabilities are fixed in Tails 7.18. Upgrade to Tails 7.18.</p>
+<ul>
+  <li>Tor Browser 15.0.8 fixes CVE-2026-11111 (use-after-free in media playback).</li>
+  <li>Linux kernel 6.12.15 fixes CVE-2026-22222 (privilege escalation).</li>
+</ul>
+<script>evil()</script>
+</body></html>"""
+
+    # 1) Allowlisted link enriches thin feed item and enables Tails fixed-version clustering.
+    def _mock_success(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == feed_url:
+            return httpx.Response(200, content=adv_rss, headers={"content-type": "application/rss+xml"})
+        if str(request.url) == adv_url:
+            return httpx.Response(200, content=adv_html, headers={"content-type": "text/html"})
+        return httpx.Response(404)
+
+    with HttpClient(DEFAULTS["http"], transport=httpx.MockTransport(_mock_success), resolver=public_dns) as client:
+        res = collect_source(client, source(url=feed_url, product="tails", authority="official"), {}, DEFAULTS["collection"], DATE)
+    [enriched] = res["items"]
+    assert enriched.get("advisory_enriched") is True
+    assert "Fixed in Tails 7.18" in enriched["content"] or "fixed in Tails 7.18" in enriched["content"]
+    assert "CVE-2026-11111" in enriched["content"]
+    assert "evil()" not in enriched["content"]
+    assert item_cluster(enriched) == "release:tails:7.18"
+
+    # 2) Linked Mozilla advisory from a Tor announce feed item obeys 2,000-char cap; non-allowlisted hosts stay untouched.
+    moz_url = "https://www.mozilla.org/en-US/security/advisories/mfsa2026-10/"
+    list_rss_body = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Announce</title><link>https://lists.torproject.org/</link><description>List</description>
+<item>
+  <title>Tor Browser 16.0 released</title>
+  <link>https://lists.torproject.org/m/100/</link>
+  <description>See advisory: &lt;a href="{moz_url}"&gt;MFSA2026-10&lt;/a&gt;</description>
+  <pubDate>Sun, 08 Nov 2026 12:00:00 GMT</pubDate>
+</item>
+<item>
+  <title>Unlisted link item</title>
+  <link>https://untrusted.example.org/post/1</link>
+  <description>See https://127.0.0.1/secret and https://untrusted.example.org/changelog.</description>
+  <pubDate>Sun, 08 Nov 2026 11:00:00 GMT</pubDate>
+</item>
+</channel></rss>""".encode("utf-8")
+    many_cves = "".join(f"<li>CVE-2026-{30000 + i}: Heap buffer overflow vulnerability in component {i}.</li>" for i in range(60))
+    moz_html = f"<html><body><ul>{many_cves}</ul></body></html>".encode("utf-8")
+    seen_urls: list[str] = []
+
+    def _mock_moz(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if str(request.url) == "https://example.org/feed.xml":
+            return httpx.Response(200, content=list_rss_body)
+        if str(request.url) == moz_url:
+            return httpx.Response(200, content=moz_html, headers={"content-type": "text/html"})
+        return httpx.Response(404)
+
+    with HttpClient(DEFAULTS["http"], transport=httpx.MockTransport(_mock_moz), resolver=public_dns) as client:
+        res_moz = collect_source(client, source(), {}, DEFAULTS["collection"], DATE)
+    assert seen_urls == ["https://example.org/feed.xml", moz_url]
+    by_title = {it["title"]: it for it in res_moz["items"]}
+    tb_item = by_title["Tor Browser 16.0 released"]
+    assert tb_item.get("advisory_enriched") is True
+    assert "CVE-2026-30000" in tb_item["content"]
+    added_part = tb_item["content"].split("\n\n", 1)[1]
+    assert len(added_part) <= 2000
+    assert by_title["Unlisted link item"].get("advisory_enriched") is not True
+
+    # 3) Network/HTTP failures during enrichment never fail feed collection.
+    def _mock_fail(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == feed_url:
+            return httpx.Response(200, content=adv_rss)
+        return httpx.Response(503, content=b"Service Unavailable")
+
+    failing_http = {**DEFAULTS["http"], "retry_attempts": 1}
+    with HttpClient(failing_http, transport=httpx.MockTransport(_mock_fail), resolver=public_dns) as client:
+        res_fail = collect_source(client, source(url=feed_url, product="tails", authority="official"), {}, DEFAULTS["collection"], DATE)
+    assert len(res_fail["items"]) == 1
+    assert res_fail["items"][0].get("advisory_enriched") is not True
+    assert res_fail["items"][0]["content"] == "Several security holes affect Tails 7.17.1."
+
+    # 4) Long content (>= 1,500 chars) skips enrichment fetch completely.
+    long_desc = "Detailed release notes. " * 70
+    assert len(long_desc) >= 1500
+    long_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Tails</title><link>https://tails.net/security/</link><description>Advisories</description>
+<item><title>Tails 7.18</title><link>{adv_url}</link><description>{long_desc}</description>
+<pubDate>Sun, 08 Nov 2026 12:00:00 GMT</pubDate></item>
+</channel></rss>""".encode("utf-8")
+    calls_long: list[str] = []
+    with HttpClient(
+        DEFAULTS["http"],
+        transport=httpx.MockTransport(lambda req: calls_long.append(str(req.url)) or httpx.Response(200, content=long_rss)),
+        resolver=public_dns,
+    ) as client:
+        res_long = collect_source(client, source(url=feed_url, product="tails", authority="official"), {}, DEFAULTS["collection"], DATE)
+    assert calls_long == [feed_url]
+    assert res_long["items"][0].get("advisory_enriched") is not True

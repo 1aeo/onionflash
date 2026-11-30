@@ -517,6 +517,29 @@ def cve_ids(item: dict) -> list[str]:
     return list(dict.fromkeys(m.upper() for m in CVE_RE.findall("\n".join((title, body, *comments)))))
 
 
+PROPOSAL_RE = re.compile(r"\b(?:proposal\s+#?|prop(?:#|\s*))([1-9]\d{2,3})\b(?!\.\d)", re.I)
+
+
+def proposal_ids(item: dict) -> list[str]:
+    """Extract deduplicated Tor proposal numbers (`Proposal NNN` / `Prop#NNN`) from title, body, and comments."""
+    if not isinstance(item, dict):
+        return []
+    title = item["title"] if isinstance(item.get("title"), str) else ""
+    body = next((item[k] for k in ("source_content", "content") if isinstance(item.get(k), str)), None)
+    if body is None and isinstance(item.get("passages"), list):
+        body = "\n".join(
+            p["text"]
+            for p in item["passages"]
+            if isinstance(p, dict) and "author" not in p and isinstance(p.get("text"), str)
+        )
+    comments = (
+        str(note.get("body") or "")
+        for note in (item.get("public_comments") if isinstance(item.get("public_comments"), list) else ())
+        if isinstance(note, dict)
+    )
+    return list(dict.fromkeys(PROPOSAL_RE.findall("\n".join((title, body or "", *comments)))))
+
+
 def is_trove_item(item: dict) -> bool:
     """Return whether `item` is a verified official, project, or Tor GitLab TROVE advisory."""
     return (
@@ -635,11 +658,54 @@ _NOT_DUP_RE = re.compile(
     r"\b(?:(?:is|was|are|were)n['’]?t\s+(?:a\s+)?|not\s+(?:a\s+)?|no\s+|non[- ]?)(?:duplicates?\b|dup\b)",
     re.I,
 )
+_DUP_PHRASES = (
+    r"closed\s+as\s+(?:a\s+)?duplicate(?:\s+of)?|"
+    r"marked\s+(?:this\s+issue\s+)?as\s+(?:a\s+)?duplicate(?:\s+of)?|"
+    r"(?:this\s+issue\s+was\s+)?moved\s+to|"
+    r"dup(?:licate)?\s+of|dup\s*:|duplicates?"
+)
 _DUPLICATE_ISSUE_SPAN_RE = re.compile(
-    rf"\b(?:closed\s+as\s+(?:a\s+)?duplicate(?:\s+of)?|dup(?:licate)?\s+of|dup\s*:|duplicates?)\s*:?\s*"
+    rf"\b(?:{_DUP_PHRASES})\s*:?\s*"
     rf"({_REF_TOKEN}(?:\s*(?:,|and)\s*{_REF_TOKEN})*)",
     re.I,
 )
+_SHORT_GITLAB_PROJECTS = {slug: path for path, slug in GITLAB_SOFTWARE_PROJECTS.items()}
+_DUP_TARGET_TOKEN = (
+    rf"(?:https://[^\s<>()\[\]\"']+"
+    rf"|(?<![\w/#!.-]){GITLAB_PROJECT_PATH}#\d+\b"
+    rf"|(?<![\w/#!.-])[A-Za-z0-9_.-]+#\d+\b"
+    rf"|(?<![\w/#!])#\d+\b)"
+)
+_DUP_TARGET_REF_RE = re.compile(_DUP_TARGET_TOKEN, re.I)
+_DUP_SHORT_PARSE_RE = re.compile(rf"^(?:({GITLAB_PROJECT_PATH}|[A-Za-z0-9_.-]+))?#(\d+)$")
+_DUPLICATE_TARGET_SPAN_RE = re.compile(
+    rf"\b(?:{_DUP_PHRASES})\s*:?\s*"
+    rf"({_DUP_TARGET_TOKEN}(?:\s*(?:,|and)\s*{_DUP_TARGET_TOKEN})*)",
+    re.I,
+)
+_TAILS_ADVISORY_TITLE_RE = re.compile(
+    r"\b(?:known\s+security\s+vulnerabilit|numerous\s+security\s+holes?|security\s+(?:vulnerabilit|advisor|holes?))",
+    re.I,
+)
+_TAILS_VULN_VER_RE = re.compile(
+    r"\b(?:vulnerabilit\w*|holes?|affect(?:s|ed|ing)?|present)\s+in\s+(?:tails\s+)?v?(\d+\.\d+(?:\.\d+)?)\b"
+    r"|_in_v?(\d+\.\d+(?:\.\d+)?)(?=/|\b)",
+    re.I,
+)
+_TAILS_FIXED_EXPLICIT_PATTERNS = (
+    re.compile(r"\b(?:fixed|resolved|addressed|patched|corrected)\s+in\s+tails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I),
+    re.compile(r"\bupgrade\s+to\s+tails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I),
+    re.compile(
+        r"\btails\s+v?(\d+\.\d+(?:\.\d+)?)\s+(?:fixes|resolves|addresses|patches|is\s+out|is\s+available|released)\b",
+        re.I,
+    ),
+    re.compile(r"\b(?:before|prior\s+to|<)\s+tails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I),
+)
+_TAILS_FIXED_GENERIC_PATTERNS = (
+    re.compile(r"\b(?:fixed|resolved|addressed|patched|corrected)\s+in\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I),
+    re.compile(r"\bupgrade\s+to\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I),
+)
+_TAILS_MENTION_VER_RE = re.compile(r"\btails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I)
 _DIRAUTH_SECURITY_OR_DOS_RE = re.compile(
     r"\b(?:vulnerabilit\w*|exploit\w*|compromis\w*|hack(?:ed|ing)?|breach\w*|tamper\w*|deanonymiz\w*|"
     r"ddos|dos|denial[- ]of[- ]service|flood(?:ing|ed|s)?|attack(?:ed|ing|s|ers?)?|"
@@ -675,6 +741,124 @@ _RELEASE_MENTION = re.compile(
 )
 _SUBJECT_NOISE_RE = re.compile(r"^(?:\[[^\]]+\]|fwd?\s*:|\(fwd\))\s*", re.I)
 _SUBJECT_REPLY_RE = re.compile(r"^(?:re|aw|sv)(?:\[\d+\])?\s*[:.]\s*", re.I)
+
+
+def duplicate_target_refs(item: dict) -> list[tuple[str, str]]:
+    """Extract canonical `(project, iid)` targets from GitLab duplicate or moved-issue notices."""
+    if not isinstance(item, dict) or item.get("kind") not in {"gitlab_issue", None}:
+        return []
+    if item.get("upstream_state") == "opened":
+        return []
+    _, full_text = _item_texts(item)
+    if _NOT_DUP_RE.search(full_text):
+        return []
+    own_url = str(item.get("url") or "")
+    own_match = _GITLAB_OWN.match(own_url)
+    origin = own_match.group(1).lower() if own_match else "https://gitlab.torproject.org"
+    own_project = (
+        own_match.group(2).lower()
+        if own_match and not any(p in {".", ".."} for p in own_match.group(2).split("/"))
+        else None
+    )
+    own_url_match = _GITLAB_URL_REF.match(own_url.rstrip("/").split("#", 1)[0].split("?", 1)[0])
+    own_target = (
+        (own_url_match.group(2).lower(), own_url_match.group(4))
+        if own_url_match and own_url_match.group(3).lower() in {"issues", "work_items"}
+        else None
+    )
+
+    def _resolve(token: str) -> tuple[str, str] | None:
+        if token.lower().startswith("https://"):
+            match = _GITLAB_URL_REF.match(token.rstrip(".,;:!?)>]").split("#", 1)[0].split("?", 1)[0])
+            if not match:
+                return None
+            ref_origin, project, kind_seg, number = match.groups()
+            if ref_origin.lower() not in {"https://gitlab.torproject.org", origin}:
+                return None
+            if kind_seg.lower() not in {"issues", "work_items"}:
+                return None
+            proj_lower = project.lower()
+            if any(p in {".", ".."} for p in proj_lower.split("/")):
+                return None
+            if not safe_canonical_url(f"{ref_origin.lower()}/{proj_lower}/-/work_items/{number}"):
+                return None
+            return proj_lower, number
+        short_match = _DUP_SHORT_PARSE_RE.match(token)
+        if not short_match:
+            return None
+        raw_proj, number = short_match.groups()
+        if raw_proj is None:
+            project = own_project or ""
+        elif "/" in raw_proj:
+            project = raw_proj.lower()
+        else:
+            alias = raw_proj.lower()
+            if own_project and own_project.rsplit("/", 1)[-1] == alias:
+                project = own_project
+            else:
+                project = _SHORT_GITLAB_PROJECTS.get(alias, "")
+        if not project or any(p in {".", ".."} for p in project.split("/")):
+            return None
+        return project, number
+
+    matches = list(_DUPLICATE_TARGET_SPAN_RE.finditer(full_text))
+    if matches:
+        tokens = [
+            tok.group(0)
+            for m in matches
+            for tok in _DUP_TARGET_REF_RE.finditer(m.group(1))
+        ]
+        resolved = [ref for tok in tokens if (ref := _resolve(tok)) and ref != own_target]
+        return list(dict.fromkeys(resolved))
+    if item.get("upstream_state") == "closed" and (folded_labels(item) & _DUP_LABELS):
+        tokens = [tok.group(0) for tok in _DUP_TARGET_REF_RE.finditer(full_text)]
+        resolved = list(dict.fromkeys(ref for tok in tokens if (ref := _resolve(tok)) and ref != own_target))
+        return resolved if len(resolved) == 1 else []
+    return []
+
+
+def tails_advisory_target_version(item: dict) -> str | None:
+    """Extract the fixed-in Tails release version from a `tails-security` advisory, or `None`."""
+    if not isinstance(item, dict) or item.get("kind") not in {"feed", None}:
+        return None
+    title = item["title"] if isinstance(item.get("title"), str) else ""
+    url = str(item.get("url") or "")
+    is_tails = (
+        item.get("product") == "tails"
+        or software_from_url(url) == "tails"
+        or item.get("source_id") == "tails-security"
+    )
+    if not is_tails or _TAILS_RELEASE_TITLE.match(title):
+        return None
+    try:
+        url_path = urlsplit(url).path.lower() if url else ""
+    except ValueError:
+        url_path = ""
+    if "/security/" not in url_path and item.get("source_id") != "tails-security" and not _TAILS_ADVISORY_TITLE_RE.search(title):
+        return None
+    body = next((item[k] for k in ("source_content", "content") if isinstance(item.get(k), str)), "")
+    combined = f"{title}\n{body}"
+    for pat in _TAILS_FIXED_EXPLICIT_PATTERNS:
+        if (m := pat.search(combined)) and _VERSION.fullmatch(m.group(1)):
+            return m.group(1)
+    vuln_versions = {
+        v
+        for m in _TAILS_VULN_VER_RE.finditer(f"{url_path}\n{combined}")
+        if (v := m.group(1) or m.group(2))
+    }
+    for pat in _TAILS_FIXED_GENERIC_PATTERNS:
+        for m in pat.finditer(combined):
+            ver = m.group(1)
+            if ver not in vuln_versions and _VERSION.fullmatch(ver):
+                # Avoid attributing another product's version ("Tor Browser ... fixed in 15.0.9").
+                prefix = combined[max(0, m.start() - 40) : m.start()].lower()
+                if not any(re.search(rf"\b{p}\b", prefix) for p in _PRODUCT_NAMES.values()):
+                    return ver
+    for m in _TAILS_MENTION_VER_RE.finditer(combined):
+        ver = m.group(1)
+        if ver not in vuln_versions and _VERSION.fullmatch(ver):
+            return ver
+    return None
 
 
 def _item_texts(item: dict) -> tuple[str, str]:
@@ -721,6 +905,7 @@ def item_cluster(item: dict) -> str:
         (
             product == "tails"
             or software_from_url(item.get("url")) == "tails"
+            or item.get("source_id") == "tails-security"
             or (product == "network" and item.get("kind") in {"feed", "tag"})
         )
         and item.get("kind") in {"tag", "feed", None}
@@ -734,6 +919,8 @@ def item_cluster(item: dict) -> str:
             tag_match = re.fullmatch(r"\s*(?:tails[- ]*)?v?(\d+\.\d+(?:\.\d+)?)\s*", title)
             if tag_match and _VERSION.fullmatch(tag_match.group(1)):
                 return f"release:tails:{tag_match.group(1)}"
+        if fixed_ver := tails_advisory_target_version(item):
+            return f"release:tails:{fixed_ver}"
     body = re.sub(r"\s+", " ", item["content"]).strip().lower()
     if len(body) >= 180 and item.get("kind") in {"gitlab_issue", "gitlab_mr"}:
         clean_title = re.sub(r"^(?:dirauth|authority|security|tor|arti):\s*", "", re.sub(r"\s+", " ", title).strip())
