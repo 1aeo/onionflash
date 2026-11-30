@@ -1931,9 +1931,21 @@ def test_unsubstantiated_developer_role_detection_wiring_and_same_story_normaliz
         "C Tor developer Alex Rivera proposes a workaround",
         "Arti developer Alex Rivera highlights a bug",
         "Alex Rivera, a Tor Project developer, warns about relays",
+        "Alex Rivera is a Tor Project developer.",
+        "Tor Project DEVELOPER Alex Rivera warns about relays",
+        "tor project developer Alex Rivera proposes a fix",
     ):
         cand_var = {**bad_cand, "title": variant, "summary": "Relay warning details."}
         assert review.has_unsubstantiated_developer_role(cand_var, sender_packet) is not None
+
+    # Recognized org names in appositive position and lowercase non-names are ignored without false positives.
+    for non_person in (
+        "Tor Project, a Tor Project developer, publishes security notes",
+        "Tor Project is a Tor developer and release publisher",
+        "tor project developer reports relay memory warning",
+    ):
+        cand_non = {**bad_cand, "title": non_person, "summary": "Relay warning details."}
+        assert review.has_unsubstantiated_developer_role(cand_non, sender_packet) is None
 
     # Legitimate merged commit/MR authorship by the named person allows the developer label.
     merged_packet = {
@@ -2012,6 +2024,27 @@ def test_unsubstantiated_developer_role_detection_wiring_and_same_story_normaliz
     assert review.has_unsubstantiated_developer_role(bad_cand, other_commit_same_sentence) is not None
     casey_cand = {**bad_cand, "title": "Tor Project developer Casey Morgan explains change", "summary": "Details of the commit."}
     assert review.has_unsubstantiated_developer_role(casey_cand, other_commit_same_sentence) is None
+
+    # Unrelated merged patch merely discussed in C Tor repository does not prove C Tor developer authorship.
+    discussed_pkt = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Issue #906: Upstream dependency patch discussion",
+                "url": "https://gitlab.torproject.org/tpo/core/tor/-/issues/906",
+                "kind": "gitlab_issue",
+                "authority": "project-sender",
+                "passages": [
+                    {
+                        "id": "S1-P1",
+                        "text": "Alex Rivera authored the merged patch discussed in the C Tor repository.",
+                    }
+                ],
+            }
+        ],
+    }
+    assert review.has_unsubstantiated_developer_role(bad_cand, discussed_pkt) is not None
 
     # Org-only and plural references never false-positive.
     org_cand = _candidate(

@@ -1449,6 +1449,49 @@ _FUZZ_OR_CI_SCAN_CHORE_RE = re.compile(
     r")",
     re.I,
 )
+_SUBSTANTIVE_CAPABILITY_RE = re.compile(
+    r"\b(?:"
+    r"ships?\s+(?:a\s+|an\s+|the\s+)?new|"
+    r"adds?\s+(?:a\s+|an\s+)?new\s+(?:client|relay|bridge|user|operator|protocol|rpc|cli|torrc|config\w*|command|option|flag|mitigation|endpoint)|"
+    r"(?:allows?|enables?)\s+(?:users?|operators?|relays?|clients?)\s+to|"
+    r"(?:user|operator)[- ]facing\s+(?:feature|capability|option|command|flag)"
+    r")\b",
+    re.I,
+)
+_CI_FUZZ_BODY_PLUMBING_RE = re.compile(
+    r"\b(?:"
+    r"fuzz\w*|libfuzzer|oss[- ]?fuzz|corpus|seed\w*|harness\w*|ci(?:/cd)?|gitlab[- ]?ci|\.gitlab-ci\.yml|"
+    r"github\s+actions?|workflow\w*|pipeline\w*|runner\w*|scan(?:ner|ning)?|llm\s+(?:security[- ]?)?scan|"
+    r"deep\s+scan|ci\s+job\w*|scan\s+job\w*|nightly|no\s+(?:user|operator|functional|behavior|runtime)\s+changes?|"
+    r"without\s+(?:functional|behavior(?:al)?)\s+changes?|closes?\s+#\d+"
+    r")\b",
+    re.I,
+)
+
+
+def _fuzz_or_ci_scan_body_plumbing_only(item: dict, cleaned_title: str) -> bool:
+    """Return True when body text describes only CI/fuzzing/scan plumbing (or is empty)."""
+    body = next((item[k] for k in ("unquoted_content", "source_content", "content") if isinstance(item.get(k), str)), "")
+    if not body and isinstance(item.get("passages"), list):
+        body = "\n".join(
+            str(p.get("text") or "")
+            for p in item["passages"]
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        )
+    if not body.strip():
+        return True
+    if _SUBSTANTIVE_CAPABILITY_RE.search(body):
+        return False
+    norm_title = cleaned_title.strip().casefold()
+    for sent in re.split(r"(?<=[.!?])\s+|\n+", body):
+        s = sent.strip()
+        if not s or s.casefold() == norm_title:
+            continue
+        if not _CI_FUZZ_BODY_PLUMBING_RE.search(s):
+            return False
+    return True
+
+
 _FUZZ_VULN_GUARD_RE = re.compile(
     r"\b(?:"
     r"overflow\w*|underflow\w*|out[- ]of[- ]bounds|use[- ]after[- ]free|double[- ]free|"
@@ -1653,7 +1696,7 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
     author = str(item.get("author") or "").strip().lower()
     if _DEPENDENCY_CHORE_RE.search(cleaned_title) or author in _BOT_DEP_AUTHORS:
         return "skipped.gate.housekeeping", "Routine non-security dependency update"
-    if _CI_PIPELINE_CHORE_RE.search(cleaned_title):
+    if not has_fuzz_vuln and _CI_PIPELINE_CHORE_RE.search(cleaned_title):
         return "skipped.gate.housekeeping", "Routine CI or build pipeline housekeeping item"
     if (
         not has_behavior_change
@@ -1661,9 +1704,10 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         and not has_runtime_fix
         and not has_fuzz_vuln
         and _FUZZ_OR_CI_SCAN_CHORE_RE.search(cleaned_title)
+        and _fuzz_or_ci_scan_body_plumbing_only(item, cleaned_title)
     ):
         return "skipped.gate.housekeeping", "Routine CI or build pipeline housekeeping item"
-    if _HOUSEKEEPING_TITLE_PAT_RE.search(cleaned_title):
+    if not has_fuzz_vuln and _HOUSEKEEPING_TITLE_PAT_RE.search(cleaned_title):
         return "skipped.gate.housekeeping", "Routine checklist or housekeeping item"
     if (
         not has_behavior_change

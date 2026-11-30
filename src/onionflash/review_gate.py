@@ -2255,7 +2255,7 @@ def _specialist_same_story_consensus(
     prior_id, recent_ids, retracted_ids = review._coverage_ids(prepared.get("coverage"))
     if prior_id is not None or not recent_ids:
         return None
-    if any(
+    if getattr(exc, "failed_criteria", ()) or any(
         comp["result"]["criteria"][crit]["outcome"] != "pass"
         for comp in completed
         for crit in review.FACTUAL_CRITERIA
@@ -2266,7 +2266,7 @@ def _specialist_same_story_consensus(
     for comp in completed:
         res = comp["result"]
         sid = res.get("same_story")
-        if isinstance(sid, str) and sid in recent_set:
+        if isinstance(sid, str) and sid in recent_set and res["verdict"] != "hold":
             votes[sid] = votes.get(sid, 0) + 1
         elif res["criteria"]["new_information"]["outcome"] == "fail":
             reason = res["criteria"]["new_information"]["reason"]
@@ -2287,14 +2287,19 @@ def _specialist_same_story_consensus(
 def _validated_recovered_specialist_target(record: dict, candidate: dict, prepared: dict, context: dict) -> str | None:
     """Validate persisted specialist-wave recovery evidence and recompute its consensus `same_story` target."""
     rec_wave = record.get("recovered_specialist_wave")
+    expected_keys = {
+        "candidate_hash", "context", "completed", "exc_same_story", "consistent_routing", "exc_failed_criteria",
+    }
     if (
         not isinstance(rec_wave, dict)
-        or set(rec_wave) != {"candidate_hash", "context", "completed", "exc_same_story", "consistent_routing"}
+        or set(rec_wave) != expected_keys
         or rec_wave["candidate_hash"] != digest(candidate)
         or rec_wave["context"] != context
         or not isinstance(rec_wave["completed"], list)
-        or not (1 <= len(rec_wave["completed"]) < len(review.SPECIALISTS))
+        or not (0 <= len(rec_wave["completed"]) < len(review.SPECIALISTS))
         or type(rec_wave["consistent_routing"]) is not bool
+        or not isinstance(rec_wave["exc_failed_criteria"], list)
+        or any(not isinstance(c, str) or c not in review.FACTUAL_CRITERIA for c in rec_wave["exc_failed_criteria"])
     ):
         raise ValueError()
     exc_sid = rec_wave["exc_same_story"]
@@ -2334,7 +2339,11 @@ def _validated_recovered_specialist_target(record: dict, candidate: dict, prepar
         wave_reqs.append(comp["request"])
     if len(set(wave_reqs)) != len(wave_reqs):
         raise ValueError()
-    exc_stub = review.InconsistentReview(same_story=exc_sid, consistent_routing=rec_wave["consistent_routing"])
+    exc_stub = review.InconsistentReview(
+        same_story=exc_sid,
+        consistent_routing=rec_wave["consistent_routing"],
+        failed_criteria=tuple(rec_wave["exc_failed_criteria"]),
+    )
     return _specialist_same_story_consensus(rec_wave["completed"], exc_stub, candidate, prepared)
 
 
@@ -2347,12 +2356,14 @@ def _recover_specialist_inconsistency(
         waiting["disposition"] = "superseded_unverified"
     consistent_routing = bool(getattr(exc, "consistent_routing", False))
     exc_sid = getattr(exc, "same_story", None)
+    exc_failed = [c for c in getattr(exc, "failed_criteria", ()) if c in review.FACTUAL_CRITERIA]
     record["recovered_specialist_wave"] = {
         "candidate_hash": cand_hash,
         "context": copy.deepcopy(ctx),
         "completed": copy.deepcopy(completed),
         "exc_same_story": exc_sid if (isinstance(exc_sid, str) and consistent_routing) else None,
         "consistent_routing": consistent_routing,
+        "exc_failed_criteria": sorted(set(exc_failed)),
     }
     target_id = _specialist_same_story_consensus(completed, exc, candidate, prepared)
     if target_id is not None:

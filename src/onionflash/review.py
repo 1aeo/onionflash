@@ -667,11 +667,19 @@ and have not been applied to the candidate.
 class InconsistentReview(ReviewError):
     """An invalid verdict may carry a structurally checked, untrusted edit only."""
 
-    def __init__(self, proposal=None, *, same_story: str | None = None, consistent_routing: bool = False):
+    def __init__(
+        self,
+        proposal=None,
+        *,
+        same_story: str | None = None,
+        consistent_routing: bool = False,
+        failed_criteria: tuple[str, ...] = (),
+    ):
         super().__init__(INCONSISTENT_VERDICT)
         self.proposal = copy.deepcopy(proposal)
         self.same_story = same_story
         self.consistent_routing = consistent_routing
+        self.failed_criteria = tuple(failed_criteria)
 
 
 def developer_role_issue(phrase: str) -> str:
@@ -1024,20 +1032,23 @@ def has_unhedged_conditional_impact(impact: str, packet: dict, candidate: dict) 
 _DEV_ORG_PREFIX = r"(?:Tor\s+Project|C[-\s]?Tor|Arti|Tor|Snowflake|WebTunnel|Lyrebird|Tails|Orbot|Oniux)"
 _DEV_NAME_TOKEN = r"(?:@[A-Za-z0-9_.-]+|[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*)?)"
 _PERSONAL_DEV_PREFIX_RE = re.compile(
-    rf"\b(?P<role>(?:{_DEV_ORG_PREFIX}\s+)?developer)(?!-)\s+(?P<name>{_DEV_NAME_TOKEN})"
+    rf"\b(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\s+(?P<name>{_DEV_NAME_TOKEN})"
 )
 _PERSONAL_DEV_APPOSITIVE_RE = re.compile(
     rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*"
-    rf"(?:,\s*(?:an?\s+)?|\(\s*(?:an?\s+)?|\s+is\s+(?:an?\s+)?)"
-    rf"(?P<role>(?:{_DEV_ORG_PREFIX}\s+)?developer)(?!-)\b"
+    rf"(?:,\s*(?:(?i:an?)\s+)?|\(\s*(?:(?i:an?)\s+)?|\s+(?i:is\s+(?:an?\s+)?))"
+    rf"(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\b"
 )
 _PERSONAL_DEV_BARE_INST_APPOSITIVE_RE = re.compile(
-    rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*,\s*(?P<role>{_DEV_ORG_PREFIX}\s+developer)(?!-)\b"
+    rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*,\s*(?P<role>(?i:{_DEV_ORG_PREFIX}\s+developer))(?!-)\b"
 )
+_DEV_NON_PERSON_ORGS = frozenset({
+    "tor project", "the tor project", "c-tor", "c tor", "tor team", "arti team",
+})
 _DEV_NON_PERSON_WORDS = frozenset({
     "a", "an", "the", "this", "that", "these", "those", "who", "which", "whom", "whose",
     "tor", "arti", "torspec", "snowflake", "webtunnel", "lyrebird", "tails", "orbot", "oniux",
-    "gitlab", "github", "hackerone", "trove", "cve", "rfc", "ietf", "preview", "mode",
+    "gitlab", "github", "hackerone", "trove", "cve", "rfc", "ietf", "preview", "mode", "project",
     "tools", "tool", "guide", "docs", "documentation", "conference", "summit", "meeting",
     "meetup", "team", "group", "community", "account", "accounts", "release", "releases",
     "notes", "note", "builds", "build", "branch", "version", "edition", "channel", "survey",
@@ -1103,6 +1114,15 @@ def _is_c_tor_merged_mr(source: dict) -> bool:
     return source.get("product") == "tor" and _NON_CTOR_PROJECT_RE.search(meta) is None
 
 
+def _is_non_person_name(name: str) -> bool:
+    cleaned = " ".join(name.lstrip("@").split()).lower()
+    if not cleaned:
+        return True
+    if cleaned in _DEV_NON_PERSON_WORDS or cleaned in _DEV_NON_PERSON_ORGS:
+        return True
+    return all(word in _DEV_NON_PERSON_WORDS for word in cleaned.split())
+
+
 def _normalize_matched_dev_person(role: str, raw_name: str, *, allow_multiword: bool = True) -> tuple[str, str] | None:
     parts = raw_name.split()
     if not parts:
@@ -1111,7 +1131,7 @@ def _normalize_matched_dev_person(role: str, raw_name: str, *, allow_multiword: 
         name = parts[0]
     else:
         name = " ".join(parts)
-    if name.lstrip("@").lower() in _DEV_NON_PERSON_WORDS:
+    if _is_non_person_name(name):
         return None
     return name, f"{role} {name}"
 
@@ -1165,16 +1185,24 @@ def _person_substantiated_as_developer(name: str, packet: dict | None) -> bool:
     stripped = _QUOTED_SELF_CLAIM_RE.sub(" ", unquoted)
     id_alts = "|".join(re.escape(ident) for ident in sorted(identities, key=len, reverse=True))
     id_pat = rf"(?:^|(?<=[^A-Za-z0-9_]))@?(?:{id_alts})(?![A-Za-z0-9_])"
-    authored_link_re = re.compile(
+    ctor_repo = r"(?:c[-\s]?tor|tpo/core/tor|tor(?:'s)?\s+(?:codebase|repo\w*))"
+    authored_ctor_re = re.compile(
         rf"(?:"
+        rf"\b{ctor_repo}\s+(?:repository\s+)?commit(?:\s+record)?\b[^.!?\n]{{0,70}}?"
         rf"(?:identif(?:y|ies|ied|ying)|credits?|credited|crediting|lists?|listed|listing|"
         rf"names?|named|naming|shows?|showed|shown|showing|reports?|reported|reporting)\s+{id_pat}\s+"
         rf"(?:as\s+(?:the\s+)?author|with\s+committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code)"
-        rf"|(?:lists?|listed|listing|shows?|shown|showing|names?|named|naming|has)\s+author\s+{id_pat}"
-        rf"|authored\s+by\s+{id_pat}"
-        rf"|author\s+(?:is|was|:)\s*{id_pat}"
+        rf"|\b{ctor_repo}\s+(?:repository\s+)?commit(?:\s+record)?\b[^.!?\n]{{0,70}}?"
+        rf"(?:lists?|listed|listing|shows?|shown|showing|names?|named|naming|has)\s+author\s+{id_pat}"
+        rf"|(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|repository\s+commit|git\s+commit|commit\s+record)\s+"
+        rf"(?:merged\s+)?(?:in|into|to|of|from)\s+{ctor_repo}\b[^.!?\n]{{0,50}}?(?:authored\s+by|by)\s+{id_pat}"
+        rf"|(?:merged\s+)?\b{ctor_repo}\s+(?:merge\s+request|mr|commit|patch)\b[^.!?\n]{{0,50}}?\bauthored\s+by\s+{id_pat}"
         rf"|{id_pat}\s+(?:has\s+|had\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|"
-        rf"authored\s+(?:the\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|commit|merged\s+(?:mr|merge\s+request|patch|code|commit)))"
+        rf"authored\s+(?:the\s+|a\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|commit|merged\s+(?:mr|merge\s+request|patch|code|commit)|"
+        rf"(?:[a-z0-9_-]+\s+){{0,3}}(?:patch|fix|code|commit|mr|merge\s+request)\s+(?:that\s+was\s+|which\s+was\s+)?(?:committed|merged)))"
+        rf"\s+(?:merged\s+)?(?:into|to|in)\s+{ctor_repo}\b"
+        rf"|{id_pat}\s+(?:is|was)\s+(?:the\s+)?author\s+of\s+(?:the\s+)?committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code\s+"
+        rf"(?:merged\s+)?(?:into|to|in)\s+{ctor_repo}\b"
         rf")",
         re.IGNORECASE,
     )
@@ -1184,7 +1212,7 @@ def _person_substantiated_as_developer(name: str, packet: dict | None) -> bool:
             continue
         if _COMMIT_PROOF_DISQUALIFIER_RE.search(s):
             continue
-        if _COMMIT_PROOF_RE.search(s) and _TOR_REPO_CONTEXT_RE.search(s) and authored_link_re.search(s):
+        if _COMMIT_PROOF_RE.search(s) and _TOR_REPO_CONTEXT_RE.search(s) and authored_ctor_re.search(s):
             return True
     return False
 
@@ -1220,7 +1248,7 @@ def has_unsubstantiated_developer_role(
         for pattern in (_PERSONAL_DEV_APPOSITIVE_RE, _PERSONAL_DEV_BARE_INST_APPOSITIVE_RE):
             for match in pattern.finditer(text):
                 person_name = match.group("name").strip()
-                if person_name.lstrip("@").lower() in _DEV_NON_PERSON_WORDS:
+                if _is_non_person_name(person_name):
                     continue
                 if not _person_substantiated_as_developer(person_name, packet):
                     return match.group(0).strip()
@@ -1276,9 +1304,11 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
     )
     if verdict == "approve":
         if failed:
+            factual_failed = tuple(sorted(c for c in FACTUAL_CRITERIA if c in failed))
             raise InconsistentReview(
                 same_story=same_story if valid_recent_route else None,
                 consistent_routing=bool(valid_recent_route and not (failed - {"new_information"})),
+                failed_criteria=factual_failed,
             )
         if repair is not None or not criteria_out["source_support"]["source_refs"]:
             raise ReviewError("Review approval requires all criteria to pass without edits")

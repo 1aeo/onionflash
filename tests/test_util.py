@@ -232,6 +232,17 @@ def test_is_housekeeping_item_filters_traits_fuzz_ci_metrics_and_panic_meta_with
             kind="gitlab_mr",
             upstream_state="merged",
         ),
+        _item(
+            title="ci: run descriptor fuzzing job",
+            content="Fuzzing found heap overflow in descriptor parser.",
+            kind="gitlab_issue",
+        ),
+        _item(
+            title="Add opt-in deep scan CI check",
+            content="Configures CI check. Also ships a new operator CLI command for inspecting circuit queues.",
+            kind="gitlab_mr",
+            upstream_state="merged",
+        ),
     ]
     for safe_item in must_keep:
         assert is_housekeeping_item(safe_item) is None, safe_item
