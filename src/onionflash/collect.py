@@ -889,26 +889,31 @@ def _extract_advisory_bullets(body_bytes: bytes, *, content_type: str = "", limi
 
 
 def _fetch_advisory_page(client: HttpClient, target_url: str):
-    """Perform a single bounded GET with a strict per-item deadline when `client` tracks deadlines."""
+    """Perform a single bounded, non-redirecting GET with a strict per-item deadline."""
     has_deadline = hasattr(client, "deadline") and hasattr(client, "clock") and callable(client.clock)
-    if not has_deadline:
-        return client.request("GET", target_url)
-    orig_deadline = client.deadline
-    orig_dl_reached = getattr(client, "deadline_reached", False)
-    per_item_deadline = client.clock() + _ADVISORY_FETCH_TIMEOUT_SECONDS
-    client.deadline = min(orig_deadline, per_item_deadline) if orig_deadline is not None else per_item_deadline
+    orig_settings = client.settings if isinstance(getattr(client, "settings", None), dict) else None
+    if orig_settings is not None:
+        client.settings = {**orig_settings, "max_redirects": 0, "retry_attempts": 1}
+    if has_deadline:
+        orig_deadline = client.deadline
+        orig_dl_reached = getattr(client, "deadline_reached", False)
+        per_item_deadline = client.clock() + _ADVISORY_FETCH_TIMEOUT_SECONDS
+        client.deadline = min(orig_deadline, per_item_deadline) if orig_deadline is not None else per_item_deadline
     try:
         return client.request("GET", target_url)
     finally:
-        client.deadline = orig_deadline
-        if orig_deadline is None or client.clock() < orig_deadline:
-            client.deadline_reached = orig_dl_reached
+        if orig_settings is not None:
+            client.settings = orig_settings
+        if has_deadline:
+            client.deadline = orig_deadline
+            if orig_deadline is None or client.clock() < orig_deadline:
+                client.deadline_reached = orig_dl_reached
 
 
 def _enrich_thin_advisory_links(
     client: HttpClient,
     items: list[dict],
-    entry_meta: dict[str, tuple[str, list]],
+    item_metas: list[tuple[str, list]],
     settings: dict,
 ) -> None:
     """Fail-soft enrich thin `feed` items from allowlisted official changelog/advisory URLs."""
@@ -917,7 +922,7 @@ def _enrich_thin_advisory_links(
     content_limit = int(settings.get("content_chars") or _MAX_ADVISORY_ENRICH_CHARS)
     bullet_limit = min(content_limit, _MAX_ADVISORY_ENRICH_CHARS)
     fetches = 0
-    for item in items:
+    for idx, item in enumerate(items):
         if fetches >= _MAX_ADVISORY_ENRICH_CALLS:
             break
         if (
@@ -927,7 +932,7 @@ def _enrich_thin_advisory_links(
             or len(str(item.get("content") or "")) >= _ADVISORY_MIN_CONTENT_CHARS
         ):
             continue
-        raw_content, entry_links = entry_meta.get(str(item.get("url") or ""), ("", []))
+        raw_content, entry_links = item_metas[idx] if idx < len(item_metas) else ("", [])
         target_url = _candidate_advisory_url(item, raw_content, entry_links)
         if not target_url:
             continue
@@ -935,6 +940,9 @@ def _enrich_thin_advisory_links(
         try:
             resp = _fetch_advisory_page(client, target_url)
             if getattr(resp, "status", 200) >= 400:
+                continue
+            final_url = getattr(resp, "url", None)
+            if final_url and _allowlisted_advisory_url(final_url) is None:
                 continue
             headers = getattr(resp, "headers", None) or {}
             ctype = next((str(v) for k, v in headers.items() if str(k).lower() == "content-type"), "")
@@ -982,9 +990,8 @@ def _feed(
         )
     )
     cutoff = after(-settings["lookback_days"] * 86400, started)
-    staged: list[tuple[dict, tuple[str, str] | None]] = []
+    staged: list[tuple[dict, tuple[str, str] | None, tuple[str, list]]] = []
     fallback_contents: dict[tuple[str, str], tuple[str, str] | None] = {}
-    entry_meta: dict[str, tuple[str, list]] = {}
     skipped = 0
     for index, entry in enumerate(feed.entries):
         published = _entry_time(entry, "published", _entry_time(entry, "updated", ""))
@@ -1047,10 +1054,7 @@ def _feed(
         ) is not None:
             item["authority"] = sender_auth
             item["sender_domain"] = _hyperkitty_address(rss_authors[index]).lower().partition("@")[2]
-        entry_meta.setdefault(
-            item["url"],
-            (raw_content if isinstance(raw_content, str) else "", list(entry.get("links") or ())),
-        )
+        item_meta = (raw_content if isinstance(raw_content, str) else "", list(entry.get("links") or ()))
         # Some Atom archives omit alternate links and reuse an ID for distinct
         # events. Do not silently choose one event when that fallback is ambiguous.
         fallback_key = None
@@ -1059,17 +1063,19 @@ def _feed(
             content = (item["title"], item["content"])
             if fallback_contents.setdefault(fallback_key, content) != content:
                 fallback_contents[fallback_key] = None
-        staged.append((item, fallback_key))
-    items = [item for item, key in staged if key is None or fallback_contents[key] is not None]
-    skipped += len(staged) - len(items)
+        staged.append((item, fallback_key, item_meta))
+    kept = [(item, meta) for item, key, meta in staged if key is None or fallback_contents[key] is not None]
+    skipped += len(staged) - len(kept)
     # An archive feed is bounded by its newest entries, whatever order it lists them in.
-    items = sorted(items, key=lambda item: item["updated_at"], reverse=True)[: source["max_items"]]
+    kept = sorted(kept, key=lambda pair: pair[0]["updated_at"], reverse=True)[: source["max_items"]]
+    items = [item for item, _ in kept]
+    item_metas = [meta for _, meta in kept]
     if source.get("kind") == "tag" and items:
         _enrich_gitlab_tags(client, url, items, settings)
     elif items and _github_releases_repo(url) is not None:
         _enrich_github_releases(client, url, items, settings)
     elif items and source.get("kind", "feed") == "feed":
-        _enrich_thin_advisory_links(client, items, entry_meta, settings)
+        _enrich_thin_advisory_links(client, items, item_metas, settings)
     return cached_result(url, response, state, items, skipped=skipped)
 
 

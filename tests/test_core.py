@@ -2935,3 +2935,72 @@ def test_feed_thin_advisory_link_enrichment_allowlist_bounds_and_fail_soft():
         res_long = collect_source(client, source(url=feed_url, product="tails", authority="official"), {}, DEFAULTS["collection"], DATE)
     assert calls_long == [feed_url]
     assert res_long["items"][0].get("advisory_enriched") is not True
+
+    # 5) Redirects from allowlisted advisory URLs are blocked and client settings (max_redirects / retry_attempts) are restored.
+    redirect_calls: list[str] = []
+
+    def _mock_redirect(request: httpx.Request) -> httpx.Response:
+        redirect_calls.append(str(request.url))
+        if str(request.url) == feed_url:
+            return httpx.Response(200, content=adv_rss)
+        if str(request.url) == adv_url:
+            return httpx.Response(302, headers={"Location": "https://untrusted.example.org/payload"})
+        return httpx.Response(200, content=b"<li>CVE-2026-99999 evil</li>")
+
+    orig_http = {**DEFAULTS["http"], "retry_attempts": 3, "max_redirects": 4}
+    with HttpClient(orig_http, transport=httpx.MockTransport(_mock_redirect), resolver=public_dns) as client:
+        res_redir = collect_source(client, source(url=feed_url, product="tails", authority="official"), {}, DEFAULTS["collection"], DATE)
+        assert client.settings["retry_attempts"] == 3 and client.settings["max_redirects"] == 4
+    assert redirect_calls == [feed_url, adv_url]
+    assert res_redir["items"][0].get("advisory_enriched") is not True
+
+    # 6) Retry attempt cap: advisory fetch fails on first 503 without retrying, while preserving outer retry_attempts.
+    retry_calls: list[str] = []
+
+    def _mock_single_attempt(request: httpx.Request) -> httpx.Response:
+        retry_calls.append(str(request.url))
+        if str(request.url) == feed_url:
+            return httpx.Response(200, content=adv_rss)
+        return httpx.Response(503, content=b"busy")
+
+    with HttpClient(orig_http, transport=httpx.MockTransport(_mock_single_attempt), resolver=public_dns, sleep=lambda _: None) as client:
+        res_retry = collect_source(client, source(url=feed_url, product="tails", authority="official"), {}, DEFAULTS["collection"], DATE)
+        assert client.settings["retry_attempts"] == 3 and client.settings["max_redirects"] == 4
+    assert retry_calls == [feed_url, adv_url]
+    assert res_retry["items"][0].get("advisory_enriched") is not True
+
+    # 7) Two feed items sharing the same entry URL each preserve their own linked metadata.
+    shared_url = "https://lists.torproject.org/m/shared/"
+    dup_url_atom = f"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Shared URL</title>
+  <entry>
+    <id>tag:example.org,2026:one</id>
+    <link rel="alternate" type="text/html" href="{shared_url}"/>
+    <title>Item One</title>
+    <updated>2026-11-08T12:00:00Z</updated>
+    <content type="html">&lt;a href="{adv_url}"&gt;One&lt;/a&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:example.org,2026:two</id>
+    <link rel="alternate" type="text/html" href="{shared_url}"/>
+    <title>Item Two</title>
+    <updated>2026-11-08T11:00:00Z</updated>
+    <content type="html">&lt;a href="{moz_url}"&gt;Two&lt;/a&gt;</content>
+  </entry>
+</feed>""".encode("utf-8")
+
+    def _mock_shared(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if u == "https://example.org/feed.xml":
+            return httpx.Response(200, content=dup_url_atom)
+        if u == adv_url:
+            return httpx.Response(200, content=adv_html, headers={"content-type": "text/html"})
+        if u == moz_url:
+            return httpx.Response(200, content=moz_html, headers={"content-type": "text/html"})
+        return httpx.Response(404)
+
+    with HttpClient(orig_http, transport=httpx.MockTransport(_mock_shared), resolver=public_dns) as client:
+        res_shared = collect_source(client, source(), {}, DEFAULTS["collection"], DATE)
+    by_shared = {it["title"]: it for it in res_shared["items"]}
+    assert "CVE-2026-11111" in by_shared["Item One"]["content"]
+    assert "CVE-2026-30000" in by_shared["Item Two"]["content"]

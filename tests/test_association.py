@@ -1743,6 +1743,18 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
         **advisory,
         "content": "Known vulnerabilities affecting Tails 7.17.1. No fixed release yet.",
     }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Firefox vulnerabilities are fixed in 128.9. If your system runs Tails 7.18, verify packages. Not fixed in Tails 7.19.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Several holes in Tails 7.17.1 are fixed in 7.18.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "These issues are resolved by upgrading to Tails 7.18.",
+    }) == "7.18"
 
     adv_row = pending(store, advisory, LATER)
     assert adv_row["cluster_key"] == "release:tails:7.18"
@@ -1780,29 +1792,39 @@ def test_explicit_gitlab_duplicate_target_refs_and_cross_cluster_routing(context
     tor_41240 = "https://gitlab.torproject.org/tpo/core/tor/-/work_items/41240"
     tor_41244 = "https://gitlab.torproject.org/tpo/core/tor/-/work_items/41244"
     arti_123 = "https://gitlab.torproject.org/tpo/core/arti/-/work_items/123"
+    tpo = "https://gitlab.torproject.org"
 
     assert duplicate_target_refs(item(
         kind="gitlab_issue", upstream_state="closed", url=tor_41244,
         content="Closed as duplicate of #41240.",
-    )) == [("tpo/core/tor", "41240")]
+    )) == [(tpo, "tpo/core/tor", "41240")]
     assert duplicate_target_refs(item(
         kind="gitlab_issue", upstream_state="closed",
         url="https://gitlab.torproject.org/tpo/applications/tor-browser/-/work_items/55",
         content="Duplicate of tor#41240.",
-    )) == [("tpo/core/tor", "41240")]
+    )) == [(tpo, "tpo/core/tor", "41240")]
     assert duplicate_target_refs(item(
         kind="gitlab_issue", upstream_state="closed", url=tor_41244,
         content="Checking.",
         public_comments=[make_note(1, "marked this issue as a duplicate of #41240", url=tor_41244)],
-    )) == [("tpo/core/tor", "41240")]
+    )) == [(tpo, "tpo/core/tor", "41240")]
     assert duplicate_target_refs(item(
         kind="gitlab_issue", upstream_state="closed", url=tor_41244,
         content="This issue was moved to tpo/core/arti#123.",
-    )) == [("tpo/core/arti", "123")]
+    )) == [(tpo, "tpo/core/arti", "123")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        content="The relay moved to #123 in the city.",
+    )) == []
     assert duplicate_target_refs(item(
         kind="gitlab_issue", upstream_state="closed", url=tor_41244,
         content=f"Duplicate of {tor_41240}.",
-    )) == [("tpo/core/tor", "41240")]
+    )) == [(tpo, "tpo/core/tor", "41240")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed",
+        url="https://gitlab.example.org/grp/proj/-/issues/10",
+        content="Closed as duplicate of #20.",
+    )) == [("https://gitlab.example.org", "grp/proj", "20")]
 
     # Seed a story with a different cluster key that cites tpo/core/tor/-/issues/41240 in sources.
     canon_story = seed_source_story(
@@ -1878,14 +1900,120 @@ def test_explicit_gitlab_duplicate_target_refs_and_cross_cluster_routing(context
     moved_match, moved_how = candidate.associate(store.db, moved_row)
     assert moved_match is not None and moved_match["id"] == arti_story["id"] and moved_how == "duplicate_ref"
 
+    # Guard malformed story fields, retracted targets, origin isolation, leaf context isolation, combined uniqueness, and RELATED_LIMIT.
+    retracted_story = seed_source_story(
+        store,
+        item(
+            kind="gitlab_issue",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41299",
+            labels=["Security"],
+            title="Retracted issue 41299",
+            content="Retracted report.",
+        ),
+    )
+    editorial_act(editorial.retract, store, retracted_story["id"], reason="Withdrawn")
+    with store.db:
+        store.db.execute(
+            "INSERT INTO stories(id,cluster_key,payload,published_at,updated_at) VALUES(?,?,?,?,?)",
+            (
+                "malformedstory000000000001",
+                "custom:malformed",
+                json.dumps({"id": "malformedstory000000000001", "title": "Malformed", "summary": "S", "sources": "not-a-list", "updates": "bad"}),
+                DATE,
+                DATE,
+            ),
+        )
+    citing_live = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            url="https://example.org/citing-41299",
+            title="Follow-up citing tor#41299",
+            content="Mentions tor#41299 in summary.",
+        ),
+        draft=analysis(
+            title="Follow-up citing tor#41299",
+            summary="Mentions tor#41299 in summary.",
+            evidence=["Mentions tor#41299 in summary."],
+        ),
+    )
+    dup_retracted_probe = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        labels=["Security"],
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41300",
+        title="Duplicate of #41299",
+        content="Closed as duplicate of #41299.",
+    )
+    assert [s["id"] for s in candidate._stories_for_duplicate_targets(store.db, [(tpo, "tpo/core/tor", "41299")])] == [citing_live["id"]]
+
+    # Leaf shorthand in a different GitLab project with the same leaf name must not cross-match tpo/core/tor, and origin must match.
+    other_origin_story = seed_source_story(
+        store,
+        item(
+            kind="gitlab_issue",
+            url="https://gitlab.example.org/custom/tor/-/issues/5100",
+            labels=["Security"],
+            title="Custom origin issue citing tor#5100",
+            content="References tor#5100 on custom origin.",
+        ),
+        draft=analysis(
+            title="Custom origin issue citing tor#5100",
+            summary="References tor#5100 on custom origin.",
+            evidence=["References tor#5100 on custom origin."],
+        ),
+    )
+    assert candidate._stories_for_duplicate_targets(store.db, [(tpo, "tpo/core/tor", "5100")]) == []
+    assert [s["id"] for s in candidate._stories_for_duplicate_targets(store.db, [("https://gitlab.example.org", "custom/tor", "5100")])] == [other_origin_story["id"]]
+
+    # Combined uniqueness across dup_targets + dup_refs: two distinct stories -> unassociated.
+    mr_other = seed_source_story(
+        store,
+        item(
+            kind="gitlab_mr",
+            upstream_state="merged",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/merge_requests/9100",
+            title="Unrelated MR",
+            content="Unrelated change.",
+        ),
+    )
+    split_dup = pending(
+        store,
+        item(
+            kind="gitlab_issue",
+            upstream_state="closed",
+            labels=["Security"],
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41249",
+            title="Split dup",
+            content="Closed as duplicate of #41240 and !9100.",
+        ),
+        LATER,
+    )
+    assert mr_other["id"] != canon_story["id"]
+    assert candidate.associate(store.db, split_dup) == (None, None)
+
+    # Outer loop stops cleanly at RELATED_LIMIT.
+    many_refs_item = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        url=tor_41244,
+        content="Closed as duplicate of " + ", ".join(f"https://gitlab.torproject.org/tpo/core/tor/-/work_items/{45000 + i}" for i in range(12)),
+    )
+    for i in range(12):
+        seed_source_story(
+            store,
+            item(kind="gitlab_issue", url=f"https://gitlab.torproject.org/tpo/core/tor/-/work_items/{45000 + i}", title=f"Story {i}", content=f"Body {i}"),
+        )
+    assert len(candidate.related(store.db, {"id": many_refs_item["id"], "cluster_key": "url:many"}, many_refs_item)) == candidate.RELATED_LIMIT
+
 
 def test_proposal_ids_related_surfacing_and_cross_product_overlap(context):
     """Extract `Proposal NNN` / `Prop#NNN` without version false positives and link matching stories."""
     cfg, store = context
     assert proposal_ids(item(
         title="Proposal 372: Remove extra-info descriptors",
-        content="Discusses prop#372 and Proposal 1000, while ignoring Tor 0.4.9.17 and Proposal 372.1 and Prop#099.",
-    )) == ["372", "1000"]
+        content="Discusses prop#372, Prop 500, and Proposal #1000, while ignoring Tor 0.4.9.17, Proposal 372.1, Prop#099, and Prop500.",
+    )) == ["372", "500", "1000"]
 
     spec_story = seed_source_story(
         store,

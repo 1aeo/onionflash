@@ -517,7 +517,7 @@ def cve_ids(item: dict) -> list[str]:
     return list(dict.fromkeys(m.upper() for m in CVE_RE.findall("\n".join((title, body, *comments)))))
 
 
-PROPOSAL_RE = re.compile(r"\b(?:proposal\s+#?|prop(?:#|\s*))([1-9]\d{2,3})\b(?!\.\d)", re.I)
+PROPOSAL_RE = re.compile(r"\b(?:proposal\s+#?|prop(?:#|\s+))([1-9]\d{2,3})\b(?!\.\d)", re.I)
 
 
 def proposal_ids(item: dict) -> list[str]:
@@ -661,7 +661,7 @@ _NOT_DUP_RE = re.compile(
 _DUP_PHRASES = (
     r"closed\s+as\s+(?:a\s+)?duplicate(?:\s+of)?|"
     r"marked\s+(?:this\s+issue\s+)?as\s+(?:a\s+)?duplicate(?:\s+of)?|"
-    r"(?:this\s+issue\s+was\s+)?moved\s+to|"
+    r"(?:this\s+)?(?:issue|ticket|bug|report)\s+(?:(?:was|has\s+been|is)\s+)?moved\s+to|"
     r"dup(?:licate)?\s+of|dup\s*:|duplicates?"
 )
 _DUPLICATE_ISSUE_SPAN_RE = re.compile(
@@ -706,6 +706,16 @@ _TAILS_FIXED_GENERIC_PATTERNS = (
     re.compile(r"\bupgrade\s+to\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I),
 )
 _TAILS_MENTION_VER_RE = re.compile(r"\btails\s+v?(\d+\.\d+(?:\.\d+)?)\b", re.I)
+_TAILS_CLAUSE_SPLIT_RE = re.compile(r"[\n;!?]+|\.(?:\s+|$)")
+_TAILS_FIX_CUE_RE = re.compile(
+    r"\b(?:fix(?:e[ds]|ing)?|resolv(?:e[ds]|ing)|address(?:e[ds]|ing)|patch(?:e[ds]|ing)|"
+    r"correct(?:e[ds]|ing)|upgrad(?:e[ds]?|ing)|updat(?:e[ds]?|ing)|released|is\s+(?:now\s+)?available|is\s+out)\b",
+    re.I,
+)
+_TAILS_NEGATED_FIX_RE = re.compile(
+    r"\b(?:not\s+(?:yet\s+)?(?:fixed|resolved|addressed|patched|corrected)|no\s+fix|unpatched|unaffected)\b",
+    re.I,
+)
 _DIRAUTH_SECURITY_OR_DOS_RE = re.compile(
     r"\b(?:vulnerabilit\w*|exploit\w*|compromis\w*|hack(?:ed|ing)?|breach\w*|tamper\w*|deanonymiz\w*|"
     r"ddos|dos|denial[- ]of[- ]service|flood(?:ing|ed|s)?|attack(?:ed|ing|s|ers?)?|"
@@ -743,8 +753,8 @@ _SUBJECT_NOISE_RE = re.compile(r"^(?:\[[^\]]+\]|fwd?\s*:|\(fwd\))\s*", re.I)
 _SUBJECT_REPLY_RE = re.compile(r"^(?:re|aw|sv)(?:\[\d+\])?\s*[:.]\s*", re.I)
 
 
-def duplicate_target_refs(item: dict) -> list[tuple[str, str]]:
-    """Extract canonical `(project, iid)` targets from GitLab duplicate or moved-issue notices."""
+def duplicate_target_refs(item: dict) -> list[tuple[str, str, str]]:
+    """Extract canonical `(origin, project, iid)` targets from GitLab duplicate or moved-issue notices."""
     if not isinstance(item, dict) or item.get("kind") not in {"gitlab_issue", None}:
         return []
     if item.get("upstream_state") == "opened":
@@ -762,31 +772,33 @@ def duplicate_target_refs(item: dict) -> list[tuple[str, str]]:
     )
     own_url_match = _GITLAB_URL_REF.match(own_url.rstrip("/").split("#", 1)[0].split("?", 1)[0])
     own_target = (
-        (own_url_match.group(2).lower(), own_url_match.group(4))
+        (own_url_match.group(1).lower(), own_url_match.group(2).lower(), own_url_match.group(4))
         if own_url_match and own_url_match.group(3).lower() in {"issues", "work_items"}
         else None
     )
 
-    def _resolve(token: str) -> tuple[str, str] | None:
+    def _resolve(token: str) -> tuple[str, str, str] | None:
         if token.lower().startswith("https://"):
             match = _GITLAB_URL_REF.match(token.rstrip(".,;:!?)>]").split("#", 1)[0].split("?", 1)[0])
             if not match:
                 return None
             ref_origin, project, kind_seg, number = match.groups()
-            if ref_origin.lower() not in {"https://gitlab.torproject.org", origin}:
+            ref_origin_l = ref_origin.lower()
+            if ref_origin_l not in {"https://gitlab.torproject.org", origin}:
                 return None
             if kind_seg.lower() not in {"issues", "work_items"}:
                 return None
             proj_lower = project.lower()
             if any(p in {".", ".."} for p in proj_lower.split("/")):
                 return None
-            if not safe_canonical_url(f"{ref_origin.lower()}/{proj_lower}/-/work_items/{number}"):
+            if not safe_canonical_url(f"{ref_origin_l}/{proj_lower}/-/work_items/{number}"):
                 return None
-            return proj_lower, number
+            return ref_origin_l, proj_lower, number
         short_match = _DUP_SHORT_PARSE_RE.match(token)
         if not short_match:
             return None
         raw_proj, number = short_match.groups()
+        target_origin = origin
         if raw_proj is None:
             project = own_project or ""
         elif "/" in raw_proj:
@@ -795,11 +807,16 @@ def duplicate_target_refs(item: dict) -> list[tuple[str, str]]:
             alias = raw_proj.lower()
             if own_project and own_project.rsplit("/", 1)[-1] == alias:
                 project = own_project
+            elif alias in _SHORT_GITLAB_PROJECTS:
+                target_origin = "https://gitlab.torproject.org"
+                project = _SHORT_GITLAB_PROJECTS[alias]
             else:
-                project = _SHORT_GITLAB_PROJECTS.get(alias, "")
+                project = ""
         if not project or any(p in {".", ".."} for p in project.split("/")):
             return None
-        return project, number
+        if not safe_canonical_url(f"{target_origin}/{project}/-/work_items/{number}"):
+            return None
+        return target_origin, project, number
 
     matches = list(_DUPLICATE_TARGET_SPAN_RE.finditer(full_text))
     if matches:
@@ -838,26 +855,35 @@ def tails_advisory_target_version(item: dict) -> str | None:
         return None
     body = next((item[k] for k in ("source_content", "content") if isinstance(item.get(k), str)), "")
     combined = f"{title}\n{body}"
-    for pat in _TAILS_FIXED_EXPLICIT_PATTERNS:
-        if (m := pat.search(combined)) and _VERSION.fullmatch(m.group(1)):
-            return m.group(1)
+    clauses = [c.strip() for c in _TAILS_CLAUSE_SPLIT_RE.split(combined) if c.strip()]
+    for clause in clauses:
+        if _TAILS_NEGATED_FIX_RE.search(clause):
+            continue
+        for pat in _TAILS_FIXED_EXPLICIT_PATTERNS:
+            if (m := pat.search(clause)) and _VERSION.fullmatch(m.group(1)):
+                return m.group(1)
     vuln_versions = {
         v
         for m in _TAILS_VULN_VER_RE.finditer(f"{url_path}\n{combined}")
         if (v := m.group(1) or m.group(2))
     }
-    for pat in _TAILS_FIXED_GENERIC_PATTERNS:
-        for m in pat.finditer(combined):
+    for clause in clauses:
+        if _TAILS_NEGATED_FIX_RE.search(clause) or not re.search(r"\btails\b", clause, re.I):
+            continue
+        for pat in _TAILS_FIXED_GENERIC_PATTERNS:
+            for m in pat.finditer(clause):
+                ver = m.group(1)
+                if ver not in vuln_versions and _VERSION.fullmatch(ver):
+                    prefix = clause[max(0, m.start() - 40) : m.start()].lower()
+                    if not any(re.search(rf"\b{p}\b", prefix) for p in _PRODUCT_NAMES.values()):
+                        return ver
+    for clause in clauses:
+        if _TAILS_NEGATED_FIX_RE.search(clause) or not _TAILS_FIX_CUE_RE.search(clause):
+            continue
+        for m in _TAILS_MENTION_VER_RE.finditer(clause):
             ver = m.group(1)
             if ver not in vuln_versions and _VERSION.fullmatch(ver):
-                # Avoid attributing another product's version ("Tor Browser ... fixed in 15.0.9").
-                prefix = combined[max(0, m.start() - 40) : m.start()].lower()
-                if not any(re.search(rf"\b{p}\b", prefix) for p in _PRODUCT_NAMES.values()):
-                    return ver
-    for m in _TAILS_MENTION_VER_RE.finditer(combined):
-        ver = m.group(1)
-        if ver not in vuln_versions and _VERSION.fullmatch(ver):
-            return ver
+                return ver
     return None
 
 
