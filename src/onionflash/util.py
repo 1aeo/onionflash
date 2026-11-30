@@ -908,7 +908,7 @@ def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
         )
     if any(m_self.group(1) == match.group(1) for m_self in _TAILS_OTHER_VER_NEG_RE.finditer(raw_after)):
         return True
-    ver_pat = re.compile(rf"\btails\s+v?{re.escape(match.group(1))}\b", re.I)
+    ver_pat = re.compile(rf"\btails\s+v?{re.escape(match.group(1))}(?!\.\d)\b", re.I)
     if any(
         ver_pat.search(part) and _TAILS_NEGATED_FIX_RE.search(part)
         for part in re.split(r"\band\b", raw_after, flags=re.I)
