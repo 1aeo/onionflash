@@ -1791,6 +1791,22 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
         **advisory,
         "content": "Tails 7.17.1 includes Tor Browser, which is fixed in 15.0.8.",
     }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 does not fix these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 did not fix or address these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes these vulnerabilities.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes an issue not fixed in 7.17.1.",
+    }) == "7.18"
 
     adv_row = pending(store, advisory, LATER)
     assert adv_row["cluster_key"] == "release:tails:7.18"
@@ -2457,6 +2473,41 @@ def test_prerelease_rc_supersession_related_coverage(store):
             "sources": [{"url": "https://github.com/guardianproject/orbot/releases/tag/17.9.9-RC-3"}],
         },
     ) == ({"orbot"}, (17, 9, 9), "17.9.9", ((1, "rc"), (0, 3)))
+    assert candidate._story_prerelease_info(
+        "prerelease:github:guardianproject/orbot:17.9.9",
+        {
+            "title": "Orbot 17.9.9 RC 1 tagged",
+            "products": ["orbot"],
+            "sources": [
+                {"url": "https://github.com/guardianproject/orbot/releases/tag/17.9.9-RC-1"},
+                {"url": "https://github.com/guardianproject/orbot/releases/tag/17.9.9-RC-3"},
+            ],
+        },
+    ) == ({"orbot"}, (17, 9, 9), "17.9.9", ((1, "rc"), (0, 3)))
+    rc1_updated_to_rc3 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="orbot",
+            url="https://github.com/guardianproject/orbot-desktop/releases/tag/17.9.9-RC-3",
+            title="Orbot 17.9.9 RC 1 tagged",
+            content="Updated with RC 3 build.",
+            published_at="2026-11-06T12:00:00Z",
+            updated_at="2026-11-06T12:00:00Z",
+        ),
+        draft=analysis(
+            title="Orbot 17.9.9 RC 1 tagged",
+            summary="Orbot 17.9.9 RC 1 updated with RC 3.",
+            category="release",
+            tags=["release"],
+            confidence="reported",
+            state="tagged",
+            products=["orbot"],
+            evidence=["Updated with 17.9.9 RC 3."],
+        ),
+        at="2026-11-06T12:00:00Z",
+    )
     ambiguous_same_base = seed_source_story(
         store,
         item(
@@ -2483,5 +2534,6 @@ def test_prerelease_rc_supersession_related_coverage(store):
     )
     rc2_related_ids = [sid for sid, _ in candidate.related(store.db, rc2_row, rc2_1799)]
     assert ambiguous_same_base["id"] not in rc2_related_ids
+    assert rc1_updated_to_rc3["id"] not in rc2_related_ids
     assert rc_1799["id"] in rc2_related_ids and rc_1798["id"] in rc2_related_ids
     assert rc3_1799["id"] not in rc2_related_ids

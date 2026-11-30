@@ -726,7 +726,14 @@ _TAILS_RELATIVE_SUBCLAUSE_RE = re.compile(
     re.I,
 )
 _TAILS_NEGATED_FIX_RE = re.compile(
-    r"\b(?:not\s+(?:yet\s+)?(?:fixed|resolved|addressed|patched|corrected)|no\s+fix|unpatched|unaffected)\b",
+    r"\b(?:not\s+(?:yet\s+)?(?:fixed|resolved|addressed|patched|corrected)|"
+    r"(?:does|did|will|would|could|should|can|has|have|is|are|was|were)\s+not\s+(?:yet\s+)?"
+    r"(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*|(?:include|contain|ship|have|provide)\s+(?:a\s+|any\s+)?fix\w*)|"
+    r"(?:doesn't|didn't|won't|wouldn't|couldn't|shouldn't|can't|cannot|hasn't|haven't|isn't|aren't|wasn't|weren't)\s+(?:yet\s+)?"
+    r"(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*|(?:include|contain|ship|have|provide)\s+(?:a\s+|any\s+)?fix\w*)|"
+    r"fails?\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
+    r"failed\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
+    r"no\s+fix|never\s+(?:fixed|resolved|addressed|patched|corrected)|unpatched|unaffected)\b",
     re.I,
 )
 _DIRAUTH_SECURITY_OR_DOS_RE = re.compile(
@@ -858,6 +865,10 @@ _TAILS_NEW_FIX_STMT_RE = re.compile(
     r"\band\s+(?:(?:are|were|is|was)\s+)?(?:fixed|resolved|addressed|patched|corrected|upgrad(?:e[ds]?|ing))\b",
     re.I,
 )
+_TAILS_POST_BOUNDARY_RE = re.compile(
+    r"\band\b|\b(?:that|which|fixes|resolves|addresses|patches|corrects)\b|\b\d+\.\d+(?:\.\d+)?\b",
+    re.I,
+)
 
 
 def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
@@ -867,7 +878,10 @@ def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
     for prev in _TAILS_NEW_FIX_STMT_RE.finditer(segment):
         if prev.start() <= match.start():
             last_end = prev.start() + 3
-    return bool(_TAILS_NEGATED_FIX_RE.search(segment[last_end:]))
+    if _TAILS_NEGATED_FIX_RE.search(segment[last_end:]):
+        return True
+    tail = _TAILS_POST_BOUNDARY_RE.split(subclause[match.end() :], maxsplit=1)[0]
+    return bool(_TAILS_NEGATED_FIX_RE.search(tail))
 
 
 def _last_mentioned_product(text: str) -> str | None:

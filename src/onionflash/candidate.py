@@ -1152,15 +1152,23 @@ def _story_prerelease_info(
                     orders.append(ord_key)
         return max(orders) if orders else ()
 
+    def _latest_pre_order(base_ver: str) -> tuple[tuple[int, object], ...]:
+        orders = [
+            ord_key
+            for ord_key in (_prerelease_order_key(title, base_ver=base_ver), _src_pre_order(base_ver))
+            if ord_key
+        ]
+        return max(orders) if orders else ()
+
     if isinstance(scluster, str) and scluster.startswith("prerelease:"):
         base_ver = scluster.rsplit(":", 1)[-1]
         if nums := _parse_version_nums(base_ver):
-            return prods, nums, base_ver, _prerelease_order_key(title, base_ver=base_ver) or _src_pre_order(base_ver)
+            return prods, nums, base_ver, _latest_pre_order(base_ver)
     if is_prerelease_version(title):
         if match := _GITHUB_BASE_VERSION_RE.search(title):
             base_ver = match.group(1)
             if nums := _parse_version_nums(base_ver):
-                return prods, nums, base_ver, _prerelease_order_key(title, base_ver=base_ver) or _src_pre_order(base_ver)
+                return prods, nums, base_ver, _latest_pre_order(base_ver)
     for src in sources:
         if not isinstance(src, dict):
             continue
