@@ -28,7 +28,7 @@ from .llm import CompletionDeferred
 from .publication import build
 from .review import Reviewer, ReviewLimitReached
 from .review_gate import process_item, status as review_status
-from .store import Store, source_due
+from .store import Store, reconcile_story_states, source_due
 from .transport import HttpClient
 from .util import after, digest, now_iso
 
@@ -1007,6 +1007,7 @@ def run(config: dict, store: Store) -> dict:
                         )
                         if hit_budget:
                             break
+                reconcile_story_states(store.db, observed)
                 refresh_calls = 0
                 if (
                     not report["budget_reached"]

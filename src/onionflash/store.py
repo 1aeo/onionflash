@@ -294,6 +294,314 @@ def story_refresh_hash(payload: dict) -> str:
     return digest({"updates": payload.get("updates") or [], "sources": payload.get("sources") or []})
 
 
+_NON_FIX_CLOSURE_LABELS = frozenset({
+    "wontfix", "won't fix", "not a bug", "invalid", "duplicate", "not affected", "unlikely exposure",
+})
+_STRONG_NON_FIX_CLOSURE_RE = re.compile(
+    r"(?:"
+    r"\bunlikely\s+exposure\b"
+    r"|\bwon['’]?t\s+fix\b|\bwontfix\b"
+    r"|\bnot\s+a\s+bug\b"
+    r"|\b(?:closed|marked|resolved|rejected)\s+as\s+invalid\b"
+    r"|\binvalid\s+(?:report|issue|ticket|bug)\b|\b(?:report|issue|ticket)\s+is\s+invalid\b"
+    r"|\bduplicate\s+of\b"
+    r"|\bno\s+evidence\b[^.!?\n]{0,120}\bexploitable\b"
+    r"|\bno\s+fix\s+(?:is\s+)?(?:needed|required)\b"
+    r"|\bnothing\s+to\s+fix\b"
+    r")",
+    re.IGNORECASE,
+)
+_FALSE_POSITIVE_RE = re.compile(r"\bfalse\s+positive\b", re.IGNORECASE)
+_FALSE_POSITIVE_NEG_RE = re.compile(
+    r"(?:\b(?:not|no|never|neither|nor|without)\b|n['’]t)\s*(?:[a-z]+\s+){0,3}$",
+    re.IGNORECASE,
+)
+_NON_FIX_CLOSURE_RE = re.compile(
+    r"(?:"
+    r"\b(?:not\s+affected|unaffected|not\s+vulnerable)\b"
+    r"|" + _STRONG_NON_FIX_CLOSURE_RE.pattern + r")",
+    re.IGNORECASE,
+)
+_CONFIRMED_FIX_RE = re.compile(
+    r"(?:"
+    r"\bfixed\s+(?:in|upstream|by\s+(?:commit|mr|merge\s+request|patch|pr|!)|with\s+(?:commit|mr|merge\s+request|patch))\b"
+    r"|\b(?:fixed|resolved|closed)\s+(?:by|in|via)\s+(?:https://\S+/-/merge_requests/\d+|!\d+|[0-9a-f]{7,40}\b)"
+    r"|\b(?:https://\S+/-/merge_requests/\d+|fix\s+(?:mr|merge\s+request|patch))\s+(?:was|has\s+been)?\s*merged\b"
+    r"|\bmerged\s+(?:the\s+)?fix\b"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATED_OR_PROSPECTIVE_FIX_RE = re.compile(
+    r"(?:\b(?:not|no|never|neither|nor|without|unless|if|whether|pending|unmerged|"
+    r"will|would|should|could|may|might|expected|planned|scheduled|proposed)\b"
+    r"|\bneeds?\s+to\b|\bto\s+(?:[a-z]+\s+){0,2}be\b|n['’]t)\s*(?:[a-z]+\s+){0,4}$",
+    re.IGNORECASE,
+)
+_MATCH_NEGATION_RE = re.compile(r"\b(?:not|no|never|unmerged)\b|n['’]t\b", re.IGNORECASE)
+_RELEASE_PROSE_RE = re.compile(r"\b(?:released|shipped)\b", re.IGNORECASE)
+_FIX_EXCLUDED_RELEASE_RE = re.compile(
+    r"(?:"
+    r"\bwithout\s+(?:a\s+|any\s+|this\s+|the\s+)?fix(?:ing|es)?\b"
+    r"|\bno\s+fix\b"
+    r"|\bnot\s+(?:a\s+)?fix(?:ed|ing)?\b"
+    r"|\b(?:does\s+not|did\s+not|doesn['’]t|didn['’]t)\s+(?:include|contain|ship|have)\s+(?:a\s+|the\s+)?fix\b"
+    r"|\b(?:excludes?|excluded|omits?|omitted|lacks?)\s+(?:a\s+|the\s+)?fix\b"
+    r"|\bnot\s+a\s+bug\b"
+    r")",
+    re.IGNORECASE,
+)
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?](?=\s|$)|\n")
+
+
+def _sentence_span(text: str, pos: int) -> tuple[int, int]:
+    start = 0
+    for sep in _SENTENCE_BOUNDARY_RE.finditer(text, 0, pos):
+        start = sep.end()
+    end_match = _SENTENCE_BOUNDARY_RE.search(text, pos)
+    end = end_match.start() if end_match is not None else len(text)
+    return start, end
+
+
+def _has_asserted_match(
+    pattern: re.Pattern[str],
+    text: str,
+    *,
+    sentence_reject: re.Pattern[str] | None = None,
+) -> bool:
+    for match in pattern.finditer(text):
+        if _MATCH_NEGATION_RE.search(match.group(0)):
+            continue
+        start = match.start()
+        sent_start, sent_end = _sentence_span(text, start)
+        clause_start = max(sent_start, *(text.rfind(sep, sent_start, start) + 1 for sep in (";",)))
+        window = text[max(clause_start, start - 60) : start]
+        if _NEGATED_OR_PROSPECTIVE_FIX_RE.search(window):
+            continue
+        if sentence_reject is not None:
+            sentence = text[sent_start:sent_end]
+            if sentence_reject.search(sentence):
+                continue
+        return True
+    return False
+
+
+def _has_confirmed_fix(text: str) -> bool:
+    return _has_asserted_match(_CONFIRMED_FIX_RE, text)
+
+
+def _has_release_evidence(text: str) -> bool:
+    return _has_asserted_match(_RELEASE_PROSE_RE, text, sentence_reject=_FIX_EXCLUDED_RELEASE_RE)
+
+
+def _unquoted_closure_text(text: object) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(">"))
+
+
+def _has_non_fix_closure_label(labels: object) -> bool:
+    if not isinstance(labels, list):
+        return False
+    for raw in labels:
+        if not isinstance(raw, str):
+            continue
+        folded = raw.strip().lower()
+        tail = folded.split("::")[-1].strip()
+        if folded in _NON_FIX_CLOSURE_LABELS or tail in _NON_FIX_CLOSURE_LABELS:
+            return True
+    return False
+
+
+def _has_affirmative_false_positive(text: str) -> bool:
+    for match in _FALSE_POSITIVE_RE.finditer(text):
+        start = match.start()
+        clause_start = max((text.rfind(sep, 0, start) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
+        window = text[max(clause_start, start - 40) : start]
+        if not _FALSE_POSITIVE_NEG_RE.search(window):
+            return True
+    return False
+
+
+def _has_strong_non_fix_closure(text: str) -> bool:
+    return bool(_STRONG_NON_FIX_CLOSURE_RE.search(text)) or _has_affirmative_false_positive(text)
+
+
+def _has_non_fix_closure(text: str) -> bool:
+    return bool(_NON_FIX_CLOSURE_RE.search(text)) or _has_affirmative_false_positive(text)
+
+
+def _collect_reconcile_texts(payload: dict, gitlab_items: list[dict]) -> tuple[str, bool]:
+    raw_updates = payload.get("updates")
+    updates_list = raw_updates if isinstance(raw_updates, list) else ()
+    texts = [
+        payload.get("title"),
+        payload.get("summary"),
+        payload.get("why_it_matters"),
+        *(
+            upd.get("text")
+            for upd in updates_list
+            if isinstance(upd, dict)
+        ),
+    ]
+    has_non_fix_label = False
+    for p in gitlab_items:
+        has_non_fix_label = has_non_fix_label or _has_non_fix_closure_label(p.get("labels"))
+        texts.append(p.get("title"))
+        texts.append(_unquoted_closure_text(p.get("source_content", p.get("content"))))
+        raw_comments = p.get("public_comments")
+        for note in (raw_comments if isinstance(raw_comments, list) else ()):
+            if isinstance(note, dict):
+                texts.append(_unquoted_closure_text(note.get("body")))
+    return "\n".join(t for t in texts if isinstance(t, str) and t), has_non_fix_label
+
+
+def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
+    """Return the deterministic reconciled state for `payload`, or None when unchanged."""
+    old_state = payload.get("state")
+    if not isinstance(old_state, str) or old_state not in {"developing", "fixed"}:
+        return None
+    linked_payloads: list[tuple[str, dict]] = []
+    for item_row in linked_rows:
+        item_payload = saved_object(item_row["payload_blob"])
+        if item_payload is None:
+            return None
+        linked_payloads.append((item_row["status"], item_payload))
+
+    if old_state == "fixed":
+        prose = "\n".join(
+            part for part in (payload.get("title"), payload.get("summary")) if isinstance(part, str) and part
+        )
+        if not _has_non_fix_closure(prose):
+            return None
+        gitlab_items = [
+            p for _, p in linked_payloads
+            if isinstance(p.get("kind"), str) and p.get("kind") in {"gitlab_issue", "gitlab_mr"}
+        ]
+        fix_evidence, _ = _collect_reconcile_texts(payload, gitlab_items)
+        has_merged_or_release_item = any(
+            (p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged") or p.get("kind") == "tag"
+            for _, p in linked_payloads
+        )
+        if has_merged_or_release_item or _has_confirmed_fix(fix_evidence) or _has_release_evidence(fix_evidence):
+            return None
+        return "resolved"
+
+    # old_state == "developing"
+    if not linked_payloads or any(not isinstance(st, str) or st not in {"published", "ignored"} for st, _ in linked_payloads):
+        return None
+    for _, p in linked_payloads:
+        if not isinstance(p.get("kind"), str):
+            return None
+    gitlab_items = [p for _, p in linked_payloads if p.get("kind") in {"gitlab_issue", "gitlab_mr"}]
+    if not gitlab_items or any(
+        not isinstance(p.get("upstream_state"), str) or p.get("upstream_state") not in {"closed", "merged"}
+        for p in gitlab_items
+    ):
+        return None
+    if any(p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged" for p in gitlab_items):
+        return "merged"
+
+    combined, has_non_fix_label = _collect_reconcile_texts(payload, gitlab_items)
+    if has_non_fix_label or _has_strong_non_fix_closure(combined):
+        return "resolved"
+    if _has_confirmed_fix(combined):
+        return "fixed"
+    if _has_non_fix_closure(combined):
+        return "resolved"
+    return "resolved"
+
+
+def reconcile_story_states(db, observed: str, *, _complete=None) -> dict:
+    """Deterministically reconcile stale `developing` and misclassified `fixed` story states."""
+    del _complete
+    stamp = timestamp(observed)
+    candidates = db.execute(
+        """SELECT s.id, s.cluster_key,
+                  CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload_blob
+           FROM stories s
+           LEFT JOIN editorial_controls e ON e.story_id=s.id
+           WHERE COALESCE(e.retracted, 0) != 1
+             AND COALESCE(e.locked, 0) != 1
+             AND NOT EXISTS (
+                 SELECT 1 FROM story_aliases a
+                 WHERE a.story_id=s.id OR a.cluster_key=s.cluster_key
+             )
+           ORDER BY s.updated_at DESC, s.id"""
+    ).fetchall()
+    checked = 0
+    planned: list[tuple[str, str, str]] = []
+    for row in candidates:
+        if editorial.retired(db, story_id=row["id"], cluster_key=row["cluster_key"]) is not None:
+            continue
+        if editorial.is_locked(db, row["id"]):
+            continue
+        payload = saved_object(row["payload_blob"])
+        if payload is None or payload.get("origin") == "network-health":
+            continue
+        state = payload.get("state")
+        if not isinstance(state, str) or state not in {"developing", "fixed"}:
+            continue
+        checked += 1
+        linked_rows = db.execute(
+            """SELECT status,
+                      CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload_blob
+               FROM items WHERE story_id=?""",
+            (row["id"],),
+        ).fetchall()
+        target_state = _reconcile_target_state(payload, linked_rows)
+        if target_state is not None and target_state != payload.get("state"):
+            planned.append((row["id"], payload["state"], target_state))
+
+    transitions: list[dict] = []
+    if not planned:
+        return {"checked": checked, "updated": 0, "transitions": transitions}
+
+    has_render_queue = bool(
+        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='public_render_queue'").fetchone()
+    )
+    with immediate_transaction(db, "Story state reconciliation requires a fresh transaction"):
+        for story_id, old_state, new_state in planned:
+            story_row = db.execute(
+                """SELECT id, cluster_key,
+                          CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload_blob
+                   FROM stories WHERE id=?""",
+                (story_id,),
+            ).fetchone()
+            if story_row is None:
+                continue
+            if editorial.retired(db, story_id=story_id, cluster_key=story_row["cluster_key"]) is not None:
+                continue
+            ctrl = db.execute("SELECT locked,retracted FROM editorial_controls WHERE story_id=?", (story_id,)).fetchone()
+            if (ctrl is not None and (ctrl["locked"] == 1 or ctrl["retracted"] == 1)) or editorial.is_locked(db, story_id):
+                continue
+            current_payload = saved_object(story_row["payload_blob"])
+            if current_payload is None or current_payload.get("state") != old_state:
+                continue
+            updated_payload = copy.deepcopy(current_payload)
+            updated_payload["state"] = new_state
+            db.execute(
+                "UPDATE stories SET payload=? WHERE id=?",
+                (json.dumps(updated_payload, ensure_ascii=False, allow_nan=False), story_id),
+            )
+            if has_render_queue:
+                editorial._enqueue_render(db, story_id)
+            decisions.record_subject(
+                db,
+                f"reconcile:{story_id}:{old_state}:{new_state}",
+                "reconciled.state",
+                stamp,
+                story_id=story_id,
+                once=False,
+                title=updated_payload.get("title"),
+                from_state=old_state,
+                to_state=new_state,
+            )
+            transitions.append({"story_id": story_id, "from_state": old_state, "to_state": new_state})
+        if transitions:
+            set_meta(db, publication_build_pending="1")
+    return {"checked": checked, "updated": len(transitions), "transitions": transitions}
+
+
 _REFRESH_SETTLED_HEADLINE_RE = re.compile(r"\b(?:fixed|resolved|merged|released)\b", re.IGNORECASE)
 _REFRESH_OPEN_HEADLINE_RE = re.compile(
     r"(?:"
