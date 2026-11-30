@@ -1833,8 +1833,16 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
     }) is None
     assert tails_advisory_target_version({
         **advisory,
+        "content": "Tails 7.18 includes security fixes that are unrelated to this vulnerability.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
         "content": "Tails 7.18 fixes other bugs unrelated to this vulnerability.",
     }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes this vulnerability alongside unrelated bugs.",
+    }) == "7.18"
 
     adv_row = pending(store, advisory, LATER)
     assert adv_row["cluster_key"] == "release:tails:7.18"

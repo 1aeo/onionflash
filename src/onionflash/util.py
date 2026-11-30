@@ -732,14 +732,16 @@ _TAILS_FIX_OBJ = (
 )
 _TAILS_NEGATED_FIX_RE = re.compile(
     rf"\b(?:not\s+(?:yet\s+)?(?:fixed|resolved|addressed|patched|corrected)|"
-    rf"(?:does|did|will|would|could|should|can|has|have|is|are|was|were)\s+not\s+(?:yet\s+)?"
+    rf"(?:do|does|did|will|would|could|should|can|has|have|is|are|was|were)\s+not\s+(?:yet\s+)?"
     rf"(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*|(?:include|contain|ship|have|provide)\s+{_TAILS_FIX_OBJ})|"
-    rf"(?:doesn't|didn't|won't|wouldn't|couldn't|shouldn't|can't|cannot|hasn't|haven't|isn't|aren't|wasn't|weren't)\s+(?:yet\s+)?"
+    rf"(?:don't|doesn't|didn't|won't|wouldn't|couldn't|shouldn't|can't|cannot|hasn't|haven't|isn't|aren't|wasn't|weren't)\s+(?:yet\s+)?"
     rf"(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*|(?:include|contain|ship|have|provide)\s+{_TAILS_FIX_OBJ})|"
     rf"fails?\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
     rf"failed\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
     rf"(?:no|lacks?|without)\s+{_TAILS_FIX_OBJ}|never\s+(?:fixed|resolved|addressed|patched|corrected)|"
-    rf"unpatched|unaffected|unrelated)\b",
+    rf"unpatched|unaffected|"
+    rf"unrelated\s+to\s+(?:(?:this|the|these|that|those|such|a|an)\s+)?(?:(?:unpatched|known|reported|above|security|tor)\s+){{0,2}}"
+    rf"(?:vulnerabilit\w*|issues?|bugs?|flaws?|advisor\w*|cve(?:-\d+-\d+)?|it|this|that))\b",
     re.I,
 )
 _DIRAUTH_SECURITY_OR_DOS_RE = re.compile(
@@ -872,7 +874,7 @@ _TAILS_NEW_FIX_STMT_RE = re.compile(
     re.I,
 )
 _TAILS_POST_BOUNDARY_RE = re.compile(
-    r"\band\b|\b(?:that|which)\b|\b\d+\.\d+(?:\.\d+)?\b",
+    r"\band\b|\b\d+\.\d+(?:\.\d+)?\b",
     re.I,
 )
 _TAILS_AFFIRMATIVE_TAIL_RE = re.compile(
