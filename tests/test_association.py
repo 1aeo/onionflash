@@ -1,5 +1,7 @@
 """Deterministic item-to-story association, coverage background, and same_story routing."""
 
+import json
+
 import pytest
 
 from helpers import (
@@ -12,8 +14,8 @@ from onionflash.analyze import tag_notice
 from onionflash.config import DEFAULTS
 from onionflash.render import prepare_story
 from onionflash.util import (
-    cve_ids, digest, duplicate_issue_refs, gitlab_refs, item_cluster, release_mentions,
-    story_cluster, thread_subject,
+    cve_ids, digest, duplicate_issue_refs, duplicate_target_refs, gitlab_refs, item_cluster,
+    proposal_ids, release_mentions, story_cluster, tails_advisory_target_version, thread_subject,
 )
 
 LIST_BASE = "https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/message/"
@@ -1689,3 +1691,901 @@ def test_dirauth_auth_list_excludes_address_and_key_edits_in_auth_dirs_inc(conte
     assert review_gate._can_route(
         prep_retire["candidate"], prep_retire, verdict("approve", same_story=addr_story["id"]), addr_story["id"],
     ) is False
+
+
+def test_tails_security_advisory_unifies_with_fixed_release_story(context):
+    """Map `tails-security` advisories to the fixed-in Tails release cluster and surface the release story."""
+    cfg, store = context
+    release_item = item(
+        kind="feed",
+        authority="official",
+        product="tails",
+        url="https://tails.net/news/version_7.18/",
+        title="New Release: Tails 7.18",
+        content="Tails 7.18 is now available with updated Tor Browser and security fixes.",
+        published_at=DATE,
+        updated_at=DATE,
+    )
+    release_story = seed_source_story(
+        store,
+        release_item,
+        draft=analysis(
+            title="New Release: Tails 7.18",
+            summary="Tails 7.18 is now available with updated Tor Browser and security fixes.",
+            why_it_matters="",
+            category="release",
+            tags=["release"],
+            confidence="confirmed",
+            state="released",
+            products=["tails"],
+            evidence=[release_item["content"]],
+        ),
+        at=DATE,
+    )
+
+    advisory = item(
+        kind="feed",
+        source_id="tails-security",
+        authority="official",
+        product="tails",
+        url="https://tails.net/security/known_security_vulnerabilities_in_7.17.1/",
+        title="Known security vulnerabilities in 7.17.1",
+        content=(
+            "Several security vulnerabilities affect Tails 7.17.1 and earlier. "
+            "Tor Browser 15.0.8 issues are fixed in Tails 7.18. Upgrade to Tails 7.18."
+        ),
+        published_at=LATER,
+        updated_at=LATER,
+    )
+    assert tails_advisory_target_version(advisory) == "7.18"
+    assert item_cluster(advisory) == "release:tails:7.18" == item_cluster(release_item)
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Known vulnerabilities affecting Tails 7.17.1. No fixed release yet.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Firefox vulnerabilities are fixed in 128.9. If your system runs Tails 7.18, verify packages. Not fixed in Tails 7.19.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Several holes in Tails 7.17.1 are fixed in 7.18.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "These issues are resolved by upgrading to Tails 7.18.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "This vulnerability is not fixed in Tails 7.17.1, but it is fixed in Tails 7.18.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Not fixed in Tails 7.17.1 and fixed in Tails 7.18.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "In Tails 7.17.1, Firefox is fixed in 128.9. We updated the documentation for Tails 7.18.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Not fixed in Tails 7.17.1 and 7.17.2, fixed in Tails 7.18.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 is now available. A fix for these issues is still being investigated.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 released.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Not fixed in Tails 7.17.1 and Tails 7.17.2.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Several holes in Tails 7.17.1, all of which are fixed in 7.18.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.17.1 includes Tor Browser, which is fixed in 15.0.8.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 does not fix these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 does not include fixes for these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 does not include security fixes for these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 lacks fixes for these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 has no fixes for these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 did not fix or address these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes these vulnerabilities.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes an issue not fixed in 7.17.1.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 includes security fixes for vulnerabilities not fixed in 7.17.1.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 includes security fixes unrelated to this unpatched vulnerability.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 includes security fixes that are unrelated to this vulnerability.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes other bugs unrelated to this vulnerability.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes this vulnerability alongside unrelated bugs.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes a vulnerability that was never patched in Tails 7.17.1.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes a vulnerability that Tails 7.18.1 does not fix.",
+    }) == "7.18"
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes a vulnerability never patched in Tails 7.18.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes a vulnerability never patched in Tails 7.17.1 and never patched in Tails 7.18.",
+    }) is None
+
+    adv_row = pending(store, advisory, LATER)
+    assert adv_row["cluster_key"] == "release:tails:7.18"
+    rel = candidate.related(store.db, adv_row, advisory)
+    assert (release_story["id"], "mentions tails 7.18") in rel
+
+    adv_draft = analysis(
+        title="Known security vulnerabilities in Tails 7.17.1 fixed in 7.18",
+        summary="Vulnerabilities in Tails 7.17.1 are fixed in Tails 7.18.",
+        why_it_matters="",
+        category="security",
+        tags=["security"],
+        confidence="confirmed",
+        state="released",
+        products=["tails"],
+        evidence=["Tor Browser 15.0.8 issues are fixed in Tails 7.18."],
+    )
+    prep = store.prepare_candidate(adv_row, adv_draft, LATER)
+    recent_entry = next(e for e in prep["coverage"]["recent"] if e["id"] == release_story["id"])
+    assert recent_entry["related"] == "mentions tails 7.18"
+    assert review_gate._specific_story_overlap(prep["candidate"], recent_entry) is True
+    assert review_gate._can_route(
+        prep["candidate"],
+        prep,
+        verdict("skip", criterion="new_information", same_story=release_story["id"]),
+        release_story["id"],
+    ) is True
+    # Reverse order: if advisory is published first, release_story_key and candidate.related find it for Tails 7.19.
+    assert candidate.release_story_key("", adv_draft) == "release:tails:7.18"
+    adv_719 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            source_id="tails-security",
+            authority="official",
+            product="tails",
+            url="https://tails.net/security/known_security_vulnerabilities_in_7.18.1/",
+            title="Known security vulnerabilities in 7.18.1",
+            content="Fixed in Tails 7.19.",
+            published_at=DATE,
+            updated_at=DATE,
+        ),
+        draft=analysis(
+            title="Known security vulnerabilities in Tails 7.18.1",
+            summary="Fixed in Tails 7.19.",
+            category="security",
+            tags=["security"],
+            confidence="confirmed",
+            state="released",
+            products=["tails"],
+            evidence=["Fixed in Tails 7.19."],
+        ),
+        at=DATE,
+    )
+    rel_719_item = item(
+        kind="feed",
+        authority="official",
+        product="tails",
+        url="https://tails.net/news/version_7.19/",
+        title="New Release: Tails 7.19",
+        content="Tails 7.19 is now available.",
+        published_at=LATER,
+        updated_at=LATER,
+    )
+    rel_719_row = pending(store, rel_719_item, LATER)
+    assert (adv_719["id"], "mentions tails 7.19") in candidate.related(store.db, rel_719_row, rel_719_item)
+
+    tb_story = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="tor-browser",
+            url="https://blog.torproject.org/new-release-tor-browser-1508/",
+            title="New Release: Tor Browser 15.0.8",
+            content="Tor Browser 15.0.8 is now available.",
+            published_at=LATER,
+            updated_at=LATER,
+        ),
+        draft=analysis(
+            title="Tor Browser 15.0.8 released",
+            summary="Tor Browser 15.0.8 is now available.",
+            category="release",
+            tags=["release"],
+            confidence="confirmed",
+            state="released",
+            products=["tor-browser"],
+            evidence=["Tor Browser 15.0.8 is now available."],
+        ),
+        at=LATER,
+    )
+    adv_tb_first = item(
+        kind="feed",
+        source_id="tails-security",
+        authority="official",
+        product="tails",
+        url="https://tails.net/security/known_security_vulnerabilities_in_7.17.1/#order",
+        title="Known security vulnerabilities in 7.17.1",
+        content="Includes Tor Browser 15.0.8. Fixed in Tails 7.18.",
+        published_at=LATER,
+        updated_at=LATER,
+    )
+    adv_tb_first_row = pending(store, adv_tb_first, LATER)
+    adv_tb_first_rel = candidate.related(store.db, adv_tb_first_row, adv_tb_first)
+    adv_tb_first_ids = [sid for sid, _ in adv_tb_first_rel]
+    assert release_story["id"] in adv_tb_first_ids and tb_story["id"] in adv_tb_first_ids
+    assert adv_tb_first_ids.index(release_story["id"]) < adv_tb_first_ids.index(tb_story["id"])
+
+
+def test_explicit_gitlab_duplicate_target_refs_and_cross_cluster_routing(context):
+    """Extract canonical `(project, iid)` duplicate targets and route onto stories citing that target."""
+    cfg, store = context
+    tor_41240 = "https://gitlab.torproject.org/tpo/core/tor/-/work_items/41240"
+    tor_41244 = "https://gitlab.torproject.org/tpo/core/tor/-/work_items/41244"
+    arti_123 = "https://gitlab.torproject.org/tpo/core/arti/-/work_items/123"
+    tpo = "https://gitlab.torproject.org"
+
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        content="Closed as duplicate of #41240.",
+    )) == [(tpo, "tpo/core/tor", "41240")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed",
+        url="https://gitlab.torproject.org/tpo/applications/tor-browser/-/work_items/55",
+        content="Duplicate of tor#41240.",
+    )) == [(tpo, "tpo/core/tor", "41240")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        content="Checking.",
+        public_comments=[make_note(1, "marked this issue as a duplicate of #41240", url=tor_41244)],
+    )) == [(tpo, "tpo/core/tor", "41240")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        content="This issue was moved to tpo/core/arti#123.",
+    )) == [(tpo, "tpo/core/arti", "123")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        content="The relay moved to #123 in the city.",
+    )) == []
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        content=f"Duplicate of {tor_41240}.",
+    )) == [(tpo, "tpo/core/tor", "41240")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed",
+        url="https://gitlab.example.org/grp/proj/-/issues/10",
+        content="Closed as duplicate of #20.",
+    )) == [("https://gitlab.example.org", "grp/proj", "20")]
+    # Canonical port stripping/retention, comma-delimited full URLs, and record-boundary isolation.
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed",
+        url="https://gitlab.example.org:443/grp/proj/-/issues/10",
+        content="Closed as duplicate of https://gitlab.example.org:443/grp/proj/-/issues/20, https://gitlab.example.org:8443/grp/proj/-/issues/21.",
+    )) == [("https://gitlab.example.org", "grp/proj", "20")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed",
+        url="https://gitlab.example.org:8443/grp/proj/-/issues/10",
+        content="Closed as duplicate of #20, https://gitlab.example.org:8443/grp/proj/-/issues/21.",
+    )) == [("https://gitlab.example.org:8443", "grp/proj", "20"), ("https://gitlab.example.org:8443", "grp/proj", "21")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        content="Closed as duplicate of https://gitlab.torproject.org/tpo/core/tor/-/work_items/41240, https://gitlab.torproject.org/tpo/core/arti/-/work_items/123.",
+    )) == [(tpo, "tpo/core/tor", "41240"), (tpo, "tpo/core/arti", "123")]
+    assert duplicate_target_refs(item(
+        kind="gitlab_issue", upstream_state="closed", url=tor_41244,
+        title="Closed as duplicate of", content="#41240",
+        public_comments=[make_note(1, "Duplicate of", url=tor_41244), make_note(2, "#41241", url=tor_41244)],
+    )) == []
+
+    # Seed a story with a different cluster key that cites tpo/core/tor/-/issues/41240 in sources.
+    canon_story = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="tor",
+            url="https://blog.torproject.org/security-advisory-41240/",
+            title="Advisory covering descriptor parsing flaw",
+            content="Tracks https://gitlab.torproject.org/tpo/core/tor/-/issues/41240 in detail.",
+        ),
+        draft=analysis(
+            title="Advisory covering descriptor parsing flaw",
+            summary="Tracks descriptor parsing flaw in Tor.",
+            products=["tor"],
+            evidence=["Tracks https://gitlab.torproject.org/tpo/core/tor/-/issues/41240 in detail."],
+        ),
+    )
+    with store.db:
+        pl = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (canon_story["id"],)).fetchone()[0])
+        pl["sources"].append({"id": "ext-41240", "url": "https://gitlab.torproject.org/tpo/core/tor/-/issues/41240",
+                              "title": "Tor issue 41240", "published_at": DATE})
+        store.db.execute("UPDATE stories SET cluster_key='custom:advisory:41240', payload=? WHERE id=?",
+                         (json.dumps(pl), canon_story["id"]))
+
+    sec_dup = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        labels=["Security"],
+        url="https://gitlab.torproject.org/tpo/applications/tor-browser/-/work_items/900",
+        title="Browser crash on malformed descriptor",
+        content="Duplicate of tor#41240.",
+        published_at=LATER,
+        updated_at=LATER,
+    )
+    dup_row = pending(store, sec_dup, LATER)
+    matched, how = candidate.associate(store.db, dup_row)
+    assert matched is not None and matched["id"] == canon_story["id"] and how == "duplicate_ref"
+    target = candidate.update_target(store.db, dup_row)
+    assert target is not None and target["id"] == canon_story["id"]
+    rel = candidate.related(store.db, dup_row, sec_dup)
+    assert (canon_story["id"], "duplicate of #41240") in rel
+
+    # Moved-to security issue citing a story whose own URL is different still routes cleanly.
+    arti_story = seed_source_story(
+        store,
+        item(
+            kind="gitlab_issue",
+            url=arti_123,
+            labels=["Security"],
+            title="Arti handshake memory leak",
+            content="Memory leak in Arti handshake.",
+        ),
+        draft=analysis(
+            title="Arti handshake memory leak",
+            summary="Memory leak in Arti handshake.",
+            products=["arti"],
+            evidence=["Memory leak in Arti handshake."],
+        ),
+    )
+    moved_dup = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        labels=["Security"],
+        url=tor_41244,
+        title="Moved handshake leak report",
+        content="This issue was moved to arti#123.",
+        published_at=LATER,
+        updated_at=LATER,
+    )
+    moved_row = pending(store, moved_dup, LATER)
+    moved_match, moved_how = candidate.associate(store.db, moved_row)
+    assert moved_match is not None and moved_match["id"] == arti_story["id"] and moved_how == "duplicate_ref"
+
+    # Guard malformed story fields, retracted targets, origin isolation, leaf context isolation, combined uniqueness, and RELATED_LIMIT.
+    retracted_story = seed_source_story(
+        store,
+        item(
+            kind="gitlab_issue",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41299",
+            labels=["Security"],
+            title="Retracted issue 41299",
+            content="Retracted report.",
+        ),
+    )
+    editorial_act(editorial.retract, store, retracted_story["id"], reason="Withdrawn")
+    with store.db:
+        store.db.execute(
+            "INSERT INTO stories(id,cluster_key,payload,published_at,updated_at) VALUES(?,?,?,?,?)",
+            (
+                "malformedstory000000000001",
+                "custom:malformed",
+                json.dumps({"id": "malformedstory000000000001", "title": "Malformed", "summary": "S", "sources": "not-a-list", "updates": "bad"}),
+                DATE,
+                DATE,
+            ),
+        )
+    citing_live = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            url="https://example.org/citing-41299",
+            title="Follow-up citing tor#41299",
+            content="Mentions tor#41299 in summary.",
+        ),
+        draft=analysis(
+            title="Follow-up citing tor#41299",
+            summary="Mentions tor#41299 in summary.",
+            evidence=["Mentions tor#41299 in summary."],
+        ),
+    )
+    dup_retracted_probe = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        labels=["Security"],
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41300",
+        title="Duplicate of #41299",
+        content="Closed as duplicate of #41299.",
+    )
+    assert [s["id"] for s in candidate._stories_for_duplicate_targets(store.db, [(tpo, "tpo/core/tor", "41299")])] == [citing_live["id"]]
+
+    # Leaf shorthand in a different GitLab project with the same leaf name must not cross-match tpo/core/tor, and origin must match.
+    other_origin_story = seed_source_story(
+        store,
+        item(
+            kind="gitlab_issue",
+            url="https://gitlab.example.org/custom/tor/-/issues/5100",
+            labels=["Security"],
+            title="Custom origin issue citing tor#5100",
+            content="References tor#5100 on custom origin.",
+        ),
+        draft=analysis(
+            title="Custom origin issue citing tor#5100",
+            summary="References tor#5100 on custom origin.",
+            evidence=["References tor#5100 on custom origin."],
+        ),
+    )
+    assert candidate._stories_for_duplicate_targets(store.db, [(tpo, "tpo/core/tor", "5100")]) == []
+    assert [s["id"] for s in candidate._stories_for_duplicate_targets(store.db, [("https://gitlab.example.org", "custom/tor", "5100")])] == [other_origin_story["id"]]
+
+    # Combined uniqueness across dup_targets + dup_refs: two distinct stories -> unassociated.
+    mr_other = seed_source_story(
+        store,
+        item(
+            kind="gitlab_mr",
+            upstream_state="merged",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/merge_requests/9100",
+            title="Unrelated MR",
+            content="Unrelated change.",
+        ),
+    )
+    split_dup = pending(
+        store,
+        item(
+            kind="gitlab_issue",
+            upstream_state="closed",
+            labels=["Security"],
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41249",
+            title="Split dup",
+            content="Closed as duplicate of #41240 and !9100.",
+        ),
+        LATER,
+    )
+    assert mr_other["id"] != canon_story["id"]
+    assert candidate.associate(store.db, split_dup) == (None, None)
+
+    # Per-target precedence: direct match on #41240 + prose-only match on #41241 preserves both -> ambiguous (None, None).
+    prose_41241 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            url="https://example.org/prose-41241",
+            title="Prose report tracking tor#41241",
+            content="Tracks tor#41241 separately.",
+        ),
+        draft=analysis(
+            title="Prose report tracking tor#41241",
+            summary="Tracks tor#41241 separately.",
+            evidence=["Tracks tor#41241 separately."],
+        ),
+    )
+    mixed_dup = pending(
+        store,
+        item(
+            kind="gitlab_issue",
+            upstream_state="closed",
+            labels=["Security"],
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41250",
+            title="Mixed direct+prose duplicate",
+            content="Closed as duplicate of #41240 and #41241.",
+        ),
+        LATER,
+    )
+    assert prose_41241["id"] != canon_story["id"]
+    assert candidate.associate(store.db, mixed_dup) == (None, None)
+
+    # Full URL in story prose without GitLab sources matches exact origin; unknown non-GitLab shorthand leaf does not match.
+    blog_custom_url = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            url="https://blog.torproject.org/custom-origin-ref",
+            title="Note citing custom origin issue",
+            content="See https://gitlab.example.org/grp/customproj/-/issues/888 for details.",
+        ),
+        draft=analysis(
+            title="Note citing custom origin issue",
+            summary="See https://gitlab.example.org/grp/customproj/-/issues/888 for details.",
+            evidence=["See https://gitlab.example.org/grp/customproj/-/issues/888 for details."],
+        ),
+    )
+    assert [s["id"] for s in candidate._stories_for_duplicate_targets(store.db, [("https://gitlab.example.org", "grp/customproj", "888")])] == [blog_custom_url["id"]]
+    comma_joined_story = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            url="https://blog.torproject.org/comma-joined-refs",
+            title="Tracking multiple work items",
+            content=(
+                "See https://gitlab.example.org/grp/customproj/-/issues/11,"
+                "https://gitlab.example.org/grp/customproj/-/issues/22?a=1,2"
+            ),
+        ),
+        draft=analysis(
+            title="Tracking multiple work items",
+            summary=(
+                "See https://gitlab.example.org/grp/customproj/-/issues/11,"
+                "https://gitlab.example.org/grp/customproj/-/issues/22?a=1,2"
+            ),
+            evidence=[
+                "See https://gitlab.example.org/grp/customproj/-/issues/11,"
+                "https://gitlab.example.org/grp/customproj/-/issues/22?a=1,2"
+            ],
+        ),
+    )
+    assert [s["id"] for s in candidate._stories_for_duplicate_targets(store.db, [("https://gitlab.example.org", "grp/customproj", "11")])] == [comma_joined_story["id"]]
+    assert [s["id"] for s in candidate._stories_for_duplicate_targets(store.db, [("https://gitlab.example.org", "grp/customproj", "22")])] == [comma_joined_story["id"]]
+    assert candidate._stories_for_duplicate_targets(store.db, [(tpo, "grp/customproj", "888")]) == []
+    blog_unknown_leaf = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            url="https://blog.torproject.org/leaf-ref",
+            title="Note mentioning unknownleaf#777",
+            content="Mentions unknownleaf#777 without full project.",
+        ),
+        draft=analysis(
+            title="Note mentioning unknownleaf#777",
+            summary="Mentions unknownleaf#777 without full project.",
+            evidence=["Mentions unknownleaf#777 without full project."],
+        ),
+    )
+    assert blog_unknown_leaf["id"]
+    assert candidate._stories_for_duplicate_targets(store.db, [(tpo, "tpo/other/unknownleaf", "777")]) == []
+
+    # Outer loop stops cleanly at RELATED_LIMIT.
+    many_refs_item = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        url=tor_41244,
+        content="Closed as duplicate of " + ", ".join(f"https://gitlab.torproject.org/tpo/core/tor/-/work_items/{45000 + i}" for i in range(12)),
+    )
+    for i in range(12):
+        seed_source_story(
+            store,
+            item(kind="gitlab_issue", url=f"https://gitlab.torproject.org/tpo/core/tor/-/work_items/{45000 + i}", title=f"Story {i}", content=f"Body {i}"),
+        )
+    assert len(candidate.related(store.db, {"id": many_refs_item["id"], "cluster_key": "url:many"}, many_refs_item)) == candidate.RELATED_LIMIT
+
+
+def test_proposal_ids_related_surfacing_and_cross_product_overlap(context):
+    """Extract `Proposal NNN` / `Prop#NNN` without version false positives and link matching stories."""
+    cfg, store = context
+    assert proposal_ids(item(
+        title="Proposal 372: Remove extra-info descriptors",
+        content="Discusses prop#372, Prop 500, and Proposal #1000, while ignoring Tor 0.4.9.17, Proposal 372.1, Prop#099, and Prop500.",
+    )) == ["372", "500", "1000"]
+
+    spec_story = seed_source_story(
+        store,
+        item(
+            kind="gitlab_mr",
+            upstream_state="merged",
+            product="torspec",
+            url="https://gitlab.torproject.org/tpo/core/torspec/-/merge_requests/310",
+            title="Add Proposal 372: Remove extra-info descriptors",
+            content="Merges prop#372 into torspec.",
+            published_at=DATE,
+            updated_at=DATE,
+        ),
+        draft=analysis(
+            title="Proposal 372 merged in torspec",
+            summary="Merges Proposal 372 to remove extra-info descriptors.",
+            why_it_matters="",
+            category="protocol",
+            tags=["protocol"],
+            confidence="confirmed",
+            state="merged",
+            products=["torspec"],
+            evidence=["Merges prop#372 into torspec."],
+        ),
+        at=DATE,
+    )
+
+    tor_issue = item(
+        kind="gitlab_issue",
+        product="tor",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42111",
+        title="Implement Prop#372: Remove extra-info descriptors",
+        content="Track C Tor implementation work for Proposal 372.",
+        published_at=LATER,
+        updated_at=LATER,
+    )
+    issue_row = pending(store, tor_issue, LATER)
+    rel = candidate.related(store.db, issue_row, tor_issue)
+    assert (spec_story["id"], "references Proposal 372") in rel
+
+    issue_draft = analysis(
+        title="Tor tracks Proposal 372 implementation",
+        summary="Tracks C Tor implementation of Proposal 372.",
+        why_it_matters="",
+        category="protocol",
+        tags=["protocol"],
+        confidence="reported",
+        state="developing",
+        products=["tor"],
+        evidence=["Track C Tor implementation work for Proposal 372."],
+    )
+    prep = store.prepare_candidate(issue_row, issue_draft, LATER)
+    recent_spec = next(e for e in prep["coverage"]["recent"] if e["id"] == spec_story["id"])
+    assert recent_spec["related"] == "references Proposal 372"
+    assert review_gate._can_route(
+        prep["candidate"],
+        prep,
+        verdict("approve", same_story=spec_story["id"]),
+        spec_story["id"],
+    ) is True
+    assert review_gate._specific_story_overlap(
+        prep["candidate"], {**recent_spec, "products": ["tor", "torspec"]},
+    ) is True
+    assert run_gate(
+        cfg,
+        store,
+        issue_row,
+        Writer(issue_draft),
+        Reviewer(verdict("approve", same_story=spec_story["id"])),
+        LATER,
+    )["status"] == "routed"
+
+
+def test_prerelease_rc_supersession_related_coverage(store):
+    """Surface earlier same-product minor-series RCs when a newer RC or final release arrives."""
+    rc_1798 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="orbot",
+            url="https://github.com/guardianproject/orbot-android/releases/tag/17.9.8-RC-1",
+            title="Orbot 17.9.8 RC 1",
+            content="Orbot 17.9.8 RC 1 pre-release build.",
+            published_at="2026-11-01T10:00:00Z",
+            updated_at="2026-11-01T10:00:00Z",
+        ),
+        draft=analysis(
+            title="Orbot 17.9.8 RC 1 tagged",
+            summary="Orbot 17.9.8 RC 1 pre-release.",
+            category="release",
+            tags=["release"],
+            confidence="reported",
+            state="tagged",
+            products=["orbot"],
+            evidence=["Orbot 17.9.8 RC 1 pre-release build."],
+        ),
+        at="2026-11-01T10:00:00Z",
+    )
+    rc_1799 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="orbot",
+            url="https://github.com/guardianproject/orbot-android/releases/tag/17.9.9-RC-1",
+            title="Orbot 17.9.9 RC 1",
+            content="Orbot 17.9.9 RC 1 pre-release build.",
+            published_at="2026-11-05T10:00:00Z",
+            updated_at="2026-11-05T10:00:00Z",
+        ),
+        draft=analysis(
+            title="Orbot 17.9.9 RC 1 tagged",
+            summary="Orbot 17.9.9 RC 1 pre-release.",
+            category="release",
+            tags=["release"],
+            confidence="reported",
+            state="tagged",
+            products=["orbot"],
+            evidence=["Orbot 17.9.9 RC 1 pre-release build."],
+        ),
+        at="2026-11-05T10:00:00Z",
+    )
+    unrelated_major = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="orbot",
+            url="https://github.com/guardianproject/orbot-android/releases/tag/18.0.0-RC-1",
+            title="Orbot 18.0.0 RC 1",
+            content="Orbot 18.0.0 RC 1 pre-release build.",
+            published_at="2026-11-06T10:00:00Z",
+            updated_at="2026-11-06T10:00:00Z",
+        ),
+        draft=analysis(
+            title="Orbot 18.0.0 RC 1 tagged",
+            summary="Orbot 18.0.0 RC 1 pre-release.",
+            category="release",
+            tags=["release"],
+            confidence="reported",
+            state="tagged",
+            products=["orbot"],
+            evidence=["Orbot 18.0.0 RC 1 pre-release build."],
+        ),
+        at="2026-11-06T10:00:00Z",
+    )
+
+    rc3_1799 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="orbot",
+            url="https://github.com/guardianproject/orbot/releases/tag/17.9.9-RC-3",
+            title="Orbot 17.9.9 RC 3",
+            content="Orbot 17.9.9 RC 3 pre-release build.",
+            published_at="2026-11-06T12:00:00Z",
+            updated_at="2026-11-06T12:00:00Z",
+        ),
+        draft=analysis(
+            title="Orbot 17.9.9 RC 3 tagged",
+            summary="Orbot 17.9.9 RC 3 pre-release.",
+            category="release",
+            tags=["release"],
+            confidence="reported",
+            state="tagged",
+            products=["orbot"],
+            evidence=["Orbot 17.9.9 RC 3 pre-release build."],
+        ),
+        at="2026-11-06T12:00:00Z",
+    )
+
+    rc2_1799 = item(
+        kind="feed",
+        authority="official",
+        product="orbot",
+        url="https://github.com/guardianproject/orbot-android/releases/tag/17.9.9-RC-2",
+        title="17.9.9-RC-2",
+        content="Orbot 17.9.9 RC 2 release candidate.",
+        prerelease=True,
+        published_at="2026-11-07T10:00:00Z",
+        updated_at="2026-11-07T10:00:00Z",
+    )
+    assert story_cluster(rc2_1799) == "prerelease:github:guardianproject/orbot-android:17.9.9"
+    rc2_row = pending(store, rc2_1799, "2026-11-07T10:00:00Z")
+    rc2_rel = dict(candidate.related(store.db, rc2_row, rc2_1799))
+    assert rc_1799["id"] in rc2_rel and rc_1798["id"] in rc2_rel
+    assert rc3_1799["id"] not in rc2_rel
+    assert unrelated_major["id"] not in rc2_rel
+
+    final_1799 = item(
+        kind="feed",
+        authority="official",
+        product="orbot",
+        url="https://github.com/guardianproject/orbot-android/releases/tag/17.9.9",
+        title="Orbot 17.9.9",
+        content="Orbot 17.9.9 final release is now available.",
+        prerelease=False,
+        published_at=LATER,
+        updated_at=LATER,
+    )
+    final_row = pending(store, final_1799, LATER)
+    final_rel = candidate.related(store.db, final_row, final_1799)
+    final_ids = [sid for sid, _ in final_rel]
+    assert rc3_1799["id"] in final_ids and rc_1799["id"] in final_ids and rc_1798["id"] in final_ids
+    assert final_ids.index(rc3_1799["id"]) < final_ids.index(rc_1799["id"]) < final_ids.index(rc_1798["id"])
+    assert unrelated_major["id"] not in final_ids
+
+    assert candidate._story_prerelease_info(
+        "", {"title": "Orbot 17.9.8 RC 1", "products": ["orbot"], "sources": "bad"}
+    ) == ({"orbot"}, (17, 9, 8), "17.9.8", ((1, "rc"), (0, 1)))
+    assert candidate._story_prerelease_info(
+        "prerelease:github:guardianproject/orbot:17.9.9",
+        {
+            "title": "Orbot 17.9.8 RC 1 superseded by Orbot 17.9.9 RC 3",
+            "products": ["orbot"],
+            "sources": [{"url": "https://github.com/guardianproject/orbot/releases/tag/17.9.9-RC-3"}],
+        },
+    ) == ({"orbot"}, (17, 9, 9), "17.9.9", ((1, "rc"), (0, 3)))
+    assert candidate._story_prerelease_info(
+        "prerelease:github:guardianproject/orbot:17.9.9",
+        {
+            "title": "Orbot 17.9.9 RC 1 tagged",
+            "products": ["orbot"],
+            "sources": [
+                {"url": "https://github.com/guardianproject/orbot/releases/tag/17.9.9-RC-1"},
+                {"url": "https://github.com/guardianproject/orbot/releases/tag/17.9.9-RC-3"},
+            ],
+        },
+    ) == ({"orbot"}, (17, 9, 9), "17.9.9", ((1, "rc"), (0, 3)))
+    rc1_updated_to_rc3 = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="orbot",
+            url="https://github.com/guardianproject/orbot-desktop/releases/tag/17.9.9-RC-3",
+            title="Orbot 17.9.9 RC 1 tagged",
+            content="Updated with RC 3 build.",
+            published_at="2026-11-06T12:00:00Z",
+            updated_at="2026-11-06T12:00:00Z",
+        ),
+        draft=analysis(
+            title="Orbot 17.9.9 RC 1 tagged",
+            summary="Orbot 17.9.9 RC 1 updated with RC 3.",
+            category="release",
+            tags=["release"],
+            confidence="reported",
+            state="tagged",
+            products=["orbot"],
+            evidence=["Updated with 17.9.9 RC 3."],
+        ),
+        at="2026-11-06T12:00:00Z",
+    )
+    ambiguous_same_base = seed_source_story(
+        store,
+        item(
+            kind="feed",
+            authority="official",
+            product="orbot",
+            url="https://github.com/guardianproject/orbot/issues/999",
+            title="Orbot 17.9.9 RC 1 and 17.9.9 RC 3 notes",
+            content="Tracks both Orbot 17.9.9 RC 1 and 17.9.9 RC 3.",
+            published_at="2026-11-06T12:00:00Z",
+            updated_at="2026-11-06T12:00:00Z",
+        ),
+        draft=analysis(
+            title="Orbot 17.9.9 RC 1 and 17.9.9 RC 3 notes",
+            summary="Tracks both Orbot 17.9.9 RC 1 and 17.9.9 RC 3.",
+            category="release",
+            tags=["release"],
+            confidence="reported",
+            state="tagged",
+            products=["orbot"],
+            evidence=["Tracks both Orbot 17.9.9 RC 1 and 17.9.9 RC 3."],
+        ),
+        at="2026-11-06T12:00:00Z",
+    )
+    rc2_related_ids = [sid for sid, _ in candidate.related(store.db, rc2_row, rc2_1799)]
+    assert ambiguous_same_base["id"] not in rc2_related_ids
+    assert rc1_updated_to_rc3["id"] not in rc2_related_ids
+    assert rc_1799["id"] in rc2_related_ids and rc_1798["id"] in rc2_related_ids
+    assert rc3_1799["id"] not in rc2_related_ids
