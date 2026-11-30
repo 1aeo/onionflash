@@ -1250,6 +1250,12 @@ def validate_review_state(record, stage, candidate, prepared, *, allow_cached=Tr
                     or budget["reserved"] < req_budget.max_requests
                     or "pending_specialist_wave" in record):
                 raise ValueError()
+        if "recovered_specialist_wave" in record and (
+            stage not in {"routed", "held"}
+            or (stage == "held" and record.get("hold_code") != "model_hold")
+            or "pending_specialist_wave" in record
+        ):
+            raise ValueError()
         _validate_candidate_path(record, stage, candidate, prepared, allow_cached=allow_cached)
     except (ValueError, TypeError, KeyError, AttributeError, review.ReviewError):
         raise AnalysisError("Saved review proposal state is damaged", code="app.damaged_job") from None
@@ -1327,23 +1333,21 @@ def _validate_candidate_path(record, stage, candidate, prepared, *, allow_cached
                       and (agreed := _agreed_same_story(trusted)) is not None
                       and agreed == record.get("routed_to")
                       and _can_auto_merge_review(candidate, prepared, trusted[-1]["result"]))
-    recovered_route = (
-        stage == "routed"
-        and record.get("specialists") == len(review.SPECIALISTS)
-        and expected_stage == "verify"
-        and isinstance(record.get("routed_to"), str)
-        and _live_recent(prepared.get("coverage") or {}, record["routed_to"]) is not None
-        and any(p.get("reask_response") and not p.get("accepted") and p.get("context") == context
-                for p in record.get("untrusted_proposals", ()))
-    )
-    recovered_hold = (
-        stage == "held"
-        and record.get("hold_code") == "model_hold"
-        and record.get("specialists") == len(review.SPECIALISTS)
-        and expected_stage == "verify"
-        and any(p.get("reask_response") and not p.get("accepted") and p.get("context") == context
-                for p in record.get("untrusted_proposals", ()))
-    )
+    recovered_route = False
+    recovered_hold = False
+    if stage in {"routed", "held"} and "recovered_specialist_wave" in record:
+        if (
+            "pending_specialist_wave" not in record
+            and record.get("specialists") == len(review.SPECIALISTS)
+            and expected_stage == "verify"
+            and any(p.get("reask_response") and not p.get("accepted") and p.get("context") == context
+                    for p in record.get("untrusted_proposals", ()))
+        ):
+            recomputed_target = _validated_recovered_specialist_target(record, current, prepared, context)
+            if stage == "routed" and isinstance(record.get("routed_to"), str):
+                recovered_route = recomputed_target is not None and record["routed_to"] == recomputed_target
+            elif stage == "held" and record.get("hold_code") == "model_hold":
+                recovered_hold = recomputed_target is None
     if stage == "routed" and last_action == "route" and record.get("routed_to") != last_value:
         raise ValueError()
     if (stage != expected_stage and not guarded_approval and not cached_terminal and not merged_handoff
@@ -2270,11 +2274,7 @@ def _specialist_same_story_consensus(
             if len(named) == 1 and not any(r in reason for r in retracted_ids):
                 votes[named[0]] = votes.get(named[0], 0) + 1
     exc_sid = getattr(exc, "same_story", None)
-    if (
-        isinstance(exc_sid, str)
-        and exc_sid in recent_set
-        and (getattr(exc, "consistent_routing", False) or exc_sid in votes)
-    ):
+    if isinstance(exc_sid, str) and exc_sid in recent_set and getattr(exc, "consistent_routing", False):
         votes[exc_sid] = votes.get(exc_sid, 0) + 1
     top = [sid for sid, count in votes.items() if count >= 2]
     if len(top) != 1:
@@ -2284,12 +2284,76 @@ def _specialist_same_story_consensus(
     return target_id if _can_route(candidate, prepared, probe, target_id) else None
 
 
+def _validated_recovered_specialist_target(record: dict, candidate: dict, prepared: dict, context: dict) -> str | None:
+    """Validate persisted specialist-wave recovery evidence and recompute its consensus `same_story` target."""
+    rec_wave = record.get("recovered_specialist_wave")
+    if (
+        not isinstance(rec_wave, dict)
+        or set(rec_wave) != {"candidate_hash", "context", "completed", "exc_same_story", "consistent_routing"}
+        or rec_wave["candidate_hash"] != digest(candidate)
+        or rec_wave["context"] != context
+        or not isinstance(rec_wave["completed"], list)
+        or not (1 <= len(rec_wave["completed"]) < len(review.SPECIALISTS))
+        or type(rec_wave["consistent_routing"]) is not bool
+    ):
+        raise ValueError()
+    exc_sid = rec_wave["exc_same_story"]
+    if exc_sid is not None and (
+        not isinstance(exc_sid, str)
+        or not review.STORY_ID_RE.fullmatch(exc_sid)
+        or not rec_wave["consistent_routing"]
+    ):
+        raise ValueError()
+    comp_specs = [comp.get("specialist") for comp in rec_wave["completed"] if isinstance(comp, dict)]
+    if (
+        len(comp_specs) != len(rec_wave["completed"])
+        or len(set(comp_specs)) != len(comp_specs)
+        or any(spec not in review.SPECIALISTS for spec in comp_specs)
+    ):
+        raise ValueError()
+    proposals = record.get("untrusted_proposals", ())
+    other_requests = (
+        {e.get("request") for e in record.get("reviews", ())}
+        | {p.get("request") for p in proposals if p.get("disposition") != "discarded_context"}
+    )
+    reserved = record["request_budget"]["reserved"]
+    wave_reqs: list[int] = []
+    for comp in rec_wave["completed"]:
+        if (
+            not isinstance(comp, dict)
+            or set(comp) != {"specialist", "request", "result"}
+            or type(comp["request"]) is not int
+            or not 1 <= comp["request"] <= reserved
+            or comp["request"] in other_requests
+        ):
+            raise ValueError()
+        review.validate_review(
+            comp["result"], prepared["packet"],
+            update=prepared.get("mode") == "update", coverage=prepared.get("coverage"),
+        )
+        wave_reqs.append(comp["request"])
+    if len(set(wave_reqs)) != len(wave_reqs):
+        raise ValueError()
+    exc_stub = review.InconsistentReview(same_story=exc_sid, consistent_routing=rec_wave["consistent_routing"])
+    return _specialist_same_story_consensus(rec_wave["completed"], exc_stub, candidate, prepared)
+
+
 def _recover_specialist_inconsistency(
-    completed: list[dict], exc: review.InconsistentReview, candidate: dict, prepared: dict, waiting: dict | None,
+    completed: list[dict], exc: review.InconsistentReview, candidate: dict, prepared: dict,
+    record: dict, waiting: dict | None, *, cand_hash: str, ctx: dict,
 ):
     """Turn an unrecoverable specialist validation reask into a safe route or fail-closed model hold."""
     if waiting is not None:
         waiting["disposition"] = "superseded_unverified"
+    consistent_routing = bool(getattr(exc, "consistent_routing", False))
+    exc_sid = getattr(exc, "same_story", None)
+    record["recovered_specialist_wave"] = {
+        "candidate_hash": cand_hash,
+        "context": copy.deepcopy(ctx),
+        "completed": copy.deepcopy(completed),
+        "exc_same_story": exc_sid if (isinstance(exc_sid, str) and consistent_routing) else None,
+        "consistent_routing": consistent_routing,
+    }
     target_id = _specialist_same_story_consensus(completed, exc, candidate, prepared)
     if target_id is not None:
         return "route", target_id
@@ -2328,7 +2392,8 @@ def _run_pending_specialist_reasks(reviewer_factory, reviewer, candidate, prepar
                     )
                 except review.InconsistentReview:
                     recovered = _recover_specialist_inconsistency(
-                        completed_snapshot, reask_exc, candidate, prepared, waiting,
+                        completed_snapshot, reask_exc, candidate, prepared, record, waiting,
+                        cand_hash=cand_hash, ctx=ctx,
                     )
                     requests.persist()
                     return recovered

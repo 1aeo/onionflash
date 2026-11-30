@@ -1069,15 +1069,38 @@ _COMMIT_PROOF_DISQUALIFIER_RE = re.compile(
 _COMMIT_PROOF_RE = re.compile(
     r"\b(?:"
     r"commit\s+record|repository\s+commit|git\s+commit|author\s+of\s+committed|"
-    r"committed\s+(?:[a-z0-9_-]+\s+){0,5}code|authored\s+(?:the\s+)?(?:commit|code|patch)|"
-    r"merged\s+(?:into|to)\s+(?:c[-\s]?tor|tor|arti)\b"
+    r"committed\s+(?:[a-z0-9_-]+\s+){0,5}code|"
+    r"authored\s+(?:the\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){0,3}code|commit|merged\s+(?:mr|merge\s+request|patch|code|commit))|"
+    r"merged\s+(?:into|to)\s+(?:c[-\s]?tor|tpo/core/tor|tor(?:'s)?\s+(?:codebase|repo\w*))\b"
     r")\b",
     re.IGNORECASE,
 )
 _TOR_REPO_CONTEXT_RE = re.compile(
-    r"\b(?:c[-\s]?tor|tor|arti|snowflake|webtunnel|lyrebird|tails|orbot|oniux|torspec)\b",
+    r"\b(?:c[-\s]?tor|tpo/core/tor|tor(?:'s)?\s+(?:codebase|repo\w*|source|branch|main)|"
+    r"merged\s+(?:into|to)\s+tor|committed\s+(?:in|into|to)\s+tor)\b",
     re.IGNORECASE,
 )
+_NON_CTOR_PROJECT_RE = re.compile(
+    r"\b(?:arti|snowflake|webtunnel|lyrebird|tails|orbot|oniux|torspec|tor[- ]browser|onion[- ]?browser)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_c_tor_merged_mr(source: dict) -> bool:
+    if not (
+        isinstance(source, dict)
+        and source.get("kind") == "gitlab_mr"
+        and source.get("upstream_state") == "merged"
+        and source.get("authority") != "community"
+    ):
+        return False
+    url = str(source.get("url") or "").lower()
+    if "/tpo/core/tor/" in url:
+        return True
+    if "gitlab.torproject.org/" in url:
+        return False
+    meta = f"{url} {source.get('title') or ''}"
+    return source.get("product") == "tor" and _NON_CTOR_PROJECT_RE.search(meta) is None
 
 
 def _normalize_matched_dev_person(role: str, raw_name: str, *, allow_multiword: bool = True) -> tuple[str, str] | None:
@@ -1126,36 +1149,42 @@ def _person_substantiated_as_developer(name: str, packet: dict | None) -> bool:
     unquoted_parts = _packet_unquoted_texts(packet)
     unquoted = "\n".join(unquoted_parts)
     handle_link_re = re.compile(
-        rf"(?:\b{re.escape(clean_name)}\b[^.!?\n]{{0,50}}?@(?P<h1>[A-Za-z0-9_.-]+)"
-        rf"|@(?P<h2>[A-Za-z0-9_.-]+)\s*\([^()\n]{{0,40}}\b{re.escape(clean_name)}\b)",
+        rf"(?:\b{re.escape(clean_name)}\b[^.!?\n]{{0,50}}?@(?P<h1>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)"
+        rf"|@(?P<h2>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\s*\([^()\n]{{0,40}}\b{re.escape(clean_name)}\b)",
         re.IGNORECASE,
     )
     for m in handle_link_re.finditer(unquoted):
-        h = (m.group("h1") or m.group("h2") or "").strip().lstrip("@").casefold()
+        h = (m.group("h1") or m.group("h2") or "").strip().lstrip("@").rstrip(".").casefold()
         if h:
             identities.add(h)
     for source in packet.get("sources") or ():
-        if (
-            isinstance(source, dict)
-            and source.get("kind") == "gitlab_mr"
-            and source.get("upstream_state") == "merged"
-            and source.get("authority") != "community"
-        ):
+        if _is_c_tor_merged_mr(source):
             author = str(source.get("author") or "").strip().lstrip("@").casefold()
             if author and author in identities:
                 return True
     stripped = _QUOTED_SELF_CLAIM_RE.sub(" ", unquoted)
     id_alts = "|".join(re.escape(ident) for ident in sorted(identities, key=len, reverse=True))
-    id_re = re.compile(rf"(?:^|[^A-Za-z0-9_])@?(?:{id_alts})(?![A-Za-z0-9_])", re.IGNORECASE)
+    id_pat = rf"(?:^|(?<=[^A-Za-z0-9_]))@?(?:{id_alts})(?![A-Za-z0-9_])"
+    authored_link_re = re.compile(
+        rf"(?:"
+        rf"(?:identif(?:y|ies|ied|ying)|credits?|credited|crediting|lists?|listed|listing|"
+        rf"names?|named|naming|shows?|showed|shown|showing|reports?|reported|reporting)\s+{id_pat}\s+"
+        rf"(?:as\s+(?:the\s+)?author|with\s+committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code)"
+        rf"|(?:lists?|listed|listing|shows?|shown|showing|names?|named|naming|has)\s+author\s+{id_pat}"
+        rf"|authored\s+by\s+{id_pat}"
+        rf"|author\s+(?:is|was|:)\s*{id_pat}"
+        rf"|{id_pat}\s+(?:has\s+|had\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|"
+        rf"authored\s+(?:the\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|commit|merged\s+(?:mr|merge\s+request|patch|code|commit)))"
+        rf")",
+        re.IGNORECASE,
+    )
     for sent in re.split(r"(?<=[.!?])\s+|\n+", stripped):
         s = sent.strip()
         if not s:
             continue
-        if not id_re.search(s):
-            continue
         if _COMMIT_PROOF_DISQUALIFIER_RE.search(s):
             continue
-        if _COMMIT_PROOF_RE.search(s) and _TOR_REPO_CONTEXT_RE.search(s):
+        if _COMMIT_PROOF_RE.search(s) and _TOR_REPO_CONTEXT_RE.search(s) and authored_link_re.search(s):
             return True
     return False
 

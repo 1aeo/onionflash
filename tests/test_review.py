@@ -1957,6 +1957,62 @@ def test_unsubstantiated_developer_role_detection_wiring_and_same_story_normaliz
     assert review.has_unsubstantiated_developer_role(merged_cand, merged_packet) is None
     assert review.final_holds(merged_cand, {"packet": merged_packet, "payload": {"editorial_kind": "gitlab_mr"}}) == []
 
+    # Uncommitted patch authorship, another project's merged MR (e.g., Arti), and co-occurring commits by someone else stay unsubstantiated.
+    uncommitted_pkt = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Proposed patch on tor-dev",
+                "url": "https://lists.torproject.org/pipermail/tor-dev/2026-April/000101.html",
+                "kind": "feed",
+                "authority": "project-sender",
+                "passages": [{"id": "S1-P1", "text": "Alex Rivera authored the patch for Tor and attached it for review."}],
+            }
+        ],
+    }
+    assert review.has_unsubstantiated_developer_role(bad_cand, uncommitted_pkt) is not None
+
+    arti_merged_pkt = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Merge request !88: Arti helper cleanup",
+                "url": "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/88",
+                "kind": "gitlab_mr",
+                "authority": "tor-core",
+                "upstream_state": "merged",
+                "product": "arti",
+                "author": "Alex Rivera",
+                "passages": [{"id": "S1-P1", "text": "Merged Arti merge request authored by Alex Rivera."}],
+            }
+        ],
+    }
+    assert review.has_unsubstantiated_developer_role(bad_cand, arti_merged_pkt) is not None
+
+    other_commit_same_sentence = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Issue #905: Discussing stream accounting commit",
+                "url": "https://gitlab.torproject.org/tpo/core/tor/-/issues/905",
+                "kind": "gitlab_issue",
+                "authority": "project-sender",
+                "passages": [
+                    {
+                        "id": "S1-P1",
+                        "text": "Alex Rivera discussed the C Tor repository commit record listing author Casey Morgan for committed code.",
+                    }
+                ],
+            }
+        ],
+    }
+    assert review.has_unsubstantiated_developer_role(bad_cand, other_commit_same_sentence) is not None
+    casey_cand = {**bad_cand, "title": "Tor Project developer Casey Morgan explains change", "summary": "Details of the commit."}
+    assert review.has_unsubstantiated_developer_role(casey_cand, other_commit_same_sentence) is None
+
     # Org-only and plural references never false-positive.
     org_cand = _candidate(
         title="Tor Project and Tor developers publish relay guidance",

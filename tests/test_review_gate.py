@@ -4513,6 +4513,55 @@ def test_developer_role_application_issue_and_final_hold_and_same_story_speciali
     prep_routed = json.loads(routed_job["envelope_json"])
     review_gate.validate_review_state(routed_rec, "routed", routed_rec["candidate"], prep_routed)
 
+    # Swapping routed_to to another live recent story MUST fail validate_review_state against recovered_specialist_wave.
+    other_live_story = seed_story(
+        store,
+        item(
+            id="https://gitlab.torproject.org/tpo/core/tor/-/issues/91801",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/issues/91801",
+            product="tor",
+            title="Relay scheduler follow-up issue",
+            content="Unrelated relay scheduler tuning thread.",
+            published_at=now_at,
+            updated_at=now_at,
+        ),
+        analysis(
+            title="Relay scheduler follow-up issue",
+            summary="Unrelated relay scheduler tuning thread.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["Unrelated relay scheduler tuning thread."],
+        ),
+        key="relay-scheduler-followup",
+        at=now_at,
+    )
+    tampered_routed = copy.deepcopy(routed_rec)
+    tampered_routed["routed_to"] = other_live_story["id"]
+    prep_tampered = copy.deepcopy(prep_routed)
+    prep_tampered["coverage"] = {
+        **(prep_routed.get("coverage") or {}),
+        "recent": [
+            *((prep_routed.get("coverage") or {}).get("recent") or ()),
+            {"id": other_live_story["id"], "title": "Relay scheduler follow-up issue", "updated_at": now_at},
+        ],
+    }
+    with pytest.raises(AnalysisError):
+        review_gate.validate_review_state(tampered_routed, "routed", tampered_routed["candidate"], prep_tampered)
+
+    # Inconsistent reask with consistent_routing=False is NOT counted toward same_story consensus even if one sibling voted for it.
+    assert (
+        review_gate._specialist_same_story_consensus(
+            [
+                {"specialist": "grounding_status", "request": 2, "result": verdict("approve", same_story=existing_story["id"])},
+                {"specialist": "attribution_scope_advice", "request": 3, "result": verdict("approve")},
+            ],
+            review.InconsistentReview(same_story=existing_story["id"], consistent_routing=False),
+            routed_rec["candidate"],
+            prep_routed,
+        )
+        is None
+    )
+
     # 4) Unrecoverable double InconsistentReview without same_story consensus fails closed cleanly to model_hold.
     no_route_row = pending(
         store,

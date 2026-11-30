@@ -1413,7 +1413,9 @@ _METRICS_GUARD_CHORE_RE = re.compile(
 )
 _METRICS_GUARD_PROTECTED_RE = re.compile(
     r"\b(?:"
-    r"entry[- ]?guard\w*|guard[- ]?(?:node|relay|selection|set|flag|rotation|fraction)|vanguards?|"
+    r"entry[- ]?guard\w*|guard[- ]?(?:node|relay|selection|set|flag|rotation|fraction|defen[cs]\w*)|vanguards?|"
+    r"guard\s+dos|dos\s+defen[cs]\w*|"
+    r"circuit[- ]?clos(?:e(?!\s+(?:metrics?|counters?|gauges?|histograms?|telemetry)\b)|ing\s+(?:activation|trigger|defen[cs]\w*|threshold|limit|behavior|handling|reason))|"
     r"metrics[- ]?port|prometheus|exporter|cli\b|config(?:uration)?\b|torrc|"
     r"circuit\s+build\s+timeout|cbt\b"
     r")\b",
@@ -1466,8 +1468,8 @@ _HOUSEKEEPING_NON_PANIC_RUNTIME_GUARD_RE = re.compile(
 )
 _CONCRETE_PANIC_FAILURE_RE = re.compile(
     r"\b(?:"
-    r"reproduc\w*|stack\s+trace|backtrace|panicked\s+at|"
-    r"panics?\s+(?:when|on|during|if|under|in\s+production|for\s+users?|with\s+malformed|at\s+startup)|"
+    r"reproduc\w*|stack\s+trace|backtrace|"
+    r"(?:panics?|panicked|panicking)\s+(?:at\b|when|while|on|during|if|under|in\s+production|for\s+users?|with\s+malformed|at\s+startup)|"
     r"triggers?\s+(?:a\s+)?panic|causes?\s+(?:a\s+)?panic|"
     r"(?:remote|client|relay|bridge|server|broker|daemon|startup|runtime|production|release)\s+panic\w*"
     r")\b",
@@ -1714,6 +1716,7 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
     if (
         not has_behavior_change
         and not has_material_signal
+        and not has_runtime_fix
         and not has_fuzz_vuln
         and _INTERNAL_CLEANUP_RE.search(cleaned_title)
     ):

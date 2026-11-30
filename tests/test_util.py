@@ -215,6 +215,23 @@ def test_is_housekeeping_item_filters_traits_fuzz_ci_metrics_and_panic_meta_with
             content="Client panics and aborts when parsing crafted descriptor input.",
             kind="gitlab_issue",
         ),
+        _item(
+            title="Merged Arti change adds guard-defense activation metrics",
+            content="Tracks guard-defense activation counters on relay circuits.",
+            kind="gitlab_mr",
+            upstream_state="merged",
+        ),
+        _item(
+            title="Arti parser panicked while parsing malformed descriptor input",
+            content="Parser panicked while parsing malformed input from remote relays.",
+            kind="gitlab_issue",
+        ),
+        _item(
+            title="tor-proto: refactor ChannelHelper trait to fix connection stall",
+            content="Extracts trait while fixing connection stall under load.",
+            kind="gitlab_mr",
+            upstream_state="merged",
+        ),
     ]
     for safe_item in must_keep:
         assert is_housekeeping_item(safe_item) is None, safe_item
