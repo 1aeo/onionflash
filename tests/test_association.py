@@ -1851,6 +1851,10 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
         **advisory,
         "content": "Tails 7.18 fixes a vulnerability never patched in Tails 7.18.",
     }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 fixes a vulnerability never patched in Tails 7.17.1 and never patched in Tails 7.18.",
+    }) is None
 
     adv_row = pending(store, advisory, LATER)
     assert adv_row["cluster_key"] == "release:tails:7.18"

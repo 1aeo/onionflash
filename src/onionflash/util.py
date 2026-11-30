@@ -906,6 +906,14 @@ def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
             lambda m: " " if m.group(1) != match.group(1) else m.group(0),
             raw_after,
         )
+    if any(m_self.group(1) == match.group(1) for m_self in _TAILS_OTHER_VER_NEG_RE.finditer(raw_after)):
+        return True
+    ver_pat = re.compile(rf"\btails\s+v?{re.escape(match.group(1))}\b", re.I)
+    if any(
+        ver_pat.search(part) and _TAILS_NEGATED_FIX_RE.search(part)
+        for part in re.split(r"\band\b", raw_after, flags=re.I)
+    ):
+        return True
     tail = _TAILS_POST_BOUNDARY_RE.split(raw_after, maxsplit=1)[0]
     return bool(_TAILS_NEGATED_FIX_RE.search(tail))
 
