@@ -314,14 +314,33 @@ _NON_FIX_CLOSURE_RE = re.compile(
 )
 _CONFIRMED_FIX_RE = re.compile(
     r"(?:"
-    r"(?<!\bnot\s)(?<!\bno\s)(?<!\bnever\s)\bfixed\s+(?:in|upstream|by\s+(?:commit|mr|merge\s+request|patch|pr|!)|with\s+(?:commit|mr|merge\s+request|patch))\b"
-    r"|(?<!\bnot\s)(?<!\bno\s)(?<!\bnever\s)\b(?:fixed|resolved|closed)\s+(?:by|in|via)\s+(?:https://\S+/-/merge_requests/\d+|!\d+|[0-9a-f]{7,40}\b)"
+    r"\bfixed\s+(?:in|upstream|by\s+(?:commit|mr|merge\s+request|patch|pr|!)|with\s+(?:commit|mr|merge\s+request|patch))\b"
+    r"|\b(?:fixed|resolved|closed)\s+(?:by|in|via)\s+(?:https://\S+/-/merge_requests/\d+|!\d+|[0-9a-f]{7,40}\b)"
     r"|\b(?:https://\S+/-/merge_requests/\d+|fix\s+(?:mr|merge\s+request|patch))\s+(?:was|has\s+been)?\s*merged\b"
-    r"|(?<!\bnot\s)(?<!\bno\s)(?<!\bnever\s)\bmerged\s+(?:the\s+)?fix\b"
+    r"|\bmerged\s+(?:the\s+)?fix\b"
     r")",
     re.IGNORECASE,
 )
+_NEGATED_OR_PROSPECTIVE_FIX_RE = re.compile(
+    r"(?:\b(?:not|no|never|neither|nor|without|unless|if|whether|pending|unmerged|"
+    r"to\s+be|will\s+be|would\s+be|should\s+be|could\s+be|may\s+be|might\s+be|"
+    r"needs?\s+to\s+be|expected\s+to\s+be|planned\s+to\s+be)\b|n['’]t)\s*(?:[a-z]+\s+){0,4}$",
+    re.IGNORECASE,
+)
+_MATCH_NEGATION_RE = re.compile(r"\b(?:not|no|never|unmerged)\b|n['’]t\b", re.IGNORECASE)
 _RELEASE_PROSE_RE = re.compile(r"(?<!\bnot\s)(?<!\bno\s)(?<!\bnever\s)\b(?:released|shipped)\b", re.IGNORECASE)
+
+
+def _has_confirmed_fix(text: str) -> bool:
+    for match in _CONFIRMED_FIX_RE.finditer(text):
+        if _MATCH_NEGATION_RE.search(match.group(0)):
+            continue
+        start = match.start()
+        clause_start = max((text.rfind(sep, 0, start) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
+        window = text[max(clause_start, start - 60) : start]
+        if not _NEGATED_OR_PROSPECTIVE_FIX_RE.search(window):
+            return True
+    return False
 
 
 def _unquoted_closure_text(text: object) -> str:
@@ -346,7 +365,7 @@ def _has_non_fix_closure_label(labels: object) -> bool:
 def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
     """Return the deterministic reconciled state for `payload`, or None when unchanged."""
     old_state = payload.get("state")
-    if old_state not in {"developing", "fixed"}:
+    if not isinstance(old_state, str) or old_state not in {"developing", "fixed"}:
         return None
     linked_payloads: list[tuple[str, dict]] = []
     for item_row in linked_rows:
@@ -365,7 +384,7 @@ def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
             (p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged") or p.get("kind") == "tag"
             for _, p in linked_payloads
         )
-        if has_merged_or_release_item or _CONFIRMED_FIX_RE.search(prose) or _RELEASE_PROSE_RE.search(prose):
+        if has_merged_or_release_item or _has_confirmed_fix(prose) or _RELEASE_PROSE_RE.search(prose):
             return None
         return "resolved"
 
@@ -378,13 +397,15 @@ def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
     if any(p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged" for p in gitlab_items):
         return "merged"
 
+    raw_updates = payload.get("updates")
+    updates_list = raw_updates if isinstance(raw_updates, list) else ()
     texts = [
         payload.get("title"),
         payload.get("summary"),
         payload.get("why_it_matters"),
         *(
             upd.get("text")
-            for upd in (payload.get("updates") or ())
+            for upd in updates_list
             if isinstance(upd, dict)
         ),
     ]
@@ -393,13 +414,14 @@ def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
         has_non_fix_label = has_non_fix_label or _has_non_fix_closure_label(p.get("labels"))
         texts.append(p.get("title"))
         texts.append(_unquoted_closure_text(p.get("source_content", p.get("content"))))
-        for note in p.get("public_comments") or ():
+        raw_comments = p.get("public_comments")
+        for note in (raw_comments if isinstance(raw_comments, list) else ()):
             if isinstance(note, dict):
                 texts.append(_unquoted_closure_text(note.get("body")))
     combined = "\n".join(t for t in texts if isinstance(t, str) and t)
     if has_non_fix_label or _NON_FIX_CLOSURE_RE.search(combined):
         return "resolved"
-    if _CONFIRMED_FIX_RE.search(combined):
+    if _has_confirmed_fix(combined):
         return "fixed"
     return "resolved"
 
@@ -431,7 +453,8 @@ def reconcile_story_states(db, observed: str, *, _complete=None) -> dict:
         payload = saved_object(row["payload_blob"])
         if payload is None or payload.get("origin") == "network-health":
             continue
-        if payload.get("state") not in {"developing", "fixed"}:
+        state = payload.get("state")
+        if not isinstance(state, str) or state not in {"developing", "fixed"}:
             continue
         checked += 1
         linked_rows = db.execute(

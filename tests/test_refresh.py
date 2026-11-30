@@ -1444,3 +1444,105 @@ def test_dedupe_updates_and_refresh_prompt_v5():
     assert "@username" in norm_prompt
     assert "197020/456033" in norm_prompt
     assert "non-redundant" in norm_prompt
+
+
+def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
+    """Guard lifecycle dedup, fuzzy qualifier preservation, negated fix detection, and malformed payloads."""
+    src_a = {"url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/43200", "title": "Issue A"}
+    src_a_note = {"url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/43200#note_1", "title": "Note A"}
+    src_b = {"url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/43201", "title": "Issue B"}
+
+    # 1. Negated closed/merged phrases must not collapse affirmative generic lifecycle updates.
+    neg_closed = [
+        {"at": "2026-11-10T09:00:00Z", "text": "The issue was closed.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "Maintainers clarified the issue was not closed earlier.", "sources": [src_a_note]},
+    ]
+    assert len(render.dedupe_updates(neg_closed)) == 2
+    neg_merged = [
+        {"at": "2026-11-10T09:00:00Z", "text": "The merge request was merged.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "The follow-up patch was not merged yet.", "sources": [src_a_note]},
+    ]
+    assert len(render.dedupe_updates(neg_merged)) == 2
+
+    # 2. Fuzzy overlap must not collapse entries that differ in negation or factual qualifiers.
+    polar_pair = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Tor clients can connect to onion services through the updated circuit path.", "sources": [src_a]},
+        {"at": "2026-11-10T10:00:00Z", "text": "Tor clients can not connect to onion services through the updated circuit path.", "sources": [src_a_note]},
+    ]
+    assert len(render.dedupe_updates(polar_pair)) == 2
+
+    # 3. Adjacent generic lifecycle updates for different sources must not collapse.
+    diff_sources = [
+        {"at": "2026-11-10T09:00:00Z", "text": "The issue was closed.", "sources": [src_a]},
+        {"at": "2026-11-10T10:00:00Z", "text": "Maintainers closed the report on November 10, 2026 as a duplicate.", "sources": [src_b]},
+    ]
+    assert len(render.dedupe_updates(diff_sources)) == 2
+
+    # 4. Reopening collapse is blocked across an intervening closure/merge, allowed otherwise.
+    reopen_across_close = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Maintainers reopened the issue for regression testing.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "The issue was closed on November 11, 2026.", "sources": [src_a_note]},
+        {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
+    ]
+    assert len(render.dedupe_updates(reopen_across_close)) == 3
+    reopen_no_opposite = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Maintainers reopened the issue for regression testing.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "Additional diagnostics were attached.", "sources": [src_a_note]},
+        {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
+    ]
+    assert len(render.dedupe_updates(reopen_no_opposite)) == 2
+
+    # 5 & 6. Negated/prospective fix statements stay resolved, affirmative fixed in -> fixed,
+    # and malformed updates/state fields in stored stories never raise TypeError.
+    with Store(tmp_path / "reconcile_edges.sqlite3") as store:
+        s_not_yet = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43210",
+                title="Pending fix check",
+                content="The bug is not yet fixed in Tor 0.4.9.16.",
+            ),
+            analysis(title="Pending fix check", summary="Not yet fixed.", state="developing", evidence=["not yet fixed in Tor 0.4.9.16"]),
+            key="not-yet",
+        )
+        s_mal_updates = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43211",
+                title="Malformed updates story",
+                content="The bug was fixed in Tor 0.4.9.16.",
+            ),
+            analysis(title="Malformed updates story", summary="Fixed in 0.4.9.16.", state="developing", evidence=["fixed in Tor 0.4.9.16"]),
+            key="mal-upd",
+        )
+        s_mal_state = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43212",
+                title="Malformed state story",
+                content="Closed issue.",
+            ),
+            analysis(title="Malformed state story", summary="Closed issue.", state="developing", evidence=["Closed issue."]),
+            key="mal-state",
+        )
+        with store.db:
+            raw_u = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_mal_updates["id"],)).fetchone()[0])
+            raw_u["updates"] = 1
+            store.db.execute("UPDATE stories SET payload=? WHERE id=?", (json.dumps(raw_u), s_mal_updates["id"]))
+
+            raw_s = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_mal_state["id"],)).fetchone()[0])
+            raw_s["state"] = ["developing"]
+            store.db.execute("UPDATE stories SET payload=? WHERE id=?", (json.dumps(raw_s), s_mal_state["id"]))
+
+        res = reconcile_story_states(store.db, LATER)
+        assert res["updated"] == 2
+        by_id = {s["id"]: s["state"] for s in store.stories()}
+        assert by_id[s_not_yet["id"]] == "resolved"
+        assert by_id[s_mal_updates["id"]] == "fixed"
+        assert by_id[s_mal_state["id"]] == ["developing"]

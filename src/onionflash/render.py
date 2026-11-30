@@ -116,10 +116,30 @@ _GENERIC_LIFECYCLE_RE = re.compile(
     r")\s*[.!]?\s*$",
     re.IGNORECASE,
 )
-_CLOSED_UPDATE_RE = re.compile(r"(?<!\bnot\s)\b(?:was|is|has\s+been|were)?\s*closed\b", re.IGNORECASE)
-_MERGED_UPDATE_RE = re.compile(r"(?<!\bnot\s)(?<!\bun)\b(?:was|is|has\s+been|were)?\s*merged\b", re.IGNORECASE)
+_CLOSED_UPDATE_RE = re.compile(r"\bclosed\b", re.IGNORECASE)
+_MERGED_UPDATE_RE = re.compile(r"\bmerged\b", re.IGNORECASE)
 _REOPENED_UPDATE_RE = re.compile(r"\breopened\b", re.IGNORECASE)
+_NEGATED_WINDOW_RE = re.compile(r"(?:\b(?:not|never|no|without|neither|nor)\b|n['’]t)\s*(?:[a-z]+\s+){0,3}$", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
+_MATERIAL_QUALIFIER_TOKENS = frozenset({
+    "not", "no", "never", "neither", "nor", "none", "without", "cannot", "cant",
+    "wont", "dont", "didnt", "isnt", "wasnt", "arent", "werent", "hasnt", "havent",
+    "couldnt", "shouldnt", "wouldnt", "unconfirmed", "unmerged", "unaffected",
+    "unlikely", "false", "only", "except", "unless", "if", "when", "until",
+    "before", "after", "all", "some", "most", "few", "more", "less", "still",
+    "yet", "already", "reopened", "closed", "merged", "fixed", "resolved",
+})
+_CONTRACTION_NEG_RE = re.compile(r"\b[a-z]+n['’]t\b", re.IGNORECASE)
+
+
+def _has_affirmative_match(pattern: re.Pattern[str], text: str) -> bool:
+    for match in pattern.finditer(text):
+        start = match.start()
+        clause_start = max((text.rfind(sep, 0, start) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
+        window = text[max(clause_start, start - 40) : start]
+        if not _NEGATED_WINDOW_RE.search(window):
+            return True
+    return False
 
 
 def _strip_at_handles(text: object) -> str:
@@ -172,13 +192,21 @@ def _generic_lifecycle_kind(text: str) -> str | None:
 
 
 def _update_lifecycle_kind(text: str) -> str | None:
-    if _REOPENED_UPDATE_RE.search(text):
+    if _has_affirmative_match(_REOPENED_UPDATE_RE, text):
         return "reopened"
-    if _CLOSED_UPDATE_RE.search(text) and not _MERGED_UPDATE_RE.search(text):
+    has_closed = _has_affirmative_match(_CLOSED_UPDATE_RE, text)
+    has_merged = _has_affirmative_match(_MERGED_UPDATE_RE, text)
+    if has_closed and not has_merged:
         return "closed"
-    if _MERGED_UPDATE_RE.search(text) and not _CLOSED_UPDATE_RE.search(text):
+    if has_merged and not has_closed:
         return "merged"
     return _generic_lifecycle_kind(text)
+
+
+def _qualifiers_differ(text_a: str, text_b: str, toks_a: list[str], toks_b: list[str]) -> bool:
+    if bool(_CONTRACTION_NEG_RE.search(text_a)) != bool(_CONTRACTION_NEG_RE.search(text_b)):
+        return True
+    return bool((set(toks_a) ^ set(toks_b)) & _MATERIAL_QUALIFIER_TOKENS)
 
 
 def _adjacent_near_duplicate(a: dict, b: dict) -> str | None:
@@ -191,6 +219,8 @@ def _adjacent_near_duplicate(a: dict, b: dict) -> str | None:
         return "b" if len(b["text"]) > len(a["text"]) else "a"
 
     toks_a, toks_b = _TOKEN_RE.findall(a["text"].casefold()), _TOKEN_RE.findall(b["text"].casefold())
+    if _qualifiers_differ(a["text"], b["text"], toks_a, toks_b):
+        return None
     nums_a = {t for t in toks_a if any(c.isdigit() for c in t)}
     nums_b = {t for t in toks_b if any(c.isdigit() for c in t)}
     shorter_is_a = len(norm_a) <= len(norm_b)
@@ -243,9 +273,12 @@ def dedupe_updates(updates: list[dict]) -> list[dict]:
             if kinds[jdx] != g_kind or generic_kinds[jdx] is not None:
                 continue
             lo, hi = min(idx, jdx), max(idx, jdx)
-            if not (base_sets[idx] & base_sets[jdx]) and hi - lo != 1:
+            if not (base_sets[idx] & base_sets[jdx]):
                 continue
-            if any(kinds[mid] == "reopened" for mid in range(lo + 1, hi)) and g_kind != "reopened":
+            if g_kind == "reopened":
+                if any(kinds[mid] in {"closed", "merged"} for mid in range(lo + 1, hi)):
+                    continue
+            elif any(kinds[mid] == "reopened" for mid in range(lo + 1, hi)):
                 continue
             cleaned[jdx]["sources"] = _merge_update_sources(cleaned[jdx]["sources"], cleaned[idx]["sources"])
             dropped.add(idx)

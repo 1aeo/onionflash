@@ -1806,3 +1806,50 @@ def test_pinned_note_urls_recover_windowed_comments_and_pin_within_budget(tmp_pa
         )
         assert pkt_comments["missing_sources"] == []
         assert any(p.get("url") == old_note["url"] for p in pkt_comments["sources"][0]["passages"])
+
+        # _shares reserves later-ranked floors when total floors fit within budget.
+        assert source_packet._shares([20, 60], [8, 50], 64) == [14, 50]
+        assert source_packet._shares([20, 20, 20], [5, 5, 5], 20) == [6, 7, 7]
+
+        # Multi-source build_packet keeps pinned notes on a second-ranked unit within passage budget.
+        second_url = "https://gitlab.torproject.org/tpo/core/tor/-/work_items/42501"
+        second_note = make_note(301, "Second unit pinned diagnostic note.", author="arma", created_at=LATER, url=second_url)
+        second_item = _compose(
+            _issue(url=second_url, title="Second issue", content="Second issue body. " * 80, updated_at=LATER),
+            [second_note],
+            LATER,
+            source_key="k",
+        )
+        store.ingest(second_item, LATER)
+        second_id = store.db.execute("SELECT id FROM items WHERE url=?", (second_url,)).fetchone()[0]
+        multi_story = {
+            **seeded,
+            "sources": [
+                note_ref,
+                {"id": f"{second_id}:{second_note['id']}", "source_item_id": second_id, "url": second_note["url"], "title": second_note["title"], "published_at": second_note["created_at"]},
+            ],
+        }
+        multi_public = {
+            **seeded,
+            "sources": [
+                {"url": old_note["url"], "title": old_note["title"]},
+                {"url": second_note["url"], "title": second_note["title"]},
+            ],
+        }
+        monkeypatch.setattr(
+            source_packet,
+            "LIMITS",
+            {"max_sources": 4, "max_passages": 6, "passage_chars": 600, "max_source_chars": 24000},
+        )
+        pkt_multi, _ = source_packet.build_packet(
+            store.db,
+            windowed_item,
+            multi_story,
+            multi_public,
+            writer_id,
+            update=False,
+            pinned_note_urls={old_note["url"], second_note["url"]},
+        )
+        assert pkt_multi["missing_sources"] == []
+        all_urls = {p.get("url") for src in pkt_multi["sources"] for p in src["passages"]}
+        assert {old_note["url"], second_note["url"]} <= all_urls

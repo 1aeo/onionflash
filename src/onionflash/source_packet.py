@@ -148,9 +148,19 @@ def _shares(needs, floors, budget):
     others. A source with a floor goes first, gets at least it and takes what the others
     leave; every source keeps two."""
     shares, order = [0] * len(needs), sorted(range(len(needs)), key=lambda index: (not floors[index], needs[index]))
+    eff_floors = [min(need, floor) for need, floor in zip(needs, floors)]
+    floors_fit = sum(eff_floors) <= budget
     for rank, index in enumerate(order):
         later = len(needs) - rank - 1
-        shares[index] = min(needs[index], max(budget // (later + 1), min(floors[index], budget - 2 * later)))
+        later_floors = sum(eff_floors[i] for i in order[rank + 1:])
+        fair = budget // (later + 1)
+        if floors_fit:
+            cap = max(0, budget - later_floors)
+            fair = min(fair, cap)
+            floor_alloc = min(floors[index], max(0, budget - max(2 * later, later_floors)))
+        else:
+            floor_alloc = min(floors[index], budget - 2 * later)
+        shares[index] = min(needs[index], max(fair, floor_alloc))
         budget -= shares[index]
     if order and floors[order[0]]:
         shares[order[0]] += min(needs[order[0]] - shares[order[0]], budget)
