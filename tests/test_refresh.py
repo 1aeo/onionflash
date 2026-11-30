@@ -1506,6 +1506,39 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
     ]
     assert len(render.dedupe_updates(swapped_order)) == 2
 
+    # Backtick code-span case differences stay distinct while identical code spans collapse.
+    code_case_diff = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Updated `CircuitGuard` handling in relay.", "sources": [src_a]},
+        {"at": "2026-11-10T10:00:00Z", "text": "Updated `circuitguard` handling in relay.", "sources": [src_a_note]},
+    ]
+    assert len(render.dedupe_updates(code_case_diff)) == 2
+    code_case_same = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Updated `CircuitGuard` handling in relay.", "sources": [src_a]},
+        {"at": "2026-11-10T10:00:00Z", "text": "Updated `CircuitGuard` handling in relay on November 17, 2026.", "sources": [src_a_note]},
+    ]
+    assert len(render.dedupe_updates(code_case_same)) == 1
+
+    # Differing qualifier counts (Counter) must not collapse.
+    qualifier_count_diff = [
+        {"at": "2026-11-10T09:00:00Z", "text": "The relay circuit path is not failing under normal load.", "sources": [src_a]},
+        {"at": "2026-11-10T10:00:00Z", "text": "The relay circuit path is not not failing under normal load.", "sources": [src_a_note]},
+    ]
+    assert len(render.dedupe_updates(qualifier_count_diff)) == 2
+
+    # Intervening fixed/resolved transitions block collapsing a later reopening.
+    reopen_across_fixed = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Maintainers reopened the issue for regression testing.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "The bug was fixed in Tor 0.4.9.16.", "sources": [src_a_note]},
+        {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
+    ]
+    assert len(render.dedupe_updates(reopen_across_fixed)) == 3
+    reopen_across_resolved = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Maintainers reopened the issue for regression testing.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "Maintainers marked the issue as resolved.", "sources": [src_a_note]},
+        {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
+    ]
+    assert len(render.dedupe_updates(reopen_across_resolved)) == 3
+
     # 5 & 6. Negated/prospective fix statements stay resolved, affirmative fixed in -> fixed,
     # and malformed updates/state/linked-item fields in stored rows never raise TypeError.
     with Store(tmp_path / "reconcile_edges.sqlite3") as store:
@@ -1569,6 +1602,30 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             analysis(title="Malformed linked item story", summary="Closed issue.", state="developing", evidence=["Closed issue."]),
             key="mal-linked",
         )
+        s_partial_unaffected = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43215",
+                title="Relay bug fixed while clients unaffected",
+                content="Tor clients are not affected. The relay bug was fixed in Tor 0.4.9.16.",
+            ),
+            analysis(title="Relay bug fixed while clients unaffected", summary="Relay bug fixed.", state="developing", evidence=["fixed in Tor 0.4.9.16"]),
+            key="partial-unaff",
+        )
+        s_unlikely_rustsec = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/43216",
+                title="RUSTSEC-2026-0592 unlikely exposure",
+                content="Unlikely exposure in RUSTSEC-2026-0592; fixed in upstream crate.",
+            ),
+            analysis(title="RUSTSEC-2026-0592 unlikely exposure", summary="Unlikely exposure.", state="developing", evidence=["Unlikely exposure"]),
+            key="rustsec-unlik",
+        )
         with store.db:
             raw_u = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_mal_updates["id"],)).fetchone()[0])
             raw_u["updates"] = 1
@@ -1583,10 +1640,12 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             store.db.execute("UPDATE items SET payload=? WHERE story_id=?", (json.dumps(raw_li), s_mal_linked["id"]))
 
         res = reconcile_story_states(store.db, LATER)
-        assert res["updated"] == 3
+        assert res["updated"] == 5
         by_id = {s["id"]: s["state"] for s in store.stories()}
         assert by_id[s_not_yet["id"]] == "resolved"
         assert by_id[s_will_only["id"]] == "resolved"
         assert by_id[s_mal_updates["id"]] == "fixed"
         assert by_id[s_mal_state["id"]] == ["developing"]
         assert by_id[s_mal_linked["id"]] == "developing"
+        assert by_id[s_partial_unaffected["id"]] == "fixed"
+        assert by_id[s_unlikely_rustsec["id"]] == "resolved"

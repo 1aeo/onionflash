@@ -297,10 +297,9 @@ def story_refresh_hash(payload: dict) -> str:
 _NON_FIX_CLOSURE_LABELS = frozenset({
     "wontfix", "won't fix", "not a bug", "invalid", "duplicate", "not affected", "unlikely exposure",
 })
-_NON_FIX_CLOSURE_RE = re.compile(
+_STRONG_NON_FIX_CLOSURE_RE = re.compile(
     r"(?:"
     r"\bunlikely\s+exposure\b"
-    r"|\b(?:not\s+affected|unaffected|not\s+vulnerable|false\s+positive)\b"
     r"|\bwon['’]?t\s+fix\b|\bwontfix\b"
     r"|\bnot\s+a\s+bug\b"
     r"|\b(?:closed|marked|resolved|rejected)\s+as\s+invalid\b"
@@ -309,7 +308,14 @@ _NON_FIX_CLOSURE_RE = re.compile(
     r"|\bno\s+evidence\b[^.!?\n]{0,120}\bexploitable\b"
     r"|\bno\s+fix\s+(?:is\s+)?(?:needed|required)\b"
     r"|\bnothing\s+to\s+fix\b"
+    r"|\bfalse\s+positive\b"
     r")",
+    re.IGNORECASE,
+)
+_NON_FIX_CLOSURE_RE = re.compile(
+    r"(?:"
+    r"\b(?:not\s+affected|unaffected|not\s+vulnerable)\b"
+    r"|" + _STRONG_NON_FIX_CLOSURE_RE.pattern + r")",
     re.IGNORECASE,
 )
 _CONFIRMED_FIX_RE = re.compile(
@@ -425,10 +431,12 @@ def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
             if isinstance(note, dict):
                 texts.append(_unquoted_closure_text(note.get("body")))
     combined = "\n".join(t for t in texts if isinstance(t, str) and t)
-    if has_non_fix_label or _NON_FIX_CLOSURE_RE.search(combined):
+    if has_non_fix_label or _STRONG_NON_FIX_CLOSURE_RE.search(combined):
         return "resolved"
     if _has_confirmed_fix(combined):
         return "fixed"
+    if _NON_FIX_CLOSURE_RE.search(combined):
+        return "resolved"
     return "resolved"
 
 

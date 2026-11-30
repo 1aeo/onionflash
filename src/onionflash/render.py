@@ -6,6 +6,7 @@ errors, credentials, and database records never enter the output directory.
 
 from __future__ import annotations
 
+from collections import Counter
 from difflib import SequenceMatcher
 import email.utils
 import html
@@ -120,13 +121,16 @@ _GENERIC_LIFECYCLE_RE = re.compile(
 _CLOSED_UPDATE_RE = re.compile(r"\bclosed\b", re.IGNORECASE)
 _MERGED_UPDATE_RE = re.compile(r"\bmerged\b", re.IGNORECASE)
 _REOPENED_UPDATE_RE = re.compile(r"\breopened\b", re.IGNORECASE)
+_FIXED_UPDATE_RE = re.compile(r"\bfixed\b", re.IGNORECASE)
+_RESOLVED_UPDATE_RE = re.compile(r"\bresolved\b", re.IGNORECASE)
+_CODE_SPAN_RE = re.compile(r"(`[^`]+`)")
 _NON_ASSERTED_LIFECYCLE_RE = re.compile(
     r"(?:\b(?:not|never|no|without|neither|nor|if|whether|unless|until|"
     r"expected|planned|scheduled|proposed|pending|will|would|should|could|may|might|must|to)\b"
     r"|n['’]t)\s*(?:[a-z]+\s+){0,4}$",
     re.IGNORECASE,
 )
-_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*")
 _MATERIAL_QUALIFIER_TOKENS = frozenset({
     "not", "no", "never", "neither", "nor", "none", "without", "cannot", "cant",
     "wont", "dont", "didnt", "isnt", "wasnt", "arent", "werent", "hasnt", "havent",
@@ -187,7 +191,9 @@ def _merge_update_sources(primary: list, secondary: list) -> list[dict]:
 
 
 def _norm_update_text(text: str) -> str:
-    return " ".join(text.split()).strip().rstrip(".!?").casefold()
+    collapsed = " ".join(text.split()).strip().rstrip(".!?")
+    parts = _CODE_SPAN_RE.split(collapsed)
+    return "".join(part if idx % 2 == 1 else part.casefold() for idx, part in enumerate(parts))
 
 
 def _generic_lifecycle_kind(text: str) -> str | None:
@@ -206,13 +212,21 @@ def _update_lifecycle_kind(text: str) -> str | None:
         return "closed"
     if has_merged and not has_closed:
         return "merged"
+    has_fixed = _has_affirmative_match(_FIXED_UPDATE_RE, text)
+    has_resolved = _has_affirmative_match(_RESOLVED_UPDATE_RE, text)
+    if has_fixed and not has_resolved:
+        return "fixed"
+    if has_resolved and not has_fixed:
+        return "resolved"
     return _generic_lifecycle_kind(text)
 
 
 def _qualifiers_differ(text_a: str, text_b: str, toks_a: list[str], toks_b: list[str]) -> bool:
-    if bool(_CONTRACTION_NEG_RE.search(text_a)) != bool(_CONTRACTION_NEG_RE.search(text_b)):
+    if len(_CONTRACTION_NEG_RE.findall(text_a)) != len(_CONTRACTION_NEG_RE.findall(text_b)):
         return True
-    return bool((set(toks_a) ^ set(toks_b)) & _MATERIAL_QUALIFIER_TOKENS)
+    counts_a = Counter(t.casefold() for t in toks_a if t.casefold() in _MATERIAL_QUALIFIER_TOKENS)
+    counts_b = Counter(t.casefold() for t in toks_b if t.casefold() in _MATERIAL_QUALIFIER_TOKENS)
+    return counts_a != counts_b
 
 
 def _is_ordered_subsequence(shorter: list[str], longer: list[str]) -> bool:
@@ -229,7 +243,7 @@ def _adjacent_near_duplicate(a: dict, b: dict) -> str | None:
     if norm_a == norm_b and (shared_sources or a.get("at") == b.get("at")):
         return "b" if len(b["text"]) > len(a["text"]) else "a"
 
-    toks_a, toks_b = _TOKEN_RE.findall(a["text"].casefold()), _TOKEN_RE.findall(b["text"].casefold())
+    toks_a, toks_b = _TOKEN_RE.findall(norm_a), _TOKEN_RE.findall(norm_b)
     if _qualifiers_differ(a["text"], b["text"], toks_a, toks_b):
         return None
     nums_a = {t for t in toks_a if any(c.isdigit() for c in t)}
@@ -289,7 +303,7 @@ def dedupe_updates(updates: list[dict]) -> list[dict]:
             if not (base_sets[idx] & base_sets[jdx]):
                 continue
             if g_kind == "reopened":
-                if any(kinds[mid] in {"closed", "merged"} for mid in range(lo + 1, hi)):
+                if any(kinds[mid] in {"closed", "merged", "fixed", "resolved"} for mid in range(lo + 1, hi)):
                     continue
             elif any(kinds[mid] == "reopened" for mid in range(lo + 1, hi)):
                 continue
