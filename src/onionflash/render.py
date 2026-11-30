@@ -123,7 +123,7 @@ _MERGED_UPDATE_RE = re.compile(r"\bmerged\b", re.IGNORECASE)
 _REOPENED_UPDATE_RE = re.compile(r"\breopened\b", re.IGNORECASE)
 _FIXED_UPDATE_RE = re.compile(
     r"(?:"
-    r"\b(?:was|is|were|are|has\s+been|have\s+been|got)\s+fixed\b(?!-)"
+    r"\b(?:was|is|were|are|got|(?:has|have)\s+(?:[a-z]+\s+){0,2}been)\s+(?:[a-z]+\s+){0,2}fixed\b(?!-)"
     r"|\bfixed\s+(?:the\s+|this\s+|that\s+|a\s+|an\s+|in\s+|by\s+|via\s+|upstream\b|issue\b|bug\b|crash\b|flaw\b|regression\b|vulnerability\b)"
     r"|\bmaintainers?\s+fixed\b"
     r")",
@@ -135,6 +135,11 @@ _NON_ASSERTED_LIFECYCLE_RE = re.compile(
     r"(?:\b(?:not|never|no|without|neither|nor|if|whether|unless|until|"
     r"expected|planned|scheduled|proposed|pending|will|would|should|could|may|might|must|to)\b"
     r"|n['’]t)\s*(?:[a-z]+\s+){0,4}$",
+    re.IGNORECASE,
+)
+_NON_ASSERTED_TOKEN_RE = re.compile(
+    r"\b(?:not|never|no|without|neither|nor|if|whether|unless|until|"
+    r"expected|planned|scheduled|proposed|pending|will|would|should|could|may|might|must)\b|n['’]t\b",
     re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*")
@@ -151,6 +156,8 @@ _CONTRACTION_NEG_RE = re.compile(r"\b[a-z]+n['’]t\b", re.IGNORECASE)
 
 def _has_affirmative_match(pattern: re.Pattern[str], text: str) -> bool:
     for match in pattern.finditer(text):
+        if _NON_ASSERTED_TOKEN_RE.search(match.group(0)):
+            continue
         start = match.start()
         clause_start = max((text.rfind(sep, 0, start) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
         window = text[max(clause_start, start - 50) : start]

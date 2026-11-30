@@ -338,11 +338,11 @@ _NEGATED_OR_PROSPECTIVE_FIX_RE = re.compile(
     re.IGNORECASE,
 )
 _MATCH_NEGATION_RE = re.compile(r"\b(?:not|no|never|unmerged)\b|n['’]t\b", re.IGNORECASE)
-_RELEASE_PROSE_RE = re.compile(r"(?<!\bnot\s)(?<!\bno\s)(?<!\bnever\s)\b(?:released|shipped)\b", re.IGNORECASE)
+_RELEASE_PROSE_RE = re.compile(r"\b(?:released|shipped)\b", re.IGNORECASE)
 
 
-def _has_confirmed_fix(text: str) -> bool:
-    for match in _CONFIRMED_FIX_RE.finditer(text):
+def _has_asserted_match(pattern: re.Pattern[str], text: str) -> bool:
+    for match in pattern.finditer(text):
         if _MATCH_NEGATION_RE.search(match.group(0)):
             continue
         start = match.start()
@@ -351,6 +351,14 @@ def _has_confirmed_fix(text: str) -> bool:
         if not _NEGATED_OR_PROSPECTIVE_FIX_RE.search(window):
             return True
     return False
+
+
+def _has_confirmed_fix(text: str) -> bool:
+    return _has_asserted_match(_CONFIRMED_FIX_RE, text)
+
+
+def _has_release_evidence(text: str) -> bool:
+    return _has_asserted_match(_RELEASE_PROSE_RE, text)
 
 
 def _unquoted_closure_text(text: object) -> str:
@@ -442,7 +450,7 @@ def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
             (p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged") or p.get("kind") == "tag"
             for _, p in linked_payloads
         )
-        if has_merged_or_release_item or _has_confirmed_fix(fix_evidence) or _RELEASE_PROSE_RE.search(prose):
+        if has_merged_or_release_item or _has_confirmed_fix(fix_evidence) or _has_release_evidence(fix_evidence):
             return None
         return "resolved"
 

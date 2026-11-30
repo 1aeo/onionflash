@@ -1547,6 +1547,20 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
     ]
     assert len(render.dedupe_updates(reopen_with_fixed_point)) == 2
 
+    # Passive fix forms with intervening adverbs act as reopening barriers, while negated ones do not.
+    reopen_across_adverb_fix = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Maintainers reopened the issue for regression testing.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "The issue has now been fixed.", "sources": [src_a_note]},
+        {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
+    ]
+    assert len(render.dedupe_updates(reopen_across_adverb_fix)) == 3
+    reopen_across_neg_fix = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Maintainers reopened the issue for regression testing.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "The issue has not yet been fixed.", "sources": [src_a_note]},
+        {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
+    ]
+    assert len(render.dedupe_updates(reopen_across_neg_fix)) == 2
+
     # 5 & 6. Negated/prospective fix statements stay resolved, affirmative fixed in -> fixed,
     # and malformed updates/state/linked-item fields in stored rows never raise TypeError.
     with Store(tmp_path / "reconcile_edges.sqlite3") as store:
@@ -1658,6 +1672,18 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             analysis(title="False positive report", summary="Closed after check.", state="developing", evidence=["false positive"]),
             key="aff-fp",
         )
+        s_fixed_with_linked_release = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43219",
+                title="Relay fix with unaffected clients",
+                content="Tor 0.4.9.16 was released.",
+            ),
+            analysis(title="Relay fix with unaffected clients", summary="Clients are not affected.", state="fixed", evidence=["Tor 0.4.9.16 was released."]),
+            key="linked-rel",
+        )
         with store.db:
             raw_u = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_mal_updates["id"],)).fetchone()[0])
             raw_u["updates"] = 1
@@ -1683,6 +1709,7 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
         assert by_id[s_unlikely_rustsec["id"]] == "resolved"
         assert by_id[s_not_fp["id"]] == "fixed"
         assert by_id[s_aff_fp["id"]] == "resolved"
+        assert by_id[s_fixed_with_linked_release["id"]] == "fixed"
 
         # Repeated reconciliation of unaffected-client fixture with linked fix evidence produces 0 transitions.
         res2 = reconcile_story_states(store.db, LATER)
