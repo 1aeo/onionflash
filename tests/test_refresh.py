@@ -1571,6 +1571,16 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
         ]
         assert len(render.dedupe_updates(reopen_across_non_completed)) == 2
 
+    # Unrelated progressive wording earlier in the clause must not hide a completed closure.
+    reopen_after_tested_closed = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Maintainers reopened the issue after reproducing the crash.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "After being tested the issue was closed.", "sources": [src_a_note]},
+        {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
+    ]
+    deduped_tested_closed = render.dedupe_updates(reopen_after_tested_closed)
+    assert len(deduped_tested_closed) == 3
+    assert render._newest_updates({"updates": deduped_tested_closed})[0]["text"] == "The issue was reopened."
+
     # 5 & 6. Negated/prospective fix statements stay resolved, affirmative fixed in -> fixed,
     # and malformed updates/state/linked-item fields in stored rows never raise TypeError.
     with Store(tmp_path / "reconcile_edges.sqlite3") as store:
