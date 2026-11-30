@@ -1797,6 +1797,18 @@ def test_tails_security_advisory_unifies_with_fixed_release_story(context):
     }) is None
     assert tails_advisory_target_version({
         **advisory,
+        "content": "Tails 7.18 does not include fixes for these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 lacks fixes for these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
+        "content": "Tails 7.18 has no fixes for these vulnerabilities.",
+    }) is None
+    assert tails_advisory_target_version({
+        **advisory,
         "content": "Tails 7.18 did not fix or address these vulnerabilities.",
     }) is None
     assert tails_advisory_target_version({

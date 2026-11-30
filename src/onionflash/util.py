@@ -733,7 +733,8 @@ _TAILS_NEGATED_FIX_RE = re.compile(
     r"(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*|(?:include|contain|ship|have|provide)\s+(?:a\s+|any\s+)?fix\w*)|"
     r"fails?\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
     r"failed\s+to\s+(?:fix\w*|resolv\w*|address\w*|patch\w*|correct\w*)|"
-    r"no\s+fix|never\s+(?:fixed|resolved|addressed|patched|corrected)|unpatched|unaffected)\b",
+    r"(?:no|lacks?|without)\s+(?:a\s+|any\s+)?fix(?:es)?|never\s+(?:fixed|resolved|addressed|patched|corrected)|"
+    r"unpatched|unaffected)\b",
     re.I,
 )
 _DIRAUTH_SECURITY_OR_DOS_RE = re.compile(
@@ -866,7 +867,12 @@ _TAILS_NEW_FIX_STMT_RE = re.compile(
     re.I,
 )
 _TAILS_POST_BOUNDARY_RE = re.compile(
-    r"\band\b|\b(?:that|which|fixes|resolves|addresses|patches|corrects)\b|\b\d+\.\d+(?:\.\d+)?\b",
+    r"\band\b|\b(?:that|which)\b|\b\d+\.\d+(?:\.\d+)?\b",
+    re.I,
+)
+_TAILS_AFFIRMATIVE_TAIL_RE = re.compile(
+    r"^\s*(?:now\s+|finally\s+|also\s+|fully\s+)?(?:fixes|resolves|addresses|patches|corrects|"
+    r"(?:includes?|contains?|ships?|provides?)\s+(?:a\s+|the\s+)?fix(?:es)?)\b",
     re.I,
 )
 
@@ -880,7 +886,11 @@ def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
             last_end = prev.start() + 3
     if _TAILS_NEGATED_FIX_RE.search(segment[last_end:]):
         return True
+    if match.end() > match.end(1):
+        return False
     tail = _TAILS_POST_BOUNDARY_RE.split(subclause[match.end() :], maxsplit=1)[0]
+    if _TAILS_AFFIRMATIVE_TAIL_RE.match(tail):
+        return False
     return bool(_TAILS_NEGATED_FIX_RE.search(tail))
 
 
