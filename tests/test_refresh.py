@@ -1539,6 +1539,14 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
     ]
     assert len(render.dedupe_updates(reopen_across_resolved)) == 3
 
+    # Isolated "fixed-point" mention is not a completed fix transition, so reopening collapse remains allowed.
+    reopen_with_fixed_point = [
+        {"at": "2026-11-10T09:00:00Z", "text": "Maintainers reopened the issue for regression testing.", "sources": [src_a]},
+        {"at": "2026-11-11T09:00:00Z", "text": "Maintainers traced the crash to fixed-point arithmetic.", "sources": [src_a_note]},
+        {"at": "2026-11-12T09:00:00Z", "text": "The issue was reopened.", "sources": [src_a]},
+    ]
+    assert len(render.dedupe_updates(reopen_with_fixed_point)) == 2
+
     # 5 & 6. Negated/prospective fix statements stay resolved, affirmative fixed in -> fixed,
     # and malformed updates/state/linked-item fields in stored rows never raise TypeError.
     with Store(tmp_path / "reconcile_edges.sqlite3") as store:
@@ -1626,6 +1634,30 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             analysis(title="RUSTSEC-2026-0592 unlikely exposure", summary="Unlikely exposure.", state="developing", evidence=["Unlikely exposure"]),
             key="rustsec-unlik",
         )
+        s_not_fp = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43217",
+                title="Confirmed bug after triage",
+                content="The finding was not a false positive. The relay bug was fixed in Tor 0.4.9.16.",
+            ),
+            analysis(title="Confirmed bug after triage", summary="Relay bug confirmed.", state="developing", evidence=["fixed in Tor 0.4.9.16"]),
+            key="not-fp",
+        )
+        s_aff_fp = seed_story(
+            store,
+            item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/43218",
+                title="False positive report",
+                content="Closed as a false positive.",
+            ),
+            analysis(title="False positive report", summary="Closed after check.", state="developing", evidence=["false positive"]),
+            key="aff-fp",
+        )
         with store.db:
             raw_u = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_mal_updates["id"],)).fetchone()[0])
             raw_u["updates"] = 1
@@ -1640,7 +1672,7 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
             store.db.execute("UPDATE items SET payload=? WHERE story_id=?", (json.dumps(raw_li), s_mal_linked["id"]))
 
         res = reconcile_story_states(store.db, LATER)
-        assert res["updated"] == 5
+        assert res["updated"] == 7
         by_id = {s["id"]: s["state"] for s in store.stories()}
         assert by_id[s_not_yet["id"]] == "resolved"
         assert by_id[s_will_only["id"]] == "resolved"
@@ -1649,3 +1681,10 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
         assert by_id[s_mal_linked["id"]] == "developing"
         assert by_id[s_partial_unaffected["id"]] == "fixed"
         assert by_id[s_unlikely_rustsec["id"]] == "resolved"
+        assert by_id[s_not_fp["id"]] == "fixed"
+        assert by_id[s_aff_fp["id"]] == "resolved"
+
+        # Repeated reconciliation of unaffected-client fixture with linked fix evidence produces 0 transitions.
+        res2 = reconcile_story_states(store.db, LATER)
+        assert res2["updated"] == 0
+        assert {s["id"]: s["state"] for s in store.stories()}[s_partial_unaffected["id"]] == "fixed"

@@ -308,8 +308,12 @@ _STRONG_NON_FIX_CLOSURE_RE = re.compile(
     r"|\bno\s+evidence\b[^.!?\n]{0,120}\bexploitable\b"
     r"|\bno\s+fix\s+(?:is\s+)?(?:needed|required)\b"
     r"|\bnothing\s+to\s+fix\b"
-    r"|\bfalse\s+positive\b"
     r")",
+    re.IGNORECASE,
+)
+_FALSE_POSITIVE_RE = re.compile(r"\bfalse\s+positive\b", re.IGNORECASE)
+_FALSE_POSITIVE_NEG_RE = re.compile(
+    r"(?:\b(?:not|no|never|neither|nor|without)\b|n['’]t)\s*(?:[a-z]+\s+){0,3}$",
     re.IGNORECASE,
 )
 _NON_FIX_CLOSURE_RE = re.compile(
@@ -368,47 +372,25 @@ def _has_non_fix_closure_label(labels: object) -> bool:
     return False
 
 
-def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
-    """Return the deterministic reconciled state for `payload`, or None when unchanged."""
-    old_state = payload.get("state")
-    if not isinstance(old_state, str) or old_state not in {"developing", "fixed"}:
-        return None
-    linked_payloads: list[tuple[str, dict]] = []
-    for item_row in linked_rows:
-        item_payload = saved_object(item_row["payload_blob"])
-        if item_payload is None:
-            return None
-        linked_payloads.append((item_row["status"], item_payload))
+def _has_affirmative_false_positive(text: str) -> bool:
+    for match in _FALSE_POSITIVE_RE.finditer(text):
+        start = match.start()
+        clause_start = max((text.rfind(sep, 0, start) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
+        window = text[max(clause_start, start - 40) : start]
+        if not _FALSE_POSITIVE_NEG_RE.search(window):
+            return True
+    return False
 
-    if old_state == "fixed":
-        prose = "\n".join(
-            part for part in (payload.get("title"), payload.get("summary")) if isinstance(part, str) and part
-        )
-        if not _NON_FIX_CLOSURE_RE.search(prose):
-            return None
-        has_merged_or_release_item = any(
-            (p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged") or p.get("kind") == "tag"
-            for _, p in linked_payloads
-        )
-        if has_merged_or_release_item or _has_confirmed_fix(prose) or _RELEASE_PROSE_RE.search(prose):
-            return None
-        return "resolved"
 
-    # old_state == "developing"
-    if not linked_payloads or any(not isinstance(st, str) or st not in {"published", "ignored"} for st, _ in linked_payloads):
-        return None
-    for _, p in linked_payloads:
-        if not isinstance(p.get("kind"), str):
-            return None
-    gitlab_items = [p for _, p in linked_payloads if p.get("kind") in {"gitlab_issue", "gitlab_mr"}]
-    if not gitlab_items or any(
-        not isinstance(p.get("upstream_state"), str) or p.get("upstream_state") not in {"closed", "merged"}
-        for p in gitlab_items
-    ):
-        return None
-    if any(p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged" for p in gitlab_items):
-        return "merged"
+def _has_strong_non_fix_closure(text: str) -> bool:
+    return bool(_STRONG_NON_FIX_CLOSURE_RE.search(text)) or _has_affirmative_false_positive(text)
 
+
+def _has_non_fix_closure(text: str) -> bool:
+    return bool(_NON_FIX_CLOSURE_RE.search(text)) or _has_affirmative_false_positive(text)
+
+
+def _collect_reconcile_texts(payload: dict, gitlab_items: list[dict]) -> tuple[str, bool]:
     raw_updates = payload.get("updates")
     updates_list = raw_updates if isinstance(raw_updates, list) else ()
     texts = [
@@ -430,12 +412,61 @@ def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
         for note in (raw_comments if isinstance(raw_comments, list) else ()):
             if isinstance(note, dict):
                 texts.append(_unquoted_closure_text(note.get("body")))
-    combined = "\n".join(t for t in texts if isinstance(t, str) and t)
-    if has_non_fix_label or _STRONG_NON_FIX_CLOSURE_RE.search(combined):
+    return "\n".join(t for t in texts if isinstance(t, str) and t), has_non_fix_label
+
+
+def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
+    """Return the deterministic reconciled state for `payload`, or None when unchanged."""
+    old_state = payload.get("state")
+    if not isinstance(old_state, str) or old_state not in {"developing", "fixed"}:
+        return None
+    linked_payloads: list[tuple[str, dict]] = []
+    for item_row in linked_rows:
+        item_payload = saved_object(item_row["payload_blob"])
+        if item_payload is None:
+            return None
+        linked_payloads.append((item_row["status"], item_payload))
+
+    if old_state == "fixed":
+        prose = "\n".join(
+            part for part in (payload.get("title"), payload.get("summary")) if isinstance(part, str) and part
+        )
+        if not _has_non_fix_closure(prose):
+            return None
+        gitlab_items = [
+            p for _, p in linked_payloads
+            if isinstance(p.get("kind"), str) and p.get("kind") in {"gitlab_issue", "gitlab_mr"}
+        ]
+        fix_evidence, _ = _collect_reconcile_texts(payload, gitlab_items)
+        has_merged_or_release_item = any(
+            (p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged") or p.get("kind") == "tag"
+            for _, p in linked_payloads
+        )
+        if has_merged_or_release_item or _has_confirmed_fix(fix_evidence) or _RELEASE_PROSE_RE.search(prose):
+            return None
+        return "resolved"
+
+    # old_state == "developing"
+    if not linked_payloads or any(not isinstance(st, str) or st not in {"published", "ignored"} for st, _ in linked_payloads):
+        return None
+    for _, p in linked_payloads:
+        if not isinstance(p.get("kind"), str):
+            return None
+    gitlab_items = [p for _, p in linked_payloads if p.get("kind") in {"gitlab_issue", "gitlab_mr"}]
+    if not gitlab_items or any(
+        not isinstance(p.get("upstream_state"), str) or p.get("upstream_state") not in {"closed", "merged"}
+        for p in gitlab_items
+    ):
+        return None
+    if any(p.get("kind") == "gitlab_mr" and p.get("upstream_state") == "merged" for p in gitlab_items):
+        return "merged"
+
+    combined, has_non_fix_label = _collect_reconcile_texts(payload, gitlab_items)
+    if has_non_fix_label or _has_strong_non_fix_closure(combined):
         return "resolved"
     if _has_confirmed_fix(combined):
         return "fixed"
-    if _NON_FIX_CLOSURE_RE.search(combined):
+    if _has_non_fix_closure(combined):
         return "resolved"
     return "resolved"
 

@@ -121,7 +121,14 @@ _GENERIC_LIFECYCLE_RE = re.compile(
 _CLOSED_UPDATE_RE = re.compile(r"\bclosed\b", re.IGNORECASE)
 _MERGED_UPDATE_RE = re.compile(r"\bmerged\b", re.IGNORECASE)
 _REOPENED_UPDATE_RE = re.compile(r"\breopened\b", re.IGNORECASE)
-_FIXED_UPDATE_RE = re.compile(r"\bfixed\b", re.IGNORECASE)
+_FIXED_UPDATE_RE = re.compile(
+    r"(?:"
+    r"\b(?:was|is|were|are|has\s+been|have\s+been|got)\s+fixed\b(?!-)"
+    r"|\bfixed\s+(?:the\s+|this\s+|that\s+|a\s+|an\s+|in\s+|by\s+|via\s+|upstream\b|issue\b|bug\b|crash\b|flaw\b|regression\b|vulnerability\b)"
+    r"|\bmaintainers?\s+fixed\b"
+    r")",
+    re.IGNORECASE,
+)
 _RESOLVED_UPDATE_RE = re.compile(r"\bresolved\b", re.IGNORECASE)
 _CODE_SPAN_RE = re.compile(r"(`[^`]+`)")
 _NON_ASSERTED_LIFECYCLE_RE = re.compile(
