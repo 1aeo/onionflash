@@ -3755,3 +3755,49 @@ def test_prose_craft_cleanup_generic_boilerplate_and_platform_conflation_integra
     assert "by arma." in out_mi_pol["summary"] and "@arma" not in out_mi_pol["summary"]
     assert out_mi_pol["why_it_matters"] == ""
     assert w_mi_pol.clears == 1
+
+    # 3. Best-of-2 fallback preserves raw handle-led penalty for @external_contributor_90210 after @ stripping.
+    ext_ev = "Relay descriptor timeout reported during bootstrap."
+    ext_src = item(
+        kind="gitlab_issue",
+        product="arti",
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/1995",
+        title="Arti relay descriptor timeout",
+        content=ext_ev,
+        labels=[],
+    )
+    cand_raw_at_underscore = analysis(
+        title="@external_contributor_90210 reports Arti relay descriptor timeout",
+        summary="Contributor @external_contributor_90210 reports an Arti relay descriptor timeout.",
+        why_it_matters="",
+        products=["arti"],
+        evidence=[ext_ev],
+    )
+    cand_clean_ext = analysis(
+        title="Arti relay descriptor timeout reported",
+        summary="An Arti relay descriptor timeout occurs during bootstrap.",
+        why_it_matters="",
+        products=["arti"],
+        evidence=[ext_ev],
+    )
+    w_ext_bo = Analyzer(cfg, best_of=2, editorial_polish=False, metadata_impact_pass=False)
+    w_ext_bo.client = FakeLLM(cand_raw_at_underscore, cand_clean_ext, CompletionDeferred("selector timeout"))
+    assert w_ext_bo.analyze(ext_src)["title"] == cand_clean_ext["title"]
+
+    # 4. Metadata-impact introducing platform component conflation falls back cleanly even with polish disabled.
+    w_tb_mi = Analyzer(cfg, metadata_impact_pass=True, editorial_polish=False)
+    w_tb_mi.client = FakeLLM(
+        cand_separated,
+        {
+            "category": "release",
+            "priority": "normal",
+            "confidence": "confirmed",
+            "state": "released",
+            "products": ["tor-browser"],
+            "tags": ["release"],
+            "why_it_matters": "Android users receive Firefox ESR security fixes.",
+        },
+    )
+    out_tb_mi = w_tb_mi.analyze(tb_src)
+    assert out_tb_mi["why_it_matters"] == ""
+    assert out_tb_mi["summary"] == cand_separated["summary"]

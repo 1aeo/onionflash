@@ -588,7 +588,7 @@ _LOWERCASE_LEAD_IDENTIFIERS = frozenset({
 _NON_CRATE_HYPHEN_PRODUCTS = frozenset({"tor-browser", "tor-project", "tor-spec", "tor-specification"})
 _CRATE_LEAD_RE = re.compile(r"^(?:tor|arti)-[a-z0-9-]+$")
 _AT_HANDLE_TOKEN_RE = re.compile(
-    r"(`+[^`\n]*?`+)"
+    r"((?P<bt>`+)[^\n]*?(?<!`)(?P=bt)(?!`))"
     r"|(https?://(?:[^\s<>\"'()]+|\([^\s<>\"'()]*\))+)"
     r"|(?<![A-Za-z0-9._%+-])@([A-Za-z0-9][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-]*@)"
 )
@@ -634,7 +634,7 @@ def strip_at_handles(text: str) -> str:
         return text
 
     def _replace(match: re.Match[str]) -> str:
-        code, url, handle = match.group(1), match.group(2), match.group(3)
+        code, url, handle = match.group(1), match.group(3), match.group(4)
         if code is not None:
             return code
         if url is not None:

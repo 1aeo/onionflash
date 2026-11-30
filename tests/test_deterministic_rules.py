@@ -1982,13 +1982,13 @@ def test_prose_craft_tracker_handle_capitalization_boilerplate_and_platform_rule
         "Reported by @dgoulet, @arma, @gman999, and @HotDogTorFan (@dgoulet's patch). "
         "Keep user@example.org, https://gitlab.torproject.org/@dgoulet, "
         "https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/, "
-        "tor@cadcd0d3, @alice@mastodon.social, and `@dgoulet` intact."
+        "tor@cadcd0d3, @alice@mastodon.social, `@dgoulet`, ``@alice``, and `` `@alice` `` intact."
     )
     expected = (
         "Reported by dgoulet, arma, gman999, and HotDogTorFan (dgoulet's patch). "
         "Keep user@example.org, https://gitlab.torproject.org/@dgoulet, "
         "https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/, "
-        "tor@cadcd0d3, @alice@mastodon.social, and `@dgoulet` intact."
+        "tor@cadcd0d3, @alice@mastodon.social, `@dgoulet`, ``@alice``, and `` `@alice` `` intact."
     )
     assert llm.strip_at_handles(raw) == expected
 

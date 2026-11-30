@@ -1380,7 +1380,9 @@ class Analyzer(CompletionClient):
         return build_long_thread_digest(item, llm_call=_digest_call)
 
     @staticmethod
-    def _candidate_craft_score(candidate: dict, source: dict | None = None) -> tuple:
+    def _candidate_craft_score(
+        candidate: dict, source: dict | None = None, *, raw_title: str | None = None
+    ) -> tuple:
         """Score one story draft deterministically on headline/prose craft (lower is better)."""
         title = str(candidate.get("title") or "")
         summary = str(candidate.get("summary") or "")
@@ -1390,9 +1392,12 @@ class Analyzer(CompletionClient):
             if source is not None
             else False
         )
+        handle_led = has_handle_led_title(title) or (
+            isinstance(raw_title, str) and has_handle_led_title(raw_title)
+        )
         return (
             has_tracker_opener(title),
-            has_handle_led_title(title),
+            handle_led,
             has_tracker_summary_opener(summary),
             conflated,
             is_generic_impact_boilerplate(summary, wim),
@@ -1409,6 +1414,7 @@ class Analyzer(CompletionClient):
         *,
         is_update: bool,
         source: dict | None = None,
+        raw_titles: list[str] | tuple[str, ...] | None = None,
     ) -> int:
         """Pick the strongest validated draft via the editorial selector, falling back cleanly."""
         if len(candidates) <= 1:
@@ -1419,7 +1425,11 @@ class Analyzer(CompletionClient):
             if is_update
             else min(
                 range(len(candidates)),
-                key=lambda i: self._candidate_craft_score(candidates[i], craft_source),
+                key=lambda i: self._candidate_craft_score(
+                    candidates[i],
+                    craft_source,
+                    raw_title=(raw_titles[i] if raw_titles is not None and i < len(raw_titles) else None),
+                ),
             )
         )
         if self.deadline is not None and self.clock() >= self.deadline:
@@ -1595,6 +1605,13 @@ class Analyzer(CompletionClient):
             source,
             products,
         )
+        draft_prose = "\n".join(str(draft.get(k) or "") for k in ("title", "summary", "why_it_matters"))
+        merged_prose = "\n".join(str(merged.get(k) or "") for k in ("title", "summary", "why_it_matters"))
+        if (
+            not has_platform_component_conflation(draft_prose, source)
+            and has_platform_component_conflation(merged_prose, source)
+        ):
+            raise AnalysisError("Metadata/impact introduced platform component conflation")
         return validate_analysis(merged, source, base_schema), stated
 
     def _refine_metadata_and_impact(
@@ -1654,6 +1671,13 @@ class Analyzer(CompletionClient):
             source,
             products,
         )
+        draft_prose = "\n".join(str(draft.get(k) or "") for k in ("title", "summary", "why_it_matters"))
+        merged_prose = "\n".join(str(merged.get(k) or "") for k in ("title", "summary", "why_it_matters"))
+        if (
+            not has_platform_component_conflation(draft_prose, source)
+            and has_platform_component_conflation(merged_prose, source)
+        ):
+            raise AnalysisError("Metadata/impact introduced platform component conflation")
         return validate_analysis(merged, source, base_schema), stated
 
     def polish_draft(self, draft: dict, bounded: dict, source: dict, base_schema: dict = SCHEMA) -> dict:
@@ -1722,12 +1746,14 @@ class Analyzer(CompletionClient):
         else:
             self._admit()
 
-            def _run_slot(slot_index: int) -> tuple[tuple[dict, int, str] | None, BaseException | None]:
+            def _run_slot(slot_index: int) -> tuple[tuple[dict, int, str, str] | None, BaseException | None]:
                 slot_prompt = _slot_prompt(prompt, slot_index, is_update=is_update)
                 slot_llm = self._slot_llm_settings(slot_index)
                 try:
                     slot_reply = self._complete_with_settings(slot_llm, slot_prompt, payload, schema, schema_name)
-                    return self._validate_candidate(slot_reply, source, base_schema, schema, is_update=is_update), None
+                    raw_title = str(slot_reply.get("title") or "") if isinstance(slot_reply, dict) else ""
+                    validated = self._validate_candidate(slot_reply, source, base_schema, schema, is_update=is_update)
+                    return (*validated, raw_title), None
                 except BaseException as exc:
                     if not isinstance(exc, Exception):
                         raise
@@ -1748,12 +1774,17 @@ class Analyzer(CompletionClient):
                 non_deferred = next((e for e in errors if not isinstance(e, CompletionDeferred)), None)
                 raise (retryable or first_analysis or non_deferred or errors[0])
             if len(valid) == 1:
-                result, clears, stated_clean = valid[0]
+                result, clears, stated_clean, _ = valid[0]
             else:
                 winner_idx = self._select_winner(
-                    [cand for cand, _, _ in valid], bounded, prior, is_update=is_update, source=source
+                    [cand for cand, _, _, _ in valid],
+                    bounded,
+                    prior,
+                    is_update=is_update,
+                    source=source,
+                    raw_titles=[rt for _, _, _, rt in valid],
                 )
-                result, clears, stated_clean = valid[winner_idx]
+                result, clears, stated_clean, _ = valid[winner_idx]
 
         if not is_update:
             if (
