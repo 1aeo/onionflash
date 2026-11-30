@@ -4578,6 +4578,27 @@ def test_developer_role_application_issue_and_final_hold_and_same_story_speciali
         review_gate._specialist_same_story_consensus(
             [
                 {"specialist": "grounding_status", "request": 2, "result": verdict("approve", same_story=existing_story["id"])},
+                {
+                    "specialist": "novelty_news",
+                    "request": 3,
+                    "result": verdict(
+                        "hold",
+                        criterion="new_information",
+                        reason=f"Ambiguous relation to {existing_story['id']}.",
+                        same_story=None,
+                    ),
+                },
+            ],
+            review.InconsistentReview(same_story=None, consistent_routing=False),
+            routed_rec["candidate"],
+            prep_routed,
+        )
+        is None
+    )
+    assert (
+        review_gate._specialist_same_story_consensus(
+            [
+                {"specialist": "grounding_status", "request": 2, "result": verdict("approve", same_story=existing_story["id"])},
                 {"specialist": "novelty_news", "request": 3, "result": verdict("approve", same_story=existing_story["id"])},
             ],
             review.InconsistentReview(

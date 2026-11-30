@@ -2265,8 +2265,10 @@ def _specialist_same_story_consensus(
     recent_set = set(recent_ids)
     for comp in completed:
         res = comp["result"]
+        if res["verdict"] == "hold":
+            continue
         sid = res.get("same_story")
-        if isinstance(sid, str) and sid in recent_set and res["verdict"] != "hold":
+        if isinstance(sid, str) and sid in recent_set:
             votes[sid] = votes.get(sid, 0) + 1
         elif res["criteria"]["new_information"]["outcome"] == "fail":
             reason = res["criteria"]["new_information"]["reason"]
