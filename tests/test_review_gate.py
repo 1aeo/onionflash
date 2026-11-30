@@ -4329,3 +4329,382 @@ def test_can_route_blocks_nickname_only_dirauth_mismatch_and_allows_shared_topic
     )
     assert review_gate._can_route(arti_ip_prep["candidate"], arti_ip_prep, verdict("approve", same_story=ip_story["id"]), ip_story["id"]) is True
     assert review_gate._can_route(arti_ip_prep["candidate"], arti_ip_prep, verdict("approve", same_story=ntp_story["id"]), ntp_story["id"]) is False
+
+
+def test_developer_role_application_issue_and_final_hold_and_same_story_specialist_recovery(llm_context):
+    """Enforce developer-role repair/hold deterministically and recover specialist same_story inconsistencies cleanly."""
+    cfg, store = llm_context
+    assert review_gate.MAX_SPECIALIST_REVIEW_REQUESTS == 21
+    now_at = DATE
+
+    # 1) Candidate inventing "Tor Project developer <Name>" on authority="project-sender" receives application_issue
+    # during review; approving anyway is deterministically blocked by final_holds("unsubstantiated_developer_role").
+    sender_row = pending(
+        store,
+        item(
+            id="https://gitlab.torproject.org/tpo/core/tor/-/issues/9901",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/issues/9901",
+            kind="gitlab_issue",
+            authority="project-sender",
+            author="arivera",
+            title="Relay memory growth under bursty circuits",
+            content="Alex Rivera reports relay memory growth under bursty circuits.",
+            published_at=now_at,
+            updated_at=now_at,
+        ),
+        now_at,
+    )
+    bad_role_cand = analysis(
+        title="Tor Project developer Alex Rivera reports relay memory growth",
+        summary="Tor Project developer Alex Rivera filed an issue on relay memory growth under bursty circuits.",
+        why_it_matters="Relay operators may see elevated memory usage during bursts.",
+        products=["tor"],
+        evidence=["Alex Rivera reports relay memory growth under bursty circuits."],
+    )
+
+    class _BadRoleApprover:
+        def __init__(self):
+            self.issues = []
+
+        def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
+                   specialist=None, validation_error=None, on_request=None):
+            if on_request:
+                on_request(1)
+            self.issues.append(issue)
+            return verdict("approve")
+
+    bad_approver = _BadRoleApprover()
+    res_held = review_gate.process_item(
+        cfg, store, sender_row, Writer(bad_role_cand), bad_approver,
+        parallel_verify=True, reviewer_factory=lambda: bad_approver, specialists=3,
+    )
+    assert res_held["status"] == "held"
+    assert any(i and "Alex Rivera" in i for i in bad_approver.issues)
+    assert json.loads(job(store, sender_row)["record_json"])["hold_code"] == "unsubstantiated_developer_role"
+
+    # 2) Returning a targeted revise stripping the unsubstantiated developer title verifies and publishes cleanly.
+    sender_row_fix = pending(
+        store,
+        item(
+            id="https://gitlab.torproject.org/tpo/core/tor/-/issues/9902",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/issues/9902",
+            kind="gitlab_issue",
+            authority="project-sender",
+            author="cmorgan",
+            title="Guard selection fallback timeout issue",
+            content="Casey Morgan reports guard selection fallback timeout edge case.",
+            published_at=now_at,
+            updated_at=now_at,
+        ),
+        now_at,
+    )
+    bad_role_fix_cand = analysis(
+        title="Tor Project developer Casey Morgan reports guard selection timeout",
+        summary="Tor developer Casey Morgan filed an issue on guard selection fallback timeout.",
+        why_it_matters="Clients may stall during guard fallback if timeouts align.",
+        products=["tor"],
+        evidence=["Casey Morgan reports guard selection fallback timeout edge case."],
+    )
+
+    class _RoleFixer:
+        def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
+                   specialist=None, validation_error=None, on_request=None):
+            if on_request:
+                on_request(1)
+            if issue and "Casey Morgan" in issue:
+                return {
+                    **verdict(
+                        "revise",
+                        criterion="actor_and_action",
+                        reason="Unsubstantiated developer title removed.",
+                    ),
+                    "repair": {
+                        "title": "Casey Morgan reports guard selection timeout",
+                        "summary": "Casey Morgan filed an issue on guard selection fallback timeout.",
+                    },
+                }
+            return verdict("approve")
+
+    res_pub = review_gate.process_item(
+        cfg, store, sender_row_fix, Writer(bad_role_fix_cand), _RoleFixer(),
+        parallel_verify=True, reviewer_factory=_RoleFixer, specialists=3,
+    )
+    assert res_pub["status"] == "published"
+
+    # 3) Specialist verification wave with same_story consensus recovers cleanly to routed even if one
+    # specialist raises InconsistentReview twice, while holding cleanly on unrecoverable double InconsistentReview.
+    existing_story = seed_story(
+        store,
+        item(
+            id="https://gitlab.torproject.org/tpo/core/tor/-/issues/91800",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/issues/91800",
+            product="tor",
+            title="Directory authority key removal investigation",
+            content="Authority operator investigates host intrusion and removes key from consensus.",
+            published_at=now_at,
+            updated_at=now_at,
+        ),
+        analysis(
+            title="Directory authority key removal investigation underway",
+            summary="Authority operator investigates host intrusion ahead of key removal.",
+            why_it_matters="Clients may fall back while authority keys rotate.",
+            products=["tor"],
+            evidence=["Authority operator investigates host intrusion and removes key from consensus."],
+        ),
+        key="dirauth-key-removal",
+        at=now_at,
+    )
+
+    other_live_story = seed_story(
+        store,
+        item(
+            id="https://gitlab.torproject.org/tpo/core/tor/-/issues/91801",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/issues/91801",
+            product="tor",
+            title="Relay scheduler follow-up issue",
+            content="Unrelated relay scheduler tuning thread.",
+            published_at=now_at,
+            updated_at=now_at,
+        ),
+        analysis(
+            title="Relay scheduler follow-up issue",
+            summary="Unrelated relay scheduler tuning thread.",
+            why_it_matters="",
+            products=["tor"],
+            evidence=["Unrelated relay scheduler tuning thread."],
+        ),
+        key="relay-scheduler-followup",
+        at=now_at,
+    )
+
+    mr_row = pending(
+        store,
+        item(
+            id="https://gitlab.torproject.org/tpo/core/tor/-/merge_requests/91877",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/merge_requests/91877",
+            kind="gitlab_mr",
+            upstream_state="merged",
+            authority="tor-core",
+            product="tor",
+            title="Remove authority key from default directory authorities",
+            content="Merge request removes the affected key while host intrusion investigation proceeds.",
+            published_at=now_at,
+            updated_at=now_at,
+        ),
+        now_at,
+    )
+    mr_cand = analysis(
+        title="Tor merges removal of authority key from default list",
+        summary="Merge request !91877 removes the authority key while investigation continues.",
+        why_it_matters="Relays and clients stop trusting the removed key after upgrade.",
+        category="directory-authority",
+        tags=["directory-authority", "security"],
+        state="merged",
+        confidence="confirmed",
+        products=["tor"],
+        evidence=["Merge request removes the affected key while host intrusion investigation proceeds."],
+    )
+
+    def _same_story_double_inconsistent_factory():
+        class _SameStorySpec:
+            def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
+                       specialist=None, validation_error=None, on_request=None):
+                if on_request:
+                    on_request(1)
+                if not verification:
+                    return verdict("approve")
+                if specialist == "novelty_news":
+                    if validation_error is not None and on_request and hasattr(on_request, "response_received"):
+                        on_request.response_received()
+                    raise review.InconsistentReview(
+                        same_story=existing_story["id"],
+                        consistent_routing=True,
+                    )
+                return verdict("approve", same_story=existing_story["id"])
+
+        return _SameStorySpec()
+
+    res_routed = review_gate.process_item(
+        cfg, store, mr_row, Writer(mr_cand), ApprovingReviewer(),
+        parallel_verify=True, reviewer_factory=_same_story_double_inconsistent_factory, specialists=3,
+    )
+    assert res_routed["status"] == "routed"
+    routed_job = job(store, mr_row)
+    routed_rec = json.loads(routed_job["record_json"])
+    assert routed_rec["routed_to"] == existing_story["id"]
+    prep_routed = json.loads(routed_job["envelope_json"])
+    live_recent_ids = {
+        r["id"] for r in (prep_routed.get("coverage") or {}).get("recent", ()) if not r.get("retracted")
+    }
+    assert {existing_story["id"], other_live_story["id"]} <= live_recent_ids
+    review_gate.validate_review_state(routed_rec, "routed", routed_rec["candidate"], prep_routed)
+
+    # Swapping ONLY routed_to to another live recent story MUST fail validate_review_state against recovered_specialist_wave.
+    tampered_routed = copy.deepcopy(routed_rec)
+    tampered_routed["routed_to"] = other_live_story["id"]
+    with pytest.raises(AnalysisError):
+        review_gate.validate_review_state(tampered_routed, "routed", tampered_routed["candidate"], prep_routed)
+
+    # Inconsistent reask with consistent_routing=False, hold-verdict sibling, or factual objection blocks routing consensus.
+    assert (
+        review_gate._specialist_same_story_consensus(
+            [
+                {"specialist": "grounding_status", "request": 2, "result": verdict("approve", same_story=existing_story["id"])},
+                {"specialist": "attribution_scope_advice", "request": 3, "result": verdict("approve")},
+            ],
+            review.InconsistentReview(same_story=existing_story["id"], consistent_routing=False),
+            routed_rec["candidate"],
+            prep_routed,
+        )
+        is None
+    )
+    assert (
+        review_gate._specialist_same_story_consensus(
+            [
+                {"specialist": "grounding_status", "request": 2, "result": verdict("approve", same_story=existing_story["id"])},
+                {
+                    "specialist": "novelty_news",
+                    "request": 3,
+                    "result": verdict("hold", criterion="news_value", reason="Borderline impact.", same_story=existing_story["id"]),
+                },
+            ],
+            review.InconsistentReview(same_story=None, consistent_routing=False),
+            routed_rec["candidate"],
+            prep_routed,
+        )
+        is None
+    )
+    assert (
+        review_gate._specialist_same_story_consensus(
+            [
+                {"specialist": "grounding_status", "request": 2, "result": verdict("approve", same_story=existing_story["id"])},
+                {
+                    "specialist": "novelty_news",
+                    "request": 3,
+                    "result": verdict(
+                        "hold",
+                        criterion="new_information",
+                        reason=f"Ambiguous relation to {existing_story['id']}.",
+                        same_story=None,
+                    ),
+                },
+            ],
+            review.InconsistentReview(same_story=None, consistent_routing=False),
+            routed_rec["candidate"],
+            prep_routed,
+        )
+        is None
+    )
+    assert (
+        review_gate._specialist_same_story_consensus(
+            [
+                {"specialist": "grounding_status", "request": 2, "result": verdict("approve", same_story=existing_story["id"])},
+                {"specialist": "novelty_news", "request": 3, "result": verdict("approve", same_story=existing_story["id"])},
+            ],
+            review.InconsistentReview(
+                same_story=existing_story["id"],
+                consistent_routing=False,
+                failed_criteria=("actor_and_action",),
+            ),
+            routed_rec["candidate"],
+            prep_routed,
+        )
+        is None
+    )
+
+    # 4) Unrecoverable double InconsistentReview without same_story consensus fails closed cleanly to model_hold.
+    no_route_row = pending(
+        store,
+        item(
+            id="https://gitlab.torproject.org/tpo/core/tor/-/issues/91999",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/issues/91999",
+            product="tor",
+            title="Relay scheduler tweak",
+            content="Minor relay scheduler behavior adjustment.",
+            published_at=now_at,
+            updated_at=now_at,
+        ),
+        now_at,
+    )
+    no_route_cand = analysis(
+        title="Tor adjusts relay scheduler parameter",
+        summary="Adjusts relay scheduler parameter slightly.",
+        why_it_matters="Operators see minor scheduling differences under load.",
+        products=["tor"],
+        evidence=["Minor relay scheduler behavior adjustment."],
+    )
+
+    def _double_inconsistent_no_route_factory():
+        class _DoubleIncSpec:
+            def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
+                       specialist=None, validation_error=None, on_request=None):
+                if on_request:
+                    on_request(1)
+                if not verification:
+                    return verdict("approve")
+                if specialist == "novelty_news":
+                    if validation_error is not None and on_request and hasattr(on_request, "response_received"):
+                        on_request.response_received()
+                    raise review.InconsistentReview()
+                return verdict("approve")
+
+        return _DoubleIncSpec()
+
+    res_model_hold = review_gate.process_item(
+        cfg, store, no_route_row, Writer(no_route_cand), ApprovingReviewer(),
+        parallel_verify=True, reviewer_factory=_double_inconsistent_no_route_factory, specialists=3,
+    )
+    assert res_model_hold["status"] == "held"
+    hold_job = job(store, no_route_row)
+    hold_rec = json.loads(hold_job["record_json"])
+    assert hold_rec["hold_code"] == "model_hold"
+    prep_hold = json.loads(hold_job["envelope_json"])
+    review_gate.validate_review_state(hold_rec, "held", prep_hold["candidate"], prep_hold)
+
+    # 5) All-3 specialist InconsistentReview where 1st reask also fails persists recovered_specialist_wave with completed=[] and validates cleanly.
+    all3_row = pending(
+        store,
+        item(
+            id="https://gitlab.torproject.org/tpo/core/tor/-/issues/92000",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/issues/92000",
+            product="tor",
+            title="Channel scheduler parameter adjustment",
+            content="Minor channel scheduler parameter adjustment.",
+            published_at=now_at,
+            updated_at=now_at,
+        ),
+        now_at,
+    )
+    all3_cand = analysis(
+        title="Tor adjusts channel scheduler parameter",
+        summary="Adjusts channel scheduler parameter slightly.",
+        why_it_matters="Operators see minor scheduling differences under load.",
+        products=["tor"],
+        evidence=["Minor channel scheduler parameter adjustment."],
+    )
+
+    def _all3_inconsistent_factory():
+        class _All3IncSpec:
+            def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
+                       specialist=None, validation_error=None, on_request=None):
+                if on_request:
+                    on_request(1)
+                if not verification:
+                    return verdict("approve")
+                if validation_error is not None and on_request and hasattr(on_request, "response_received"):
+                    on_request.response_received()
+                raise review.InconsistentReview()
+
+        return _All3IncSpec()
+
+    res_all3 = review_gate.process_item(
+        cfg, store, all3_row, Writer(all3_cand), ApprovingReviewer(),
+        parallel_verify=True, reviewer_factory=_all3_inconsistent_factory, specialists=3,
+    )
+    assert res_all3["status"] == "held"
+    all3_job = job(store, all3_row)
+    all3_rec = json.loads(all3_job["record_json"])
+    assert all3_rec["hold_code"] == "model_hold"
+    assert all3_rec["recovered_specialist_wave"]["completed"] == []
+    prep_all3 = json.loads(all3_job["envelope_json"])
+    review_gate.validate_review_state(all3_rec, "held", prep_all3["candidate"], prep_all3)

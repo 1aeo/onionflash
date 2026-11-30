@@ -20,7 +20,7 @@ from .util import (
     is_trove_item, normalize_evidence, strict_json,
 )
 
-REVIEW_VERSION = "onionflash-review-24"
+REVIEW_VERSION = "onionflash-review-25"
 CRITERIA = ("source_support", "actor_and_action", "status", "uncertainty_attribution",
             "scope_timing", "operational_advice", "technical_details", "news_value", "new_information")
 EDITORIAL_CRITERIA = frozenset({"news_value", "new_information"})
@@ -207,8 +207,9 @@ Check each personal role or affiliation in every target field, including repeate
 {_PERSONAL_ROLE_RULE} Correct every occurrence of an unsupported role across all affected
 target fields, not just the headline: use the person's name alone (when the packet text
 states no role) or a source-stated role such as relay operator, never inventing titles from
-metadata (such as "Tor Project sender", "trusted operator", "Tor Project developer" or
-"C Tor developer" from authority=tor-core), while preserving the underlying report or request.
+metadata (such as "Tor Project sender", "trusted operator", "Tor Project developer", "Tor developer",
+"Arti developer", or "C Tor developer" from authority=project-sender or authority=tor-core),
+while preserving the underlying report or request.
 Also fail when a different role is
 substituted (such as relay for directory authority, or operators for software), or when a
 >-quoted mailing-list participant absent from unquoted_content is treated as the main actor.
@@ -316,11 +317,19 @@ pitches, support threads and tool announcements — fail news_value; only source
 does not make a post one, and unless case (5) applies, proposal-thread replies pass only
 for acceptance, a merge or a new revision. When prior_story is null, fail news_value (verdict skip) for: internal
 crate/module API, type, or trait plumbing MRs (such as `tor-netdoc:` parser, signature,
-trait, or type helpers), helper function extractions or moves across internal modules,
-code refactors, internal TODO cleanups, minor whitespace parsing tweaks, mock/dummy test
-stubs and unit-test improvements, scaffold prep PRs, and incremental internal sub-PRs or
-sub-tasks toward unfinished components — all of these MUST fail news_value (verdict skip)
-unless they have a real user, operator, security, interoperability, or consensus effect
+trait, or type helpers, or standalone internal Rust/C trait/struct/type refactors like
+reworking threshold handling with an internal trait), helper function extractions or moves
+across internal modules, code refactors, internal TODO cleanups, minor whitespace parsing
+tweaks, mock/dummy test stubs and unit-test improvements, fuzzing harness or fuzz-target
+additions and CI workflow or security-scan job plumbing (such as LLM security-scan CI jobs or
+opt-in deep scan jobs — NEVER skip actual vulnerabilities, crashes, panics, or overflows
+discovered by fuzzing), basic internal telemetry or circuit metrics/counter additions lacking
+guard-selection/config/CLI/user impact, open-ended defense-in-depth code-hygiene or
+panic-audit meta-issues (such as asking to identify places to turn panics into internal errors
+when no concrete crash, DoS, CVE, TROVE, or runtime failure is reported), scaffold prep PRs,
+and incremental internal sub-PRs or sub-tasks toward unfinished components — all of these MUST
+fail news_value (verdict skip) unless they have a real user, operator, security,
+interoperability, or consensus effect
 (such as shipping a user- or operator-visible capability, fixing a security, DoS, crash,
 or interoperability bug in released software, or altering a consensus or protocol default;
 in latest_update mode when prior_story is not null, keep news_value passing for the
@@ -394,6 +403,11 @@ support in the packet (when a claim is attributed to a packet source with unquot
 require support in that source's unquoted_content rather than >-quoted text; claims supported
 by other packet sources need only that source's support); distinguish an emergency/useful fix
 from an explicit operator instruction, a bugfix from a security fix, and merged code from a release,
+never infer personal developer titles ("Tor Project developer", "Tor developer", "C Tor developer",
+"Arti developer") from authority=project-sender or authority=tor-core, reject standalone internal
+trait/type refactors, CI/fuzzing harness plumbing, basic internal metrics, and panic-audit
+meta-issues lacking concrete user/operator/security impact (while keeping fuzz-discovered
+vulnerabilities and crashes protected),
 and treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue /
 gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even
 if passage bodies only say "Done".
@@ -595,7 +609,7 @@ SPECIALIST VERIFICATION FOCUS (grounding_status — validate all 9 criteria; foc
     "attribution_scope_advice": """
 SPECIALIST VERIFICATION FOCUS (attribution_scope_advice — validate all 9 criteria; focus on actor_and_action, scope_timing, operational_advice, and why_it_matters fidelity):
 - Check EVERY recommendation, requirement, or operational claim ("are advised to", "should switch to", "must treat", "must configure", "intended configuration excludes") in summary, why_it_matters, and updates[-1].text: FAIL operational_advice (and clear unattributed why_it_matters to "") unless an explicit packet passage directs that exact actor to take that action (never invent advice such as switching to 64-bit or treating a bug as must-fix from casual maintainer chat).
-- Check actor_and_action and scope_timing independently across title, summary, AND why_it_matters: on a merged gitlab_mr, FAIL actor_and_action and source_support (and clear why_it_matters to "" or revise/hold) whenever summary or why_it_matters describes the reverted or merged change itself as "is requested" or "proposed" (distinct from an attributed companion gitlab_issue request), OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Distinguish software defaults vs operator configuration, and keep stated roles strictly source-bound (never calling someone a developer without committed C-Tor code evidence, and never swapping >-quoted mailing-list participants or thread_root with the sender).
+- Check actor_and_action and scope_timing independently across title, summary, AND why_it_matters: on a merged gitlab_mr, FAIL actor_and_action and source_support (and clear why_it_matters to "" or revise/hold) whenever summary or why_it_matters describes the reverted or merged change itself as "is requested" or "proposed" (distinct from an attributed companion gitlab_issue request), OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Distinguish software defaults vs operator configuration, and keep stated roles strictly source-bound (never calling someone a developer, "Tor Project developer", "Tor developer", "C Tor developer", or "Arti developer" from authority=project-sender or tor-core without committed C-Tor code evidence, and never swapping >-quoted mailing-list participants or thread_root with the sender).
 - Check why_it_matters standing alone without excusing omitted hedges, preconditions, or maintainer disputes just because summary stated them: even when why_it_matters copies a reporter's "## Impact" sentence verbatim from a gitlab_issue or HackerOne report, FAIL source_support and uncertainty_attribution (and clear why_it_matters to "" via revise or hold) when why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact omitting ALL preconditions, "may" hedges, and reporter attribution ("The report says..."), OR is an incomplete sentence fragment without terminal punctuation, casual chat, or generic feature/release filler ("provides updated security components and bug fixes", "to maintain privacy and security", "updates the browser's core engine").
 - Do NOT false-alarm on empty why_it_matters (""), valid attributed impacts ("The announcement asks...", "The report says..."), faithful hedged impacts preserving material preconditions (e.g. "may experience..." with experimental features), or explicit official upgrade requests stated in the packet.
 """,
@@ -605,14 +619,14 @@ SPECIALIST VERIFICATION FOCUS (novelty_news — validate all 9 criteria; focus o
 - Badge/state-label overclaim repair: when an otherwise valid, novel story only has an overclaimed badge, state, confidence, category, or release tag (such as state "released", confidence "confirmed", or tag/category "release" on an unmerged/developing gitlab_issue without a real release or official announcement), FAIL status/uncertainty_attribution and return "revise" fixing state/confidence/category/tags (never "skip" valid news for a badge overclaim).
 - When prior_story is null and recent covers the same concrete change under routing rules (a)-(e) — including a Tor Project transport, bridge, or relay rollout/deployment notice upgrading hosts to an already-covered Tor release version without a distinct new bug/incident or uncovered official response plan — set same_story to that live recent entry's id unless the distinct official incident-response exception applies (evaluating further defenses or expecting further releases). Never route to retracted or network-health entries, across distinct versions/incidents, separate product releases (e.g. Tails or Tor Browser), community distro rebuilds, or distinct newly reported bugs in a released version (which stay standalone with same_story null).
 - Enforce the 14-day recency window (honoring HackerOne, mandatory_news_rule, and Severity::high/critical exceptions), mandatory_news_rule ("trove", "release_announcement", "torproject_new_thread"), HackerOne triage, dirauth operational rules, and tor-dev 5-case proposal/critique rules.
-- In standalone reviews (prior_story is null), enforce strict news_value criteria (verdict "skip" when new_information passes): internal crate/module API, type, or trait plumbing MRs (e.g. `tor-netdoc:` parser/signature/trait/type helpers), helper function extractions or moves across internal modules, code refactors, internal TODO cleanups, minor whitespace parsing tweaks, mock/dummy test stubs and unit-test improvements, scaffold prep PRs, and incremental internal sub-PRs or sub-tasks toward unfinished components MUST fail news_value (verdict "skip") unless they have a real user, operator, security, interoperability, or consensus effect (shipping a user/operator-visible capability, fixing a security/DoS/crash/interoperability bug in released software, or altering a consensus/protocol default).
+- In standalone reviews (prior_story is null), enforce strict news_value criteria (verdict "skip" when new_information passes): internal crate/module API, type, or trait plumbing MRs (e.g. `tor-netdoc:` parser/signature/trait/type helpers, or standalone internal Rust/C trait/struct/type refactors), helper function extractions or moves across internal modules, code refactors, internal TODO cleanups, minor whitespace parsing tweaks, mock/dummy test stubs and unit-test improvements, fuzzing harness/target additions and CI workflow or security-scan job plumbing (e.g. LLM security-scan CI jobs or opt-in deep scan jobs — while NEVER skipping vulnerabilities, crashes, panics, or overflows found by fuzzing), basic internal telemetry or circuit metrics/counter additions without guard-selection/config/CLI/user impact, open-ended defense-in-depth code-hygiene or panic-audit meta-issues (asking to identify places to turn panics into internal errors when no concrete crash, DoS, CVE, TROVE, or runtime failure is reported), scaffold prep PRs, and incremental internal sub-PRs or sub-tasks toward unfinished components MUST fail news_value (verdict "skip") unless they have a real user, operator, security, interoperability, or consensus effect (shipping a user/operator-visible capability, fixing a security/DoS/crash/interoperability bug in released software, or altering a consensus/protocol default).
 - In latest_update mode (prior_story is not null), keep news_value passing for the on-topic published story (do not apply standalone internal-plumbing exclusions to material factual corrections) and use new_information to skip redundant echoes/check-ins/me-too replies (naming prior_story.id verbatim) while passing material lifecycle transitions, factual corrections, new measurements, maintainer disputes, or new response plans. Keep factual criteria passing unless a clear defect exists.
 """,
 }
 NEWS_TIEBREAK_PROMPT = """
 NEWS-VALUE TIEBREAKER FOCUS (resolve the news_value split cleanly while validating all 9 criteria):
 - Earlier reviews split on news_value. Make an independent, decisive tiebreaker judgment rather than defaulting to hold.
-- In standalone reviews (prior_story is null), fail news_value (verdict "skip", keeping factual criteria passing unless clearly violated) for internal crate/module API, type, or trait plumbing MRs (such as `tor-netdoc:` parser, signature, trait, or type helper additions), helper function extractions or moves across internal modules, code refactors, internal TODO cleanups, minor whitespace parsing tweaks, mock/dummy test stubs and unit-test improvements, scaffold prep PRs, incremental internal sub-PRs or sub-tasks toward unfinished components, pure internal metrics-guard or Drop-guard instrumentation MRs (such as internal metrics counters, gauges, or Drop guards without protocol, consensus, CLI, config, or user/operator-visible behavior change), and routine indirect dependency or version bumps without vulnerability or runtime-fix impact, UNLESS they have a real user, operator, security, interoperability, or consensus effect (shipping a user/operator-visible capability, fixing a security/DoS/crash/interoperability bug in released software, or altering a consensus/protocol default). In latest_update mode (prior_story is not null), keep news_value passing for an on-topic published story and use new_information to distinguish material factual corrections or developments from redundant updates.
+- In standalone reviews (prior_story is null), fail news_value (verdict "skip", keeping factual criteria passing unless clearly violated) for internal crate/module API, type, or trait plumbing MRs (such as `tor-netdoc:` parser, signature, trait, or type helper additions or standalone internal Rust/C trait/struct/type refactors), helper function extractions or moves across internal modules, code refactors, internal TODO cleanups, minor whitespace parsing tweaks, mock/dummy test stubs and unit-test improvements, fuzzing harness/target additions and CI workflow or security-scan job plumbing (never skipping vulnerabilities, crashes, panics, or overflows discovered by fuzzing), open-ended defense-in-depth panic-audit or code-hygiene meta-issues without a concrete crash, DoS, CVE, TROVE, or runtime failure, scaffold prep PRs, incremental internal sub-PRs or sub-tasks toward unfinished components, pure internal metrics-guard or Drop-guard instrumentation MRs (such as basic internal telemetry/circuit metrics counters, gauges, or Drop guards without protocol, consensus, CLI, config, guard-selection, or user/operator-visible behavior change), and routine indirect dependency or version bumps without vulnerability or runtime-fix impact, UNLESS they have a real user, operator, security, interoperability, or consensus effect (shipping a user/operator-visible capability, fixing a security/DoS/crash/interoperability bug in released software, or altering a consensus/protocol default). In latest_update mode (prior_story is not null), keep news_value passing for an on-topic published story and use new_information to distinguish material factual corrections or developments from redundant updates.
 - Pass news_value (verdict "approve" if all factual criteria and new_information also pass, or "revise" only when a fixable factual defect exists) when the unquoted packet reports concrete user, operator, security, consensus/dirauth operational, release/tag, or substantive proposal/measurement news that satisfies the base rubric's source authority and tor-dev eligibility rules (requiring a numbered Tor proposal, [RFC] tag, IETF draft/RFC, or project-sender/trusted-operator standing for unnumbered proposals, critiques, or measurements).
 - Verify all factual criteria independently as well: never approve unsupported assertions, dropped qualifiers, unattributed advice, or invalid labels.
 """
@@ -621,7 +635,7 @@ UPDATE_SPECIALIST_PROMPTS = {
 SPECIALIST VERIFICATION FOCUS (attribution_scope_advice — latest_update mode; validate all 9 criteria; focus on actor_and_action, scope_timing, and operational_advice):
 - Check ONLY candidate.updates[-1].text (and post-update labels) for recommendations, requirements, or operational claims ("are advised to", "should switch to", "must treat", "must configure", "intended configuration excludes"): FAIL operational_advice unless an explicit packet passage in candidate.updates[-1].sources directs that exact actor to take that action.
 - Do NOT evaluate, fail, or modify read-only title, summary, or why_it_matters carried from prior_story (even if prior why_it_matters states earlier advice or qualifiers).
-- Check actor_and_action and scope_timing in candidate.updates[-1].text: distinguish requested vs merged/completed actions (a merged revert MR is NOT "requested"), software defaults vs operator configuration, and keep stated roles strictly source-bound (never calling someone a developer without committed C-Tor code evidence, and never swapping >-quoted mailing-list participants with the sender).
+- Check actor_and_action and scope_timing in candidate.updates[-1].text: distinguish requested vs merged/completed actions (a merged revert MR is NOT "requested"), software defaults vs operator configuration, and keep stated roles strictly source-bound (never calling someone a developer, "Tor Project developer", "Tor developer", "C Tor developer", or "Arti developer" from authority=project-sender or tor-core without committed C-Tor code evidence, and never swapping >-quoted mailing-list participants with the sender).
 - Do NOT false-alarm on factual updates, valid attributed action reports ("The announcement asks...", "The report says..."), or explicit official upgrade requests stated in the cited update passages.
 """,
 }
@@ -653,9 +667,29 @@ and have not been applied to the candidate.
 class InconsistentReview(ReviewError):
     """An invalid verdict may carry a structurally checked, untrusted edit only."""
 
-    def __init__(self, proposal=None):
+    def __init__(
+        self,
+        proposal=None,
+        *,
+        same_story: str | None = None,
+        consistent_routing: bool = False,
+        failed_criteria: tuple[str, ...] = (),
+    ):
         super().__init__(INCONSISTENT_VERDICT)
         self.proposal = copy.deepcopy(proposal)
+        self.same_story = same_story
+        self.consistent_routing = consistent_routing
+        self.failed_criteria = tuple(failed_criteria)
+
+
+def developer_role_issue(phrase: str) -> str:
+    """Return an `application_issue` prompt instructing targeted removal of an unsubstantiated developer title."""
+    return (
+        f"Unsubstantiated personal developer role ({phrase}): the packet has no committed Tor/Arti "
+        "code authored by this person (sender authority, mailing-list posts, self-claims, and unmerged "
+        "code do not establish a developer role). Return verdict 'revise' (failing actor_and_action) "
+        "stripping the invented developer title while keeping the person's name and factual report."
+    )
 
 
 class ReviewLimitReached(ReviewError):
@@ -995,6 +1029,232 @@ def has_unhedged_conditional_impact(impact: str, packet: dict, candidate: dict) 
     )
 
 
+_DEV_ORG_PREFIX = r"(?:Tor\s+Project|C[-\s]?Tor|Arti|Tor|Snowflake|WebTunnel|Lyrebird|Tails|Orbot|Oniux)"
+_DEV_NAME_TOKEN = r"(?:@[A-Za-z0-9_.-]+|[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*)?)"
+_PERSONAL_DEV_PREFIX_RE = re.compile(
+    rf"\b(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\s+(?P<name>{_DEV_NAME_TOKEN})"
+)
+_PERSONAL_DEV_APPOSITIVE_RE = re.compile(
+    rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*"
+    rf"(?:,\s*(?:(?i:an?)\s+)?|\(\s*(?:(?i:an?)\s+)?|\s+(?i:is\s+(?:an?\s+)?))"
+    rf"(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\b"
+)
+_PERSONAL_DEV_BARE_INST_APPOSITIVE_RE = re.compile(
+    rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*,\s*(?P<role>(?i:{_DEV_ORG_PREFIX}\s+developer))(?!-)\b"
+)
+_DEV_NON_PERSON_ORGS = frozenset({
+    "tor project", "the tor project", "c-tor", "c tor", "tor team", "arti team",
+})
+_DEV_NON_PERSON_WORDS = frozenset({
+    "a", "an", "the", "this", "that", "these", "those", "who", "which", "whom", "whose",
+    "tor", "arti", "torspec", "snowflake", "webtunnel", "lyrebird", "tails", "orbot", "oniux",
+    "gitlab", "github", "hackerone", "trove", "cve", "rfc", "ietf", "preview", "mode", "project",
+    "tools", "tool", "guide", "docs", "documentation", "conference", "summit", "meeting",
+    "meetup", "team", "group", "community", "account", "accounts", "release", "releases",
+    "notes", "note", "builds", "build", "branch", "version", "edition", "channel", "survey",
+    "report", "reports", "reported", "issue", "issues", "patch", "list", "mailing", "feedback",
+    "comment", "comments", "access", "api", "portal", "experience", "workflow", "testing",
+    "test", "tests", "role", "roles", "title", "titles", "says", "said", "notes", "noted",
+    "and", "or", "but", "for", "in", "on", "to", "with", "from", "by", "at", "of", "as",
+    "is", "was", "are", "were", "has", "have", "had", "here", "there", "if", "when", "while",
+})
+_DEV_FOLLOW_VERBS = frozenset({
+    "reports", "reported", "says", "said", "notes", "noted", "warns", "warned", "finds", "found",
+    "fixes", "fixed", "proposes", "proposed", "requests", "requested", "asks", "asked",
+    "files", "filed", "submits", "submitted", "merges", "merged", "opens", "opened",
+    "closes", "closed", "describes", "described", "details", "detailed", "discusses",
+    "discussed", "confirms", "confirmed", "disputes", "disputed", "writes", "wrote",
+    "posts", "posted", "shares", "shared", "identifies", "identified", "highlights",
+    "highlighted", "clarifies", "clarified", "flags", "flagged", "reverts", "reverted",
+    "published", "authored", "attached", "compiled", "argues", "argued", "alleges",
+    "alleged", "claims", "claimed", "suggests", "suggested", "is", "was", "has", "had",
+    "and", "or", "for", "on", "in", "to", "from", "with", "by", "at", "of", "that", "who",
+})
+_QUOTED_SELF_CLAIM_RE = re.compile(r'"[^"\n]*"|“[^”\n]*”')
+_COMMIT_PROOF_DISQUALIFIER_RE = re.compile(
+    r"\b(?:unmerged|not\s+merged|not\s+committed|no\s+fix\s+has\s+been\s+merged|"
+    r"future\s+merge\s+request|propos(?:ed|es|ing)\s+(?:a|an|to)|attach(?:ed|es|ing)?\s+(?:a\s+)?proposed|"
+    r"unrelated|not\s+c[-\s]?tor|not\s+tor|self[- ]describ\w*)\b",
+    re.IGNORECASE,
+)
+_COMMIT_PROOF_RE = re.compile(
+    r"\b(?:"
+    r"commit\s+record|repository\s+commit|git\s+commit|author\s+of\s+committed|"
+    r"committed\s+(?:[a-z0-9_-]+\s+){0,5}code|"
+    r"authored\s+(?:the\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){0,3}code|commit|merged\s+(?:mr|merge\s+request|patch|code|commit))|"
+    r"merged\s+(?:into|to)\s+(?:c[-\s]?tor|tpo/core/tor|tor(?:'s)?\s+(?:codebase|repo\w*))\b"
+    r")\b",
+    re.IGNORECASE,
+)
+_TOR_REPO_CONTEXT_RE = re.compile(
+    r"\b(?:c[-\s]?tor|tpo/core/tor|tor(?:'s)?\s+(?:codebase|repo\w*|source|branch|main)|"
+    r"merged\s+(?:into|to)\s+tor|committed\s+(?:in|into|to)\s+tor)\b",
+    re.IGNORECASE,
+)
+_NON_CTOR_PROJECT_RE = re.compile(
+    r"\b(?:arti|snowflake|webtunnel|lyrebird|tails|orbot|oniux|torspec|tor[- ]browser|onion[- ]?browser)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_c_tor_merged_mr(source: dict) -> bool:
+    if not (
+        isinstance(source, dict)
+        and source.get("kind") == "gitlab_mr"
+        and source.get("upstream_state") == "merged"
+        and source.get("authority") != "community"
+    ):
+        return False
+    url = str(source.get("url") or "").lower()
+    if "/tpo/core/tor/" in url:
+        return True
+    if "gitlab.torproject.org/" in url:
+        return False
+    meta = f"{url} {source.get('title') or ''}"
+    return source.get("product") == "tor" and _NON_CTOR_PROJECT_RE.search(meta) is None
+
+
+def _is_non_person_name(name: str) -> bool:
+    cleaned = " ".join(name.lstrip("@").split()).lower()
+    if not cleaned:
+        return True
+    if cleaned in _DEV_NON_PERSON_WORDS or cleaned in _DEV_NON_PERSON_ORGS:
+        return True
+    return all(word in _DEV_NON_PERSON_WORDS for word in cleaned.split())
+
+
+def _normalize_matched_dev_person(role: str, raw_name: str, *, allow_multiword: bool = True) -> tuple[str, str] | None:
+    parts = raw_name.split()
+    if not parts:
+        return None
+    if len(parts) == 2 and (not allow_multiword or parts[1].lower() in _DEV_FOLLOW_VERBS):
+        name = parts[0]
+    else:
+        name = " ".join(parts)
+    if _is_non_person_name(name):
+        return None
+    return name, f"{role} {name}"
+
+
+def _packet_unquoted_texts(packet: dict | None) -> list[str]:
+    if not isinstance(packet, dict):
+        return []
+    parts: list[str] = []
+    for source in packet.get("sources") or ():
+        if not isinstance(source, dict):
+            continue
+        passages = [p for p in (source.get("passages") or ()) if isinstance(p, dict)]
+        passage_texts = [p["text"] for p in passages if isinstance(p.get("text"), str)]
+        joined = "\n".join(passage_texts)
+        if isinstance(source.get("unquoted_content"), str) and source["unquoted_content"]:
+            parts.append(source["unquoted_content"])
+            parts.extend(p["text"] for p in passages if "author" in p and isinstance(p.get("text"), str))
+        elif is_quoted_list_post(source.get("url"), joined):
+            parts.append(unquoted_mail_text(joined))
+            parts.extend(p["text"] for p in passages if "author" in p and isinstance(p.get("text"), str))
+        else:
+            if isinstance(source.get("title"), str) and source["title"]:
+                parts.append(source["title"])
+            parts.extend(passage_texts)
+    return parts
+
+
+def _person_substantiated_as_developer(name: str, packet: dict | None) -> bool:
+    if not isinstance(packet, dict):
+        return False
+    clean_name = name.strip().lstrip("@")
+    if not clean_name:
+        return False
+    identities: set[str] = {clean_name.casefold()}
+    unquoted_parts = _packet_unquoted_texts(packet)
+    unquoted = "\n".join(unquoted_parts)
+    handle_link_re = re.compile(
+        rf"(?:\b{re.escape(clean_name)}\b[^.!?\n]{{0,50}}?@(?P<h1>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)"
+        rf"|@(?P<h2>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\s*\([^()\n]{{0,40}}\b{re.escape(clean_name)}\b)",
+        re.IGNORECASE,
+    )
+    for m in handle_link_re.finditer(unquoted):
+        h = (m.group("h1") or m.group("h2") or "").strip().lstrip("@").rstrip(".").casefold()
+        if h:
+            identities.add(h)
+    for source in packet.get("sources") or ():
+        if _is_c_tor_merged_mr(source):
+            author = str(source.get("author") or "").strip().lstrip("@").casefold()
+            if author and author in identities:
+                return True
+    stripped = _QUOTED_SELF_CLAIM_RE.sub(" ", unquoted)
+    id_alts = "|".join(re.escape(ident) for ident in sorted(identities, key=len, reverse=True))
+    id_pat = rf"(?:^|(?<=[^A-Za-z0-9_]))@?(?:{id_alts})(?![A-Za-z0-9_])"
+    ctor_repo = r"(?:c[-\s]?tor|tpo/core/tor|tor(?:'s)?\s+(?:codebase|repo\w*))"
+    authored_ctor_re = re.compile(
+        rf"(?:"
+        rf"\b{ctor_repo}\s+(?:repository\s+)?commit(?:\s+record)?\b[^.!?\n]{{0,70}}?"
+        rf"(?:identif(?:y|ies|ied|ying)|credits?|credited|crediting|lists?|listed|listing|"
+        rf"names?|named|naming|shows?|showed|shown|showing|reports?|reported|reporting)\s+{id_pat}\s+"
+        rf"(?:as\s+(?:the\s+)?author|with\s+committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code)"
+        rf"|\b{ctor_repo}\s+(?:repository\s+)?commit(?:\s+record)?\b[^.!?\n]{{0,70}}?"
+        rf"(?:lists?|listed|listing|shows?|shown|showing|names?|named|naming|has)\s+author\s+{id_pat}"
+        rf"|(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|repository\s+commit|git\s+commit|commit\s+record)\s+"
+        rf"(?:merged\s+)?(?:in|into|to|of|from)\s+{ctor_repo}\b[^.!?\n]{{0,50}}?(?:authored\s+by|by)\s+{id_pat}"
+        rf"|(?:merged\s+)?\b{ctor_repo}\s+(?:merge\s+request|mr|commit|patch)\b[^.!?\n]{{0,50}}?\bauthored\s+by\s+{id_pat}"
+        rf"|{id_pat}\s+(?:has\s+|had\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|"
+        rf"authored\s+(?:the\s+|a\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|commit|merged\s+(?:mr|merge\s+request|patch|code|commit)|"
+        rf"(?:[a-z0-9_-]+\s+){{0,3}}(?:patch|fix|code|commit|mr|merge\s+request)\s+(?:that\s+was\s+|which\s+was\s+)?(?:committed|merged)))"
+        rf"\s+(?:merged\s+)?(?:into|to|in)\s+{ctor_repo}\b"
+        rf"|{id_pat}\s+(?:is|was)\s+(?:the\s+)?author\s+of\s+(?:the\s+)?committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code\s+"
+        rf"(?:merged\s+)?(?:into|to|in)\s+{ctor_repo}\b"
+        rf")",
+        re.IGNORECASE,
+    )
+    for sent in re.split(r"(?<=[.!?])\s+|\n+", stripped):
+        s = sent.strip()
+        if not s:
+            continue
+        if _COMMIT_PROOF_DISQUALIFIER_RE.search(s):
+            continue
+        if _COMMIT_PROOF_RE.search(s) and _TOR_REPO_CONTEXT_RE.search(s) and authored_ctor_re.search(s):
+            return True
+    return False
+
+
+def has_unsubstantiated_developer_role(
+    candidate: dict,
+    packet: dict | None,
+    *,
+    update: bool | None = None,
+) -> str | None:
+    """Return the offending personal developer-role phrase if attached to a named person without committed code evidence."""
+    if not isinstance(candidate, dict):
+        return None
+    use_update = bool(candidate.get("updates")) if update is None else update
+    if use_update:
+        updates = candidate.get("updates") or ()
+        if not isinstance(updates, list) or not updates or not isinstance(updates[-1], dict):
+            return None
+        fields = [str(updates[-1].get("text") or "")]
+    else:
+        fields = [str(candidate.get(k) or "") for k in ("title", "summary", "why_it_matters")]
+
+    for text in fields:
+        if not text:
+            continue
+        for match in _PERSONAL_DEV_PREFIX_RE.finditer(text):
+            parsed = _normalize_matched_dev_person(match.group("role"), match.group("name"))
+            if parsed is None:
+                continue
+            person_name, phrase = parsed
+            if not _person_substantiated_as_developer(person_name, packet):
+                return phrase
+        for pattern in (_PERSONAL_DEV_APPOSITIVE_RE, _PERSONAL_DEV_BARE_INST_APPOSITIVE_RE):
+            for match in pattern.finditer(text):
+                person_name = match.group("name").strip()
+                if _is_non_person_name(person_name):
+                    continue
+                if not _person_substantiated_as_developer(person_name, packet):
+                    return match.group(0).strip()
+    return None
+
+
 def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool = False,
               coverage: dict | None = None, packet: dict | None = None) -> dict:
     """Validate a complete review. A saved one may also keep model_verdict, the model's
@@ -1029,12 +1289,39 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
             failed.add(criterion)
     verdict, repair = result["verdict"], result["repair"]
     editable = UPDATE_EDITABLE if update else EDITABLE
+    valid_recent_route = bool(
+        not update
+        and prior_id is None
+        and same_story is not None
+        and (coverage is None or same_story in recent_ids)
+        and criteria_out["source_support"]["source_refs"]
+    )
+    empty_repair = repair is None or (
+        verdict == "revise"
+        and isinstance(repair, dict)
+        and set(repair) == set(editable)
+        and not any(value is not None for value in repair.values())
+    )
     if verdict == "approve":
         if failed:
-            raise InconsistentReview()
+            factual_failed = tuple(sorted(c for c in FACTUAL_CRITERIA if c in failed))
+            raise InconsistentReview(
+                same_story=same_story if valid_recent_route else None,
+                consistent_routing=bool(valid_recent_route and not (failed - {"new_information"})),
+                failed_criteria=factual_failed,
+            )
         if repair is not None or not criteria_out["source_support"]["source_refs"]:
             raise ReviewError("Review approval requires all criteria to pass without edits")
     elif not failed:
+        if wire and valid_recent_route and verdict in {"skip", "revise"} and empty_repair:
+            return {
+                **result,
+                "verdict": "approve",
+                "model_verdict": verdict,
+                "criteria": criteria_out,
+                "same_story": same_story,
+                "repair": None,
+            }
         proposal = None
         if verdict == "revise" and isinstance(repair, dict) and set(repair) == set(editable):
             edits = {key: value for key, value in repair.items() if value is not None}
@@ -1042,7 +1329,11 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
                 proposal = _repair_fields(edits, update=update)
             except ReviewError:
                 pass
-        raise InconsistentReview(proposal)
+        raise InconsistentReview(
+            proposal,
+            same_story=same_story if valid_recent_route else None,
+            consistent_routing=valid_recent_route,
+        )
     if not wire and verdict == "skip" and not any(result["criteria"][name]["outcome"] == "fail" for name in EDITORIAL_CRITERIA):
         # Reviewer.review holds a reply's skip like this, so a saved one is damaged.
         raise ReviewError("Review skip requires a failed editorial criterion")
@@ -1198,12 +1489,13 @@ def _claimed_done(*texts: str) -> list[str]:
     return claimed
 
 
-def final_holds(candidate: dict, prepared: dict) -> list[str]:
+def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> list[str]:
     """Why a verified approval may not publish, as review_gate.HOLDS reasons; empty when it may.
 
     The checks read only the candidate, its packet and the kind of source that wrote its
     text, so every caller reaches the same answer, and none needs a model call."""
-    sources = prepared["packet"]["sources"]
+    pkt = packet if packet is not None else prepared["packet"]
+    sources = pkt["sources"]
     prior = (prepared.get("coverage") or {}).get("prior_story") or {} if prepared.get("mode") == "update" else None
     limits = _allow_enriched_tag_confirmed(label_limits(sources), sources, prepared)
     limits = _restrict_tag_only_release_state(limits, sources, prior=prior)
@@ -1261,6 +1553,7 @@ def final_holds(candidate: dict, prepared: dict) -> list[str]:
         )
     compromise_headline = bool(_HEDGED.search(all_proof) and _COMPROMISE.search(lead) and not _QUALIFIED.search(lead))
     is_alert = candidate.get("origin") == "network-health"
+    is_update = prepared.get("mode") == "update"
     products = candidate.get("products", ())
     return [reason for reason, held in (
         ("completed_action", any(not (_stated(proof, word) or _stated(merged, DONE[word]) or _stated(merged, word)) for word in claimed)),
@@ -1271,7 +1564,8 @@ def final_holds(candidate: dict, prepared: dict) -> list[str]:
         ("shouting_caps", not is_alert and any(has_shouting_caps(text) for text in texts)),
         ("malformed_version", not is_alert and any(has_malformed_tor_version(text, products) for text in texts)),
         ("untrusted_operator_claim", not is_alert and untrusted_claim),
-        ("trove_category", not is_alert and prepared.get("mode") != "update" and trove_item and candidate.get("category") not in ({"security", "release"} if official_release else {"security"})),
+        ("trove_category", not is_alert and not is_update and trove_item and candidate.get("category") not in ({"security", "release"} if official_release else {"security"})),
+        ("unsubstantiated_developer_role", not is_alert and has_unsubstantiated_developer_role(candidate, pkt, update=is_update) is not None),
     ) if held]
 
 
@@ -1365,6 +1659,8 @@ class Reviewer(CompletionClient):
                     key: prior[key] for key in ("id", "state", "confidence", "updated_at", "associated") if key in prior}}
             payload["coverage_background"] = wire_coverage
         payload["packet"] = packet
+        if issue is None and (bad_role := has_unsubstantiated_developer_role(candidate_public, packet, update=update)) is not None:
+            issue = developer_role_issue(bad_role)
         if issue is not None:
             payload["application_issue"] = issue
         if validation_error is not None:

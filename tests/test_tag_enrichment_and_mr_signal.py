@@ -329,7 +329,7 @@ def test_enriched_tag_routes_to_llm_and_allows_confirmed_while_unenriched_stays_
 
 def test_review_prompts_cover_multisource_badge_repair_and_preverdict_check():
     """Verify REVIEW_VERSION, multi-source S1..Sn check, badge-repair rule, internal MR exclusions, and pre-verdict check."""
-    assert review.REVIEW_VERSION == "onionflash-review-24"
+    assert review.REVIEW_VERSION == "onionflash-review-25"
     for prompt in (review.SYSTEM_PROMPT, review.UPDATE_SYSTEM_PROMPT, review.SPECIALIST_PROMPTS["novelty_news"]):
         assert "S1..Sn" in prompt
         assert "revise" in prompt.lower()

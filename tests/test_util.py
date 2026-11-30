@@ -115,3 +115,134 @@ def test_housekeeping_filters_showcase_comment_cleanup_changelogs_and_narrow_tod
     ]
     for safe_item in protected:
         assert is_housekeeping_item(safe_item) is None, safe_item
+
+
+def test_is_housekeeping_item_filters_traits_fuzz_ci_metrics_and_panic_meta_with_guards():
+    """Filter internal trait/fuzzing/CI/metrics/panic-audit plumbing while protecting vulnerabilities and guard logic."""
+    filtered_cases = [
+        (
+            _item(
+                title="Arti tor-dirauth reworks threshold handling with a ThresholdRule trait",
+                content="Extracts threshold calculation into an internal ThresholdRule trait without behavior changes.",
+                kind="gitlab_mr",
+                upstream_state="merged",
+            ),
+            "Routine internal refactor or TODO cleanup item",
+        ),
+        (
+            _item(
+                title="tor-proto: extract ChannelHelper trait",
+                content="Refactor connection state helpers into a trait and helper struct.",
+                kind="gitlab_mr",
+                upstream_state="merged",
+            ),
+            "Routine internal refactor or TODO cleanup item",
+        ),
+        (
+            _item(
+                title="Arti merge request for parse2 fuzzing merged",
+                content="Adds fuzz target and corpus seed wiring for parse2 in CI.",
+                kind="gitlab_mr",
+                upstream_state="merged",
+            ),
+            "Routine CI or build pipeline housekeeping item",
+        ),
+        (
+            _item(
+                title="Add descriptor fuzzer target for nightly CI",
+                content="Adds a libFuzzer harness target.",
+                kind="gitlab_mr",
+                upstream_state="merged",
+            ),
+            "Routine CI or build pipeline housekeeping item",
+        ),
+        (
+            _item(
+                title="Merged Tor CI change adds LLM security-scan jobs and opt-in deep scan",
+                content="Updates .gitlab-ci.yml workflow rules for automated CI security-scan jobs.",
+                kind="gitlab_mr",
+                upstream_state="merged",
+            ),
+            "Routine CI or build pipeline housekeeping item",
+        ),
+        (
+            _item(
+                title="Merged Arti change adds basic circuit metrics",
+                content="Exports basic internal circuit counters for developer diagnostics.",
+                kind="gitlab_mr",
+                upstream_state="merged",
+            ),
+            "Routine internal metrics instrumentation item",
+        ),
+        (
+            _item(
+                title="Arti defense-in-depth issue asks to identify places to turn panics into internal errors",
+                content="Audit unwrap sites across internal crates as a code-hygiene improvement.",
+                kind="gitlab_issue",
+                upstream_state="opened",
+            ),
+            "Routine internal code-hygiene or audit meta-issue",
+        ),
+    ]
+    for case_item, reason in filtered_cases:
+        assert is_housekeeping_item(case_item) == ("skipped.gate.housekeeping", reason), case_item
+
+    must_keep = [
+        _item(
+            title="Arti parse2 fuzzing found panic on malformed cell",
+            content="Fuzzing uncovered a DoS panic reachable by remote peers.",
+            kind="gitlab_issue",
+        ),
+        _item(
+            title="Heap overflow found via oss-fuzz in descriptor parser",
+            content="Tracked as a security bug with crash reproducer.",
+            kind="gitlab_issue",
+        ),
+        _item(
+            title="Arti tor-dirauth reworks ThresholdRule trait and changes consensus vote timing",
+            content="Changes consensus voting schedule behavior for directory authorities.",
+            kind="gitlab_mr",
+            upstream_state="merged",
+        ),
+        _item(
+            title="Merged Arti change adds circuit-close metrics to track guard DoS defense",
+            content="Adds guard metrics to detect sustained circuit-close DoS defense triggers.",
+            kind="gitlab_mr",
+            upstream_state="merged",
+        ),
+        _item(
+            title="Arti issue reports panic crash on malformed onion service descriptor",
+            content="Client panics and aborts when parsing crafted descriptor input.",
+            kind="gitlab_issue",
+        ),
+        _item(
+            title="Merged Arti change adds guard-defense activation metrics",
+            content="Tracks guard-defense activation counters on relay circuits.",
+            kind="gitlab_mr",
+            upstream_state="merged",
+        ),
+        _item(
+            title="Arti parser panicked while parsing malformed descriptor input",
+            content="Parser panicked while parsing malformed input from remote relays.",
+            kind="gitlab_issue",
+        ),
+        _item(
+            title="tor-proto: refactor ChannelHelper trait to fix connection stall",
+            content="Extracts trait while fixing connection stall under load.",
+            kind="gitlab_mr",
+            upstream_state="merged",
+        ),
+        _item(
+            title="ci: run descriptor fuzzing job",
+            content="Fuzzing found heap overflow in descriptor parser.",
+            kind="gitlab_issue",
+        ),
+        _item(
+            title="Add opt-in deep scan CI check",
+            content="Configures CI check. Also ships a new operator CLI command for inspecting circuit queues.",
+            kind="gitlab_mr",
+            upstream_state="merged",
+        ),
+    ]
+    for safe_item in must_keep:
+        assert is_housekeeping_item(safe_item) is None, safe_item

@@ -820,7 +820,7 @@ def _specialist_verdict(action="approve", **kwargs):
 
 def test_reviewer_specialist_prompts_validation_and_policy_hash(monkeypatch):
     """Specialist lenses inject domain guidance, preserve default None, and affect policy_hash."""
-    assert review.REVIEW_VERSION == "onionflash-review-24"
+    assert review.REVIEW_VERSION == "onionflash-review-25"
     assert review.SPECIALISTS == (
         "grounding_status",
         "attribution_scope_advice",
@@ -1878,11 +1878,251 @@ def test_final_holds_and_prompts_allow_confirmed_on_official_psa_and_clamp_other
 
 def test_review_priority_calibration_guidance_and_version():
     """Verify bumped REVIEW_VERSION and aligned priority calibration guidance across review prompts."""
-    assert review.REVIEW_VERSION == "onionflash-review-24"
+    assert review.REVIEW_VERSION == "onionflash-review-25"
     sys_norm = " ".join(review.SYSTEM_PROMPT.split())
     ground_norm = " ".join(review.SPECIALIST_PROMPTS["grounding_status"].split())
+    novelty_norm = " ".join(review.SPECIALIST_PROMPTS["novelty_news"].split())
     for prompt in (sys_norm, ground_norm):
         assert "active network-wide outage" in prompt
         assert "official security releases" in prompt
         assert "test-only crashes" in prompt
         assert "non-default experimental component bugs" in prompt
+    assert "trait/struct/type refactors" in novelty_norm
+    assert "fuzzing harness" in novelty_norm
+    assert "panic-audit meta-issues" in novelty_norm
+
+
+def test_unsubstantiated_developer_role_detection_wiring_and_same_story_normalization(monkeypatch):
+    """Enforce deterministic developer-role verification and normalize consistent same_story verdicts."""
+    sender_packet = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Issue #901: Relay memory warning",
+                "url": "https://gitlab.torproject.org/tpo/core/tor/-/issues/901",
+                "kind": "gitlab_issue",
+                "authority": "project-sender",
+                "upstream_state": "opened",
+                "author": "arivera",
+                "passages": [
+                    {"id": "S1-P1", "text": "Alex Rivera reported a memory warning on relays and wrote 'I am a Tor Project developer' in comments."}
+                ],
+            }
+        ],
+    }
+    bad_cand = _candidate(
+        title="Tor Project developer Alex Rivera reports relay memory warning",
+        summary="Tor developer Alex Rivera filed an issue describing high memory usage.",
+        why_it_matters="Operators may notice memory pressure if the condition repeats.",
+        category="security",
+        tags=[],
+        confidence="reported",
+        state="developing",
+    )
+    phrase = review.has_unsubstantiated_developer_role(bad_cand, sender_packet)
+    assert phrase is not None and "Alex Rivera" in phrase
+    assert review.final_holds(bad_cand, {"packet": sender_packet, "payload": {"editorial_kind": "gitlab_issue"}}) == [
+        "unsubstantiated_developer_role"
+    ]
+
+    # Other institutional labels and appositives also fail closed unless proven by merged code authorship.
+    for variant in (
+        "C Tor developer Alex Rivera proposes a workaround",
+        "Arti developer Alex Rivera highlights a bug",
+        "Alex Rivera, a Tor Project developer, warns about relays",
+        "Alex Rivera is a Tor Project developer.",
+        "Tor Project DEVELOPER Alex Rivera warns about relays",
+        "tor project developer Alex Rivera proposes a fix",
+    ):
+        cand_var = {**bad_cand, "title": variant, "summary": "Relay warning details."}
+        assert review.has_unsubstantiated_developer_role(cand_var, sender_packet) is not None
+
+    # Recognized org names in appositive position and lowercase non-names are ignored without false positives.
+    for non_person in (
+        "Tor Project, a Tor Project developer, publishes security notes",
+        "Tor Project is a Tor developer and release publisher",
+        "tor project developer reports relay memory warning",
+    ):
+        cand_non = {**bad_cand, "title": non_person, "summary": "Relay warning details."}
+        assert review.has_unsubstantiated_developer_role(cand_non, sender_packet) is None
+
+    # Legitimate merged commit/MR authorship by the named person allows the developer label.
+    merged_packet = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Merge request !55: Fix relay memory warning",
+                "url": "https://gitlab.torproject.org/tpo/core/tor/-/merge_requests/55",
+                "kind": "gitlab_mr",
+                "authority": "tor-core",
+                "upstream_state": "merged",
+                "author": "Alex Rivera",
+                "passages": [
+                    {"id": "S1-P1", "text": "Merged C-Tor merge request authored by Alex Rivera fixing the relay memory warning."}
+                ],
+            }
+        ],
+    }
+    merged_cand = {**bad_cand, "confidence": "confirmed", "state": "merged"}
+    assert review.has_unsubstantiated_developer_role(merged_cand, merged_packet) is None
+    assert review.final_holds(merged_cand, {"packet": merged_packet, "payload": {"editorial_kind": "gitlab_mr"}}) == []
+
+    # Uncommitted patch authorship, another project's merged MR (e.g., Arti), and co-occurring commits by someone else stay unsubstantiated.
+    uncommitted_pkt = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Proposed patch on tor-dev",
+                "url": "https://lists.torproject.org/pipermail/tor-dev/2026-April/000101.html",
+                "kind": "feed",
+                "authority": "project-sender",
+                "passages": [{"id": "S1-P1", "text": "Alex Rivera authored the patch for Tor and attached it for review."}],
+            }
+        ],
+    }
+    assert review.has_unsubstantiated_developer_role(bad_cand, uncommitted_pkt) is not None
+
+    arti_merged_pkt = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Merge request !88: Arti helper cleanup",
+                "url": "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/88",
+                "kind": "gitlab_mr",
+                "authority": "tor-core",
+                "upstream_state": "merged",
+                "product": "arti",
+                "author": "Alex Rivera",
+                "passages": [{"id": "S1-P1", "text": "Merged Arti merge request authored by Alex Rivera."}],
+            }
+        ],
+    }
+    assert review.has_unsubstantiated_developer_role(bad_cand, arti_merged_pkt) is not None
+
+    other_commit_same_sentence = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Issue #905: Discussing stream accounting commit",
+                "url": "https://gitlab.torproject.org/tpo/core/tor/-/issues/905",
+                "kind": "gitlab_issue",
+                "authority": "project-sender",
+                "passages": [
+                    {
+                        "id": "S1-P1",
+                        "text": "Alex Rivera discussed the C Tor repository commit record listing author Casey Morgan for committed code.",
+                    }
+                ],
+            }
+        ],
+    }
+    assert review.has_unsubstantiated_developer_role(bad_cand, other_commit_same_sentence) is not None
+    casey_cand = {**bad_cand, "title": "Tor Project developer Casey Morgan explains change", "summary": "Details of the commit."}
+    assert review.has_unsubstantiated_developer_role(casey_cand, other_commit_same_sentence) is None
+
+    # Unrelated merged patch merely discussed in C Tor repository does not prove C Tor developer authorship.
+    discussed_pkt = {
+        **_packet(),
+        "sources": [
+            {
+                "id": "S1",
+                "title": "Issue #906: Upstream dependency patch discussion",
+                "url": "https://gitlab.torproject.org/tpo/core/tor/-/issues/906",
+                "kind": "gitlab_issue",
+                "authority": "project-sender",
+                "passages": [
+                    {
+                        "id": "S1-P1",
+                        "text": "Alex Rivera authored the merged patch discussed in the C Tor repository.",
+                    }
+                ],
+            }
+        ],
+    }
+    assert review.has_unsubstantiated_developer_role(bad_cand, discussed_pkt) is not None
+
+    # Org-only and plural references never false-positive.
+    org_cand = _candidate(
+        title="Tor Project and Tor developers publish relay guidance",
+        summary="The Tor Project summarized findings reported by Alex Rivera.",
+        why_it_matters="Relay operators can inspect metrics under load.",
+        category="security",
+        tags=[],
+        confidence="reported",
+        state="developing",
+    )
+    assert review.has_unsubstantiated_developer_role(org_cand, sender_packet) is None
+
+    # Update mode inspects only candidate["updates"][-1]["text"], not read-only prior story text.
+    upd_cand = {
+        **bad_cand,
+        "updates": [{"date": "2026-04-02", "text": "Alex Rivera posted follow-up test logs.", "sources": [{"url": sender_packet["sources"][0]["url"]}]}],
+    }
+    assert review.has_unsubstantiated_developer_role(upd_cand, sender_packet, update=True) is None
+    upd_bad = {
+        **bad_cand,
+        "updates": [{"date": "2026-04-02", "text": "Tor Project developer Alex Rivera posted follow-up test logs.", "sources": [{"url": sender_packet["sources"][0]["url"]}]}],
+    }
+    assert review.has_unsubstantiated_developer_role(upd_bad, sender_packet, update=True) is not None
+
+    # Reviewer.review automatically supplies application_issue when unsubstantiated developer role is detected.
+    captured_payloads = []
+    reviewer = review.Reviewer(_cfg_llm())
+    monkeypatch.setattr(
+        reviewer,
+        "complete",
+        lambda prompt, payload, schema, name, on_request=None: (
+            captured_payloads.append(payload)
+            or verdict(
+                "revise",
+                criterion="actor_and_action",
+                reason="Unsubstantiated developer title.",
+                repair={"title": "Alex Rivera reports relay memory warning"},
+            )
+        ),
+    )
+    res_revise = reviewer.review(bad_cand, sender_packet)
+    assert res_revise["verdict"] == "revise"
+    assert "application_issue" in captured_payloads[0]
+    assert "Alex Rivera" in captured_payloads[0]["application_issue"]
+
+    # Wire normalization converts skip/revise with passing criteria and valid live recent same_story to approve (route).
+    cov = {
+        "recent": [
+            {"id": "063e82f1802be7cc8d686d22", "title": "Prior story", "updated_at": "2026-04-01T00:00:00Z"},
+        ]
+    }
+    for bad_verdict in ("skip", "revise"):
+        raw = {
+            **verdict("approve", same_story="063e82f1802be7cc8d686d22"),
+            "verdict": bad_verdict,
+        }
+        normalized = review._validate(raw, {"S1", "S1-P1"}, wire=True, update=False, coverage=cov, packet=_packet())
+        assert normalized["verdict"] == "approve"
+        assert normalized["model_verdict"] == bad_verdict
+        assert normalized["same_story"] == "063e82f1802be7cc8d686d22"
+        assert normalized["repair"] is None
+
+    # Inconsistent approve failing only new_information preserves same_story and consistent_routing hint.
+    with pytest.raises(review.InconsistentReview) as exc_info:
+        review._validate(
+            {
+                **verdict("approve", same_story="063e82f1802be7cc8d686d22"),
+                "criteria": {
+                    **verdict("approve")["criteria"],
+                    "new_information": {"reason": "Same event as 063e82f1802be7cc8d686d22.", "source_refs": ["S1-P1"], "outcome": "fail"},
+                },
+            },
+            {"S1", "S1-P1"},
+            wire=True,
+            update=False,
+            coverage=cov,
+            packet=_packet(),
+        )
+    assert exc_info.value.same_story == "063e82f1802be7cc8d686d22"
+    assert exc_info.value.consistent_routing is True
