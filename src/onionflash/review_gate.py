@@ -70,6 +70,7 @@ HOLDS = {
     "shouting_caps": "the candidate contains unnormalized all-caps shouting",
     "malformed_version": "the candidate cites a nonexistent three-part C-Tor version",
     "untrusted_operator_claim": "an uncorroborated mailing-list incident claim needs a trusted source",
+    "unsubstantiated_developer_role": "the candidate invents a developer title unsupported by the packet",
     "trove_category": "a verified TROVE advisory must be categorized as security",
 }
 
@@ -1326,9 +1327,27 @@ def _validate_candidate_path(record, stage, candidate, prepared, *, allow_cached
                       and (agreed := _agreed_same_story(trusted)) is not None
                       and agreed == record.get("routed_to")
                       and _can_auto_merge_review(candidate, prepared, trusted[-1]["result"]))
+    recovered_route = (
+        stage == "routed"
+        and record.get("specialists") == len(review.SPECIALISTS)
+        and expected_stage == "verify"
+        and isinstance(record.get("routed_to"), str)
+        and _live_recent(prepared.get("coverage") or {}, record["routed_to"]) is not None
+        and any(p.get("reask_response") and not p.get("accepted") and p.get("context") == context
+                for p in record.get("untrusted_proposals", ()))
+    )
+    recovered_hold = (
+        stage == "held"
+        and record.get("hold_code") == "model_hold"
+        and record.get("specialists") == len(review.SPECIALISTS)
+        and expected_stage == "verify"
+        and any(p.get("reask_response") and not p.get("accepted") and p.get("context") == context
+                for p in record.get("untrusted_proposals", ()))
+    )
     if stage == "routed" and last_action == "route" and record.get("routed_to") != last_value:
         raise ValueError()
     if (stage != expected_stage and not guarded_approval and not cached_terminal and not merged_handoff
+            and not recovered_route and not recovered_hold
             and not (stage == "held" and record.get("hold_code") in {"missing_sources", "repeat_hold", "specialist_budget"})):
         raise ValueError()
 
@@ -1417,6 +1436,15 @@ def _handle_inconsistent_review(stage, candidate, prepared, record, requests, fa
     return "verify", repaired
 
 
+def _issue_for_review(stage: str, candidate: dict, prepared: dict) -> str | None:
+    if stage == "repair":
+        return review.RELEASE_ISSUE
+    bad_role = review.has_unsubstantiated_developer_role(
+        candidate, prepared["packet"], update=prepared.get("mode") == "update",
+    )
+    return review.developer_role_issue(bad_role) if bad_role is not None else None
+
+
 def advance_review(reviewer, stage, candidate, prepared, record, requests):
     """Runtime and evaluation share the same untrusted-proposal transition.
 
@@ -1432,7 +1460,7 @@ def advance_review(reviewer, stage, candidate, prepared, record, requests):
     try:
         result = reviewer.review(candidate, prepared["packet"], coverage=prepared["coverage"],
                                  verification=stage in {"verify", "tiebreak"},
-                                 issue=review.RELEASE_ISSUE if stage == "repair" else None,
+                                 issue=_issue_for_review(stage, candidate, prepared),
                                  on_request=requests.callback(correction=correction),
                                  **({"validation_error": review.INCONSISTENT_VERDICT} if correction else {}),
                                  **({"update": True} if prepared.get("mode") == "update" else {}),
@@ -2052,6 +2080,9 @@ def _call_reviewer_worker(reviewer_factory, candidate, prepared, obs: _WorkerReq
             if specialist is not None:
                 _require_specialist_support(rev)
                 kwargs["specialist"] = specialist
+            issue = _issue_for_review("verify" if is_verify else "review", candidate, prepared)
+            if issue is not None and _supports_kwarg(rev.review, "issue"):
+                kwargs["issue"] = issue
             return rev.review(copy.deepcopy(candidate), copy.deepcopy(prepared["packet"]), **kwargs), None
 
         if close_worker and hasattr(rev, "__enter__") and hasattr(rev, "__exit__"):
@@ -2086,6 +2117,9 @@ def _reask_specialist_worker(reviewer_factory, reviewer, candidate, prepared, re
 
     def _invoke():
         _require_specialist_support(rev)
+        issue = _issue_for_review("verify", candidate, prepared)
+        if issue is not None and _supports_kwarg(rev.review, "issue"):
+            kwargs["issue"] = issue
         return rev.review(copy.deepcopy(candidate), copy.deepcopy(prepared["packet"]), **kwargs)
 
     try:
@@ -2208,6 +2242,60 @@ def _enter_specialist_budget_hold(record: dict, waiting: dict | None, requests: 
     return "hold", ("verification", "specialist_budget")
 
 
+def _specialist_same_story_consensus(
+    completed: list[dict], exc: review.InconsistentReview, candidate: dict, prepared: dict,
+) -> str | None:
+    """Return an agreed live recent story ID across completed specialists and an inconsistent reask."""
+    if prepared.get("mode", "story") != "story":
+        return None
+    prior_id, recent_ids, retracted_ids = review._coverage_ids(prepared.get("coverage"))
+    if prior_id is not None or not recent_ids:
+        return None
+    if any(
+        comp["result"]["criteria"][crit]["outcome"] != "pass"
+        for comp in completed
+        for crit in review.FACTUAL_CRITERIA
+    ):
+        return None
+    votes: dict[str, int] = {}
+    recent_set = set(recent_ids)
+    for comp in completed:
+        res = comp["result"]
+        sid = res.get("same_story")
+        if isinstance(sid, str) and sid in recent_set:
+            votes[sid] = votes.get(sid, 0) + 1
+        elif res["criteria"]["new_information"]["outcome"] == "fail":
+            reason = res["criteria"]["new_information"]["reason"]
+            named = [rid for rid in recent_ids if rid in reason]
+            if len(named) == 1 and not any(r in reason for r in retracted_ids):
+                votes[named[0]] = votes.get(named[0], 0) + 1
+    exc_sid = getattr(exc, "same_story", None)
+    if (
+        isinstance(exc_sid, str)
+        and exc_sid in recent_set
+        and (getattr(exc, "consistent_routing", False) or exc_sid in votes)
+    ):
+        votes[exc_sid] = votes.get(exc_sid, 0) + 1
+    top = [sid for sid, count in votes.items() if count >= 2]
+    if len(top) != 1:
+        return None
+    target_id = top[0]
+    probe = {"verdict": "approve", "same_story": target_id, "criteria": {"new_information": {"outcome": "pass"}}}
+    return target_id if _can_route(candidate, prepared, probe, target_id) else None
+
+
+def _recover_specialist_inconsistency(
+    completed: list[dict], exc: review.InconsistentReview, candidate: dict, prepared: dict, waiting: dict | None,
+):
+    """Turn an unrecoverable specialist validation reask into a safe route or fail-closed model hold."""
+    if waiting is not None:
+        waiting["disposition"] = "superseded_unverified"
+    target_id = _specialist_same_story_consensus(completed, exc, candidate, prepared)
+    if target_id is not None:
+        return "route", target_id
+    return "hold", ("verification", "model_hold")
+
+
 def _run_pending_specialist_reasks(reviewer_factory, reviewer, candidate, prepared, record, requests,
                                    *, waiting=None, cand_hash: str, ctx: dict):
     """Drain all queued inconsistent specialists in `pending_specialist_wave`, up to budget."""
@@ -2225,6 +2313,7 @@ def _run_pending_specialist_reasks(reviewer_factory, reviewer, candidate, prepar
             return _enter_specialist_budget_hold(record, waiting, requests)
         trigger_req = wave["trigger"]
         failed_specialist = wave["failed_specialist"]
+        completed_snapshot = list(wave.get("completed") or ())
         reask_res, reask_exc = _reask_specialist_worker(
             reviewer_factory, reviewer, candidate, prepared, requests,
             specialist=failed_specialist,
@@ -2232,10 +2321,17 @@ def _run_pending_specialist_reasks(reviewer_factory, reviewer, candidate, prepar
         if reask_exc is not None:
             record.pop("pending_specialist_wave", None)
             if requests.state["reserved"] > trigger_req:
-                return _handle_inconsistent_review(
-                    "verify", candidate, prepared, record, requests, reask_exc,
-                    seen, waiting, correction=True,
-                )
+                try:
+                    return _handle_inconsistent_review(
+                        "verify", candidate, prepared, record, requests, reask_exc,
+                        seen, waiting, correction=True,
+                    )
+                except review.InconsistentReview:
+                    recovered = _recover_specialist_inconsistency(
+                        completed_snapshot, reask_exc, candidate, prepared, waiting,
+                    )
+                    requests.persist()
+                    return recovered
             requests.persist()
             raise reask_exc
         reask_req = requests.state["reserved"]

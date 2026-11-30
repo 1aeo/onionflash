@@ -1399,7 +1399,7 @@ _DEP_BUMP_RUNTIME_FIX_RE = re.compile(
     re.I,
 )
 _METRICS_GUARD_CHORE_RE = re.compile(
-    r"^(?:[a-z0-9_./-]+:\s+)?"
+    r"^(?:(?:(?:merged\s+)?(?:arti|tor|torspec|snowflake|webtunnel|lyrebird|obfs4)(?:\s+(?:change|merge\s+request|mr|pr))?\s+)|[a-z0-9_./-]+:\s+)?"
     r"(?:adds?|introduces?|uses?|refactors?|clean(?:s|ing)?\s*up|implements?|updates?|removes?)\s+"
     r"(?:an?\s+)?(?:internal\s+)?"
     r"(?:"
@@ -1407,7 +1407,7 @@ _METRICS_GUARD_CHORE_RE = re.compile(
     r"|(?:metrics?[- ]guard|drop[- ]guard)\b.*\bmetrics?\b"
     r"|\bmetrics?\b.*\b(?:drop[- ]guard|metrics?[- ]guard)\b"
     r"|metrics?\s+(?:counter|gauge|histogram|guard|plumbing|instrumentation)\b"
-    r"|(?:basic|internal)\s+(?:[a-z0-9_-]+\s+){0,2}metrics?\b"
+    r"|(?:basic|internal)\s+(?:[a-z0-9_-]+\s+){0,3}(?:metrics?|counters?|telemetry)\b"
     r")",
     re.I,
 )
@@ -1429,6 +1429,60 @@ _CI_PIPELINE_CHORE_RE = re.compile(
     r")",
     re.I,
 )
+_FUZZ_OR_CI_SCAN_CHORE_RE = re.compile(
+    r"^(?:(?:(?:merged\s+)?(?:arti|tor|torspec|snowflake|webtunnel|lyrebird|obfs4)\s+"
+    r"(?:(?:merge\s+request|mr|pr|change)\s+)?(?:for\s+)?)|[a-z0-9_./-]+:\s+)?"
+    r"(?:"
+    r"(?:add|create|introduce|update|enable|configure|set\s*up|setup|refactor|clean\s*up|improve|fix)s?\s+"
+    r"(?:an?\s+)?(?:[a-z0-9_.:/-]+\s+){0,5}?"
+    r"(?:fuzzer|fuzz\s+target|fuzz\s+harness|fuzzing\s+(?:harness|target|support|ci|job|setup|integration))"
+    r"|(?:[a-z0-9_.:/-]+\s+){0,3}?fuzz(?:ing|er)\s+(?:merged|harness|target|setup|job)\b"
+    r"|(?:add|create|introduce|update|enable|configure|set\s*up|setup|remove|disable)s?\s+"
+    r"(?:an?\s+)?(?:[a-z0-9_./-]+\s+){0,4}?"
+    r"(?:ci\s+(?:workflow|job|jobs|scan\s+job|check|checks|pipeline|stage)"
+    r"|(?:security[- ]scan|llm\s+(?:security[- ]?)?scan|deep\s+scan|scan)\s+(?:job|jobs|workflow|workflows|ci))\b"
+    r"|(?:ci\s+(?:change|workflow|pipeline)\s+)?(?:adds?|introduces?|enables?|configures?|updates?)\s+"
+    r"(?:[a-z0-9_./-]+\s+){0,4}?"
+    r"(?:llm\s+(?:security[- ]?)?scan|security[- ]scan|deep\s+scan|ci\s+workflow|scan\s+job)s?\b"
+    r")",
+    re.I,
+)
+_FUZZ_VULN_GUARD_RE = re.compile(
+    r"\b(?:"
+    r"overflow\w*|underflow\w*|out[- ]of[- ]bounds|use[- ]after[- ]free|double[- ]free|"
+    r"null[- ]?(?:pointer|ptr)[- ]?deref\w*|segfault\w*|sigsegv|assertion\s+fail\w*|ubsan|asan|msan|"
+    r"found\s+(?:via|by|with|in|during)\s+(?:oss[- ]?)?fuzz\w*|"
+    r"fuzz(?:ing|er)?\s+(?:found|discover\w*|uncover\w*|trigger\w*|caught|catch(?:es)?|hit|reproduc\w*)"
+    r")\b",
+    re.I,
+)
+_HOUSEKEEPING_NON_PANIC_RUNTIME_GUARD_RE = re.compile(
+    r"\b(?:"
+    r"crash(?:es|ed|ing)?|deadlock\w*|oom|out[- ]of[- ]memory|exhaust\w*|ddos|dos|"
+    r"denial[- ]of[- ]service|data\s+loss|corrupt(?:ion|ed)?|compromis\w*|regress(?:ion|es)|"
+    r"broken\s+(?:for\s+users?|downloads?|signatures?|verification)"
+    r")\b",
+    re.I,
+)
+_CONCRETE_PANIC_FAILURE_RE = re.compile(
+    r"\b(?:"
+    r"reproduc\w*|stack\s+trace|backtrace|panicked\s+at|"
+    r"panics?\s+(?:when|on|during|if|under|in\s+production|for\s+users?|with\s+malformed|at\s+startup)|"
+    r"triggers?\s+(?:a\s+)?panic|causes?\s+(?:a\s+)?panic|"
+    r"(?:remote|client|relay|bridge|server|broker|daemon|startup|runtime|production|release)\s+panic\w*"
+    r")\b",
+    re.I,
+)
+_PANIC_AUDIT_META_RE = re.compile(
+    r"(?:"
+    r"\bdefense[- ]in[- ]depth\b[^.!?\n]{0,80}\b(?:identify|audit|find|review|reduce|eliminate|avoid|replace|turn|convert|check)\b"
+    r"[^.!?\n]{0,60}\b(?:panics?|unwraps?|expects?|assertions?)\b"
+    r"|\b(?:identify|audit|find|list|scan|check|review)\s+(?:places|code|crates?|modules?|functions?|spots?|uses?)\s+"
+    r"(?:to\s+)?(?:turn|convert|replace|remove|avoid|eliminate)\s+(?:panics?|unwraps?|expects?|assertions?)\b"
+    r"|\b(?:turn|convert|replace)\s+(?:panics?|unwraps?|expects?)\s+into\s+(?:internal\s+)?errors?\b"
+    r")",
+    re.I,
+)
 _BOT_DEP_AUTHORS = frozenset({"dependabot", "dependabot[bot]", "renovate", "renovate[bot]"})
 _TEST_CHORE_RE = re.compile(
     r"^(?:(?!(?:security|advisory)\s*:)(?:[a-z0-9_./-]+:\s+)?)?"
@@ -1439,13 +1493,21 @@ _TEST_CHORE_RE = re.compile(
 )
 _INTERNAL_CLEANUP_RE = re.compile(
     r"^(?!.*\b(?:security|advisory|vulnerabilit\w*|regression|api\s+break|breaking|bug|bugfix(?:es)?|crash(?:es|ed|ing)?|"
-    r"dos|ddos|panic\w*|leak\w*|overflow\w*|protocol|consensus|dirauth)\b)"
-    r"(?:[a-z0-9_./-]+:\s+)?"
+    r"dos|ddos|panic\w*|leak\w*|overflow\w*|protocol|consensus|(?<!tor-)dirauth)\b)"
+    r"(?:(?:(?:merged\s+)?(?:arti|tor|torspec|snowflake|webtunnel|lyrebird|obfs4)(?:\s+(?:change|merge\s+request|mr|pr))?\s+"
+    r"(?:(?:tor|arti)-[a-z0-9_-]+\s+)?)|(?:[a-z0-9_./-]+:\s+))?"
     r"(?:"
-    r"(?:fix(?:ing)?|clean\s*up|resolve|remove)\s+(?:the\s+)?(?:\w+\s+){0,3}todos?\b"
-    r"|(?:refactor|clean\s*up)\s+internal\b"
-    r"|(?:extract|move|split|reorganize)\s+(?:internal\s+)?(?:helpers?|helper\s+functions?|utility\s+functions?)\b"
-    r"|(?:add|create|introduce|update)\s+(?:a\s+)?(?:mock|dummy)\s+(?:\w+\s+){0,3}(?:stubs?|helpers?|clients?|servers?|impl(?:ementation)?)\b"
+    r"(?:fix(?:ing)?|clean\s*up|resolve|remove)s?\s+(?:the\s+)?(?:\w+\s+){0,3}todos?\b"
+    r"|(?:refactor|clean\s*up)s?\s+internal\b"
+    r"|(?:extract|move|split|reorganize)s?\s+(?:internal\s+)?(?:helpers?|helper\s+functions?|utility\s+functions?)\b"
+    r"|(?:extract|split|move|factor|pull\s+out|rework|refactor|convert|replace|consolidate|simplify|introduce|add|define|use)s?\s+"
+    r"(?:[a-z0-9_.:<>-]+\s+){0,8}?(?:into|with|to|as|for)\s+(?:an?\s+|new\s+)?(?:[a-z0-9_.:<>-]+\s+){0,4}?traits?\b"
+    r"|(?:extract|split|move|reorganize|refactor|rework|consolidate|simplify|clean\s*up)s?\s+"
+    r"(?:an?\s+|the\s+|internal\s+|common\s+|shared\s+)?(?:[a-z0-9_.:<>-]+\s+){0,4}?traits?\b"
+    r"|(?:refactor|rework|extract|split|move|consolidate|reorganize|simplify)s?\s+"
+    r"(?:[a-z0-9_.:<>-]+\s+){0,8}?(?:into|to|with|as)\s+(?:an?\s+)?(?:[a-z0-9_.:<>-]+\s+){0,4}?"
+    r"(?:structs?|enums?|helpers?|helper\s+functions?|utility\s+functions?|types?)\b"
+    r"|(?:add|create|introduce|update)s?\s+(?:a\s+)?(?:mock|dummy)\s+(?:\w+\s+){0,3}(?:stubs?|helpers?|clients?|servers?|impl(?:ementation)?)\b"
     r"|(?:initial\s+|prep(?:aration)?\s+)?(?:internal\s+)?scaffold(?:ing)?\s+(?:for|prep)\b"
     r"|(?:prep(?:are)?\s+)?scaffold(?:ing)?\s+pr\b"
     r")",
@@ -1453,7 +1515,7 @@ _INTERNAL_CLEANUP_RE = re.compile(
 )
 _INTERNAL_CLEANUP_MATERIAL_SIGNAL_RE = re.compile(
     r"\b(?:"
-    r"protocol|consensus|dirauth|directory\s+authorit\w*|bridge\s+authorit\w*|"
+    r"protocol|consensus|(?<!tor-)dirauth|directory\s+authorit\w*|bridge\s+authorit\w*|"
     r"wire\s+format|handshake|cell\s+format|descriptor\s+format|public\s+api|"
     r"cli\s+flag|command[- ]line|config(?:uration)?\s+option|new\s+feature"
     r")\b",
@@ -1562,35 +1624,64 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
     full_text = _source_full_text(item)
     if (
         _HOUSEKEEPING_SECURITY_SIGNAL_RE.search(full_text)
-        or _HOUSEKEEPING_RUNTIME_GUARD_RE.search(full_text)
         or (item_pt_family(item) is not None and _PT_HIGH_IMPACT_RE.search(full_text))
     ):
         return None
     if is_dirauth_item(item) and _DIRAUTH_OPERATIONAL_TOPIC_RE.search(full_text) and not _DIRAUTH_CHORE_RE.search(full_text):
         return None
     cleaned_title, _ = _strip_subject_prefixes(item.get("title"))
+    has_behavior_change = bool(
+        _HOUSEKEEPING_BEHAVIOR_CHANGE_RE.search(full_text) or _TITLE_COMPOUND_CHANGE_RE.search(cleaned_title)
+    )
+    has_material_signal = bool(_INTERNAL_CLEANUP_MATERIAL_SIGNAL_RE.search(full_text))
+    has_runtime_fix = bool(_DEP_BUMP_RUNTIME_FIX_RE.search(full_text))
+    has_fuzz_vuln = bool(_FUZZ_VULN_GUARD_RE.search(full_text))
+    if _HOUSEKEEPING_RUNTIME_GUARD_RE.search(full_text):
+        if (
+            not _HOUSEKEEPING_NON_PANIC_RUNTIME_GUARD_RE.search(full_text)
+            and not _CONCRETE_PANIC_FAILURE_RE.search(full_text)
+            and not has_behavior_change
+            and not has_material_signal
+            and not has_runtime_fix
+            and not has_fuzz_vuln
+            and _PANIC_AUDIT_META_RE.search(cleaned_title)
+        ):
+            return "skipped.gate.housekeeping", "Routine internal code-hygiene or audit meta-issue"
+        return None
     author = str(item.get("author") or "").strip().lower()
     if _DEPENDENCY_CHORE_RE.search(cleaned_title) or author in _BOT_DEP_AUTHORS:
         return "skipped.gate.housekeeping", "Routine non-security dependency update"
     if _CI_PIPELINE_CHORE_RE.search(cleaned_title):
         return "skipped.gate.housekeeping", "Routine CI or build pipeline housekeeping item"
-    if _HOUSEKEEPING_TITLE_PAT_RE.search(cleaned_title):
-        return "skipped.gate.housekeeping", "Routine checklist or housekeeping item"
-    has_behavior_change = bool(
-        _HOUSEKEEPING_BEHAVIOR_CHANGE_RE.search(full_text) or _TITLE_COMPOUND_CHANGE_RE.search(cleaned_title)
-    )
-    has_material_signal = bool(_INTERNAL_CLEANUP_MATERIAL_SIGNAL_RE.search(full_text))
     if (
         not has_behavior_change
         and not has_material_signal
-        and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
+        and not has_runtime_fix
+        and not has_fuzz_vuln
+        and _FUZZ_OR_CI_SCAN_CHORE_RE.search(cleaned_title)
+    ):
+        return "skipped.gate.housekeeping", "Routine CI or build pipeline housekeeping item"
+    if _HOUSEKEEPING_TITLE_PAT_RE.search(cleaned_title):
+        return "skipped.gate.housekeeping", "Routine checklist or housekeeping item"
+    if (
+        not has_behavior_change
+        and not has_material_signal
+        and not has_runtime_fix
+        and not has_fuzz_vuln
+        and _PANIC_AUDIT_META_RE.search(cleaned_title)
+    ):
+        return "skipped.gate.housekeeping", "Routine internal code-hygiene or audit meta-issue"
+    if (
+        not has_behavior_change
+        and not has_material_signal
+        and not has_runtime_fix
         and _COMMENT_OR_CHANGELOG_CHORE_RE.search(cleaned_title)
     ):
         return "skipped.gate.housekeeping", "Routine checklist or housekeeping item"
     if (
         not has_behavior_change
         and not has_material_signal
-        and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
+        and not has_runtime_fix
         and _INDIRECT_DEP_BUMP_RE.search(cleaned_title)
     ):
         return "skipped.gate.housekeeping", "Routine non-security dependency update"
@@ -1604,7 +1695,8 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         item.get("kind") == "gitlab_mr"
         and not has_behavior_change
         and not has_material_signal
-        and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
+        and not has_runtime_fix
+        and not has_fuzz_vuln
         and not _METRICS_GUARD_PROTECTED_RE.search(full_text)
         and _METRICS_GUARD_CHORE_RE.search(case_preserved_title)
     ):
@@ -1614,7 +1706,7 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
     if (
         not has_behavior_change
         and not has_material_signal
-        and not _DEP_BUMP_RUNTIME_FIX_RE.search(full_text)
+        and not has_runtime_fix
         and not re.search(r"\breleas(?:e[ds]?|ing)\b", full_text, re.I)
         and _DOC_SHOWCASE_RE.search(cleaned_title)
     ):
@@ -1622,6 +1714,7 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
     if (
         not has_behavior_change
         and not has_material_signal
+        and not has_fuzz_vuln
         and _INTERNAL_CLEANUP_RE.search(cleaned_title)
     ):
         return "skipped.gate.housekeeping", "Routine internal refactor or TODO cleanup item"
