@@ -1888,3 +1888,172 @@ def test_official_psa_standing_and_hackerone_kind_downstream_compatibility(tmp_p
         None, h1, {"sources": [{"id": h1["id"], "url": h1["url"]}]}, {"sources": []}, h1["id"],
     )
     assert pkt_h1["sources"][0]["kind"] == "hackerone" and pkt_h1["sources"][0]["authority"] == "hackerone"
+
+
+def test_prose_craft_tracker_handle_capitalization_boilerplate_and_platform_rules():
+    """Verify tracker openers, possessive handles, title capitalization, @handle stripping, generic boilerplate, and platform separation."""
+    # 1. Broadened tracker openers (titles & summaries) while sparing clean event-first prose.
+    for bad_title in (
+        "Merged Arti change drops legacy relay field",
+        "Merged Tor change updates circuit timeout",
+        "Merged Torspec change clarifies descriptor field",
+        "Merged Snowflake change bounds broker queue",
+        "Opened Tor issue investigates relay crash",
+        "Open Arti issue tracks guard selection stall",
+        "Arti issue closed: descriptor parser panics",
+        "Tor issue closed: consensus vote truncation",
+        "Arti issue reports memory leak on bootstrap",
+        "Tor issue requests strict TLS checks",
+        "Tor issue asks whether relays should enforce limits",
+        "Issue author alice says consensus vote fails",
+        "Issue by alice investigates descriptor upload",
+        "torspec merged a change removing legacy field",
+        "Tor GitLab issue tracks relay startup failure",
+    ):
+        assert llm.has_tracker_opener(bad_title) is True, bad_title
+
+    for good_title in (
+        "Tor Browser 16.0 released with security fixes",
+        "Tor merges fix for relay descriptor stall",
+        "Tor 0.4.9.15 security release fixes relay crash",
+        "Directory authority maatuska updates IP addresses",
+    ):
+        assert llm.has_tracker_opener(good_title) is False, good_title
+
+    for bad_summary in (
+        "A merged Tor MR dated 2026-11-10 updates relay timeouts.",
+        "A merged Arti MR dated November 12 fixes channel stall.",
+        "An opened GitLab issue investigates descriptor crashes.",
+        "A Tor GitLab issue opened last week reports circuit failures.",
+        "The post says relays dropped connections after restart.",
+        "A merged Snowflake change adjusts proxy retry timing.",
+        "The merged Arti change updates circuit close counters.",
+        "An open GitLab issue tracks WebRTC ICE stalls.",
+    ):
+        assert llm.has_tracker_summary_opener(bad_summary) is True, bad_summary
+
+    for good_summary in (
+        "Tor Browser 16.0 fixes a WebRTC IP leak on desktop.",
+        "A mailing-list post describes an ongoing DDoS attack.",
+        "The announcement asks relay operators to upgrade to 0.4.9.16.",
+    ):
+        assert llm.has_tracker_summary_opener(good_summary) is False, good_summary
+
+    # 2. Possessive & bare contributor handles vs exempt software names.
+    for bad_handle in (
+        "aayankarmali's merged change adds CircuitCloseGuard",
+        "nickm's patch fixes descriptor parsing",
+        "tla's report flags relay memory leak",
+        "john_doe's patch updates circuit timeout",
+        "arma reports directory authority vote delay",
+        "Opara reports relay descriptor bug",
+    ):
+        assert llm.has_handle_led_title(bad_handle) is True, bad_handle
+
+    for good_handle in (
+        "Tor's consensus votes over 16 MB truncated",
+        "Arti's guard selection avoids unreachable bridges",
+        "Snowflake's broker bounds offer queue size",
+        "Tails's network isolation blocks local leaks",
+        "hs_address_is_valid rejects malformed v3 addresses",
+    ):
+        assert llm.has_handle_led_title(good_handle) is False, good_handle
+
+    # 3. Deterministic title-lead capitalization preserving exact lowercase crate/tool identifiers.
+    assert llm.capitalize_title_lead("arti issue reports descriptor bug") == "Arti issue reports descriptor bug"
+    assert llm.capitalize_title_lead("torspec merged a change") == "Torspec merged a change"
+    assert llm.capitalize_title_lead("onion service PoW queue fix") == "Onion service PoW queue fix"
+    for preserved in (
+        "oniux isolates Tor client processes",
+        "tor-dirauth updates consensus voting",
+        "tor-netdoc: parser handles malformed certs",
+        "tor-hsservice fixes descriptor upload",
+        "tor-rtcompat fixes async timer leak",
+        "arti-relay adds descriptor cache metric",
+        "obfs4 handshake timing fix",
+        "obfs4proxy updates pluggable transport config",
+        "lyrebird fixes obfs4 handshake failures",
+        "macOS build fixes hardened runtime issue",
+    ):
+        assert llm.capitalize_title_lead(preserved) == preserved
+
+    # 4. Deterministic @handle stripping preserving emails, URLs, backticks, and commit refs.
+    raw = (
+        "Reported by @dgoulet, @arma, @gman999, and @HotDogTorFan (@dgoulet's patch). "
+        "Keep user@example.org, https://gitlab.torproject.org/@dgoulet, "
+        "https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/, "
+        "tor@cadcd0d3, @alice@mastodon.social, `@dgoulet`, ``@alice``, and `` `@alice` `` intact."
+    )
+    expected = (
+        "Reported by dgoulet, arma, gman999, and HotDogTorFan (dgoulet's patch). "
+        "Keep user@example.org, https://gitlab.torproject.org/@dgoulet, "
+        "https://lists.torproject.org/mailman3/hyperkitty/list/tor-relays@lists.torproject.org/, "
+        "tor@cadcd0d3, @alice@mastodon.social, `@dgoulet`, ``@alice``, and `` `@alice` `` intact."
+    )
+    assert llm.strip_at_handles(raw) == expected
+
+    # 5. Generic impact boilerplate vs specific consequences / versions / CVEs.
+    assert llm.is_generic_impact_boilerplate(
+        "Tor 0.4.9.16 is released.",
+        "The announcement asks relay operators to upgrade as soon as possible.",
+    ) is True
+    assert llm.is_generic_impact_boilerplate(
+        "Tor 0.4.9.16 is released.",
+        "Relay operators are advised to upgrade immediately to receive the latest security fixes.",
+    ) is True
+    assert llm.is_generic_impact_boilerplate(
+        "Tor 0.4.9.16 is released.",
+        "Users should update to the latest version.",
+    ) is True
+    for specific_wim in (
+        "The announcement asks relay operators to upgrade as soon as possible, as Tor 0.4.8 and earlier will no longer work on the network.",
+        "The announcement asks relay operators on Windows to upgrade to 0.4.9.16.",
+        "Operators should upgrade to mitigate CVE-2026-12345.",
+        "Unpatched relays risk crashing on malformed descriptors unless they upgrade.",
+        "Tor Browser 16.0 fixes a crash on startup. The announcement asks users to upgrade as soon as possible.",
+    ):
+        assert llm.is_generic_impact_boilerplate("Summary.", specific_wim) is False, specific_wim
+
+    # 6. Platform component conflation detection.
+    tb_pkt = {
+        "sources": [{
+            "url": "https://blog.torproject.org/tor-browser-16-0/",
+            "title": "New Release: Tor Browser 16.0",
+            "passages": [
+                "Desktop (Windows, macOS, and Linux): Updated Firefox to 140.5.0esr.",
+                "Android: Updated GeckoView to 140.5.0 and refreshed UI with Jetpack Compose and Material Design 3.",
+            ],
+        }]
+    }
+    assert llm.has_platform_component_conflation(
+        "Tor Browser 16.0 updates Firefox 140.5.0esr on Windows, macOS, Linux, and Android.",
+        tb_pkt,
+    ) is True
+    assert llm.has_platform_component_conflation(
+        "Tor Browser 16.0 brings Firefox ESR and Material Design 3 to Android.",
+        tb_pkt,
+    ) is True
+    assert llm.has_platform_component_conflation(
+        "Tor Browser 16.0 updates Firefox 140.5.0esr for desktop and on Android.",
+        tb_pkt,
+    ) is True
+    assert llm.has_platform_component_conflation(
+        "Tor Browser 16.0 brings Jetpack Compose to Windows, macOS, and Linux.",
+        tb_pkt,
+    ) is True
+    for clean_tb in (
+        "Tor Browser 16.0 updates Firefox to 140.5.0esr on desktop and GeckoView on Android.",
+        "Desktop builds update Firefox to 140.5.0esr, while Android updates GeckoView and Material Design 3.",
+        "Tor Browser 16.0 updates Firefox to 140.5.0esr on Windows, macOS, and Linux, and on Android uses GeckoView with Jetpack Compose.",
+        "Tor Browser 16.0 updates Firefox 140.5.0esr on desktop (not Android).",
+    ):
+        assert llm.has_platform_component_conflation(clean_tb, tb_pkt) is False, clean_tb
+
+    desktop_only_pkt = _story_item(
+        title="Tor Browser desktop hotfix",
+        content="Updates Firefox to 140.5.0esr on Windows, macOS, and Linux.",
+    )
+    assert llm.has_platform_component_conflation(
+        "Tor Browser updates Firefox 140.5.0esr on Windows, macOS, Linux, and Android.",
+        desktop_only_pkt,
+    ) is False

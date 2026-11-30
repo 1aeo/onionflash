@@ -2726,7 +2726,7 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
     from onionflash.llm import normalize_priority
     from onionflash.schema import FIELD_LIMITS
 
-    assert analyze.PROMPT_VERSION == "onionflash-27"
+    assert analyze.PROMPT_VERSION == "onionflash-28"
     assert FIELD_LIMITS["title"] == 180
     assert analyze.SCHEMA["properties"]["title"]["maxLength"] == 110
     assert analyze.POLISH_SCHEMA["properties"]["title"]["maxLength"] == 110
@@ -3609,3 +3609,195 @@ def test_redundant_impact_detection_and_headline_craft_hygiene(monkeypatch):
     single_keep = w_single_keep.analyze(src)
     assert single_keep["why_it_matters"] == draft_with_wim["why_it_matters"]
     assert w_single_keep.clears == 0
+
+
+def test_prose_craft_cleanup_generic_boilerplate_and_platform_conflation_integration(monkeypatch):
+    """Integrate title-lead capitalization, @handle stripping, generic impact clearing, and platform separation across Analyzer."""
+    from onionflash.llm import CompletionDeferred
+
+    assert analyze.PROMPT_VERSION == "onionflash-28"
+    for prompt in (analyze.SYSTEM_PROMPT, analyze.POLISH_PROMPT, analyze.METADATA_IMPACT_PROMPT):
+        norm = " ".join(prompt.split())
+        assert "firefox esr" in norm.lower()
+        assert "geckoview" in norm.lower()
+        assert "without a leading '@'" in norm or "without '@'" in norm
+
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["llm"].update(base_url="https://llm.example/v1")
+    monkeypatch.setenv(cfg["llm"]["api_key_env"], "test-key")
+
+    # 1. Single-pass cleanup: capitalizes lowercase product lead, strips @handles in prose (keeping backticks/URLs/emails),
+    #    and clears standalone generic upgrade exhortation while preserving specific consequence/version.
+    ev_handle = "Reported by @dgoulet and @HotDogTorFan at https://example.org/@dgoulet; email ops@example.org. Please upgrade as soon as possible."
+    src_handle = item(
+        kind="gitlab_issue",
+        product="arti",
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/1990",
+        title="arti channel build timeout",
+        content=ev_handle,
+        labels=[],
+    )
+    raw_draft = analysis(
+        title="arti channel timeout reported by @dgoulet",
+        summary="Contributor @dgoulet and @HotDogTorFan reported a timeout (`@dgoulet` test; ops@example.org, https://example.org/@dgoulet).",
+        why_it_matters="The announcement asks relay operators to upgrade as soon as possible.",
+        products=["arti"],
+        evidence=[ev_handle],
+    )
+    w_clean = Analyzer(cfg)
+    w_clean.client = FakeLLM(raw_draft)
+    out_clean = w_clean.analyze(src_handle)
+    assert out_clean["title"] == "Arti channel timeout reported by dgoulet"
+    assert out_clean["summary"] == (
+        "Contributor dgoulet and HotDogTorFan reported a timeout (`@dgoulet` test; ops@example.org, https://example.org/@dgoulet)."
+    )
+    assert out_clean["why_it_matters"] == ""
+    assert w_clean.clears == 1
+
+    # Preserves lowercase crate lead (tor-dirauth, oniux) and specific consequence in why_it_matters.
+    upgrade_ev = "Please upgrade as soon as possible, as Tor 0.4.8 and earlier will no longer work on the network."
+    src_upgrade = item(
+        kind="feed",
+        authority="official",
+        product="tor",
+        url="https://blog.torproject.org/tor-upgrade/",
+        title="Tor upgrade notice",
+        content=upgrade_ev,
+        labels=[],
+    )
+    crate_draft = analysis(
+        title="tor-dirauth rejects oversized votes",
+        summary="Contributor @arma flagged oversized votes.",
+        why_it_matters="The announcement asks relay operators to upgrade as soon as possible, as Tor 0.4.8 and earlier will no longer work on the network.",
+        products=["tor"],
+        evidence=[upgrade_ev],
+    )
+    w_crate = Analyzer(cfg)
+    w_crate.client = FakeLLM(crate_draft)
+    out_crate = w_crate.analyze(src_upgrade)
+    assert out_crate["title"] == "tor-dirauth rejects oversized votes"
+    assert out_crate["summary"] == "Contributor arma flagged oversized votes."
+    assert out_crate["why_it_matters"].endswith("will no longer work on the network.")
+    assert w_crate.clears == 0
+
+    # 2. Best-of-3 _candidate_craft_score fallback & polish regression guard on platform component conflation.
+    tb_ev = "Tor Browser 16.0 updates Firefox to 140.5.0esr on Windows, macOS, and Linux, and updates GeckoView and Material Design 3 on Android."
+    tb_src = item(
+        kind="feed",
+        authority="official",
+        product="tor-browser",
+        url="https://blog.torproject.org/tor-browser-16-0-release/",
+        title="New Release: Tor Browser 16.0",
+        content=tb_ev,
+        labels=[],
+    )
+    cand_conflated = analysis(
+        title="Tor Browser 16.0 updates Firefox 140.5.0esr",
+        summary="Tor Browser 16.0 updates Firefox 140.5.0esr on Windows, macOS, Linux, and Android.",
+        why_it_matters="",
+        category="release",
+        tags=["release"],
+        confidence="confirmed",
+        state="released",
+        products=["tor-browser"],
+        evidence=[tb_ev],
+    )
+    cand_separated = analysis(
+        title="Tor Browser 16.0 updates desktop Firefox ESR and Android GeckoView",
+        summary="Tor Browser 16.0 updates Firefox to 140.5.0esr on desktop and GeckoView with Material Design 3 on Android.",
+        why_it_matters="",
+        category="release",
+        tags=["release"],
+        confidence="confirmed",
+        state="released",
+        products=["tor-browser"],
+        evidence=[tb_ev],
+    )
+    assert Analyzer._candidate_craft_score(cand_separated, tb_src) < Analyzer._candidate_craft_score(cand_conflated, tb_src)
+
+    w_tb_bo = Analyzer(cfg, best_of=2, editorial_polish=False, metadata_impact_pass=False)
+    w_tb_bo.client = FakeLLM(cand_conflated, cand_separated, CompletionDeferred("selector timeout"))
+    assert w_tb_bo.analyze(tb_src)["summary"] == cand_separated["summary"]
+
+    # Polish introducing platform component conflation falls back cleanly to pre-polish draft.
+    w_tb_pol = Analyzer(cfg, editorial_polish=True)
+    w_tb_pol.client = FakeLLM(
+        cand_separated,
+        {
+            "title": "Tor Browser 16.0 updates Firefox 140.5.0esr",
+            "summary": "Tor Browser 16.0 updates Firefox 140.5.0esr on Windows, macOS, Linux, and Android.",
+            "why_it_matters": "",
+        },
+    )
+    assert w_tb_pol.analyze(tb_src)["summary"] == cand_separated["summary"]
+
+    # Metadata impact + polish fall back or clear generic upgrade exhortation and strip @handles.
+    w_mi_pol = Analyzer(cfg, metadata_impact_pass=True, editorial_polish=True)
+    w_mi_pol.client = FakeLLM(
+        cand_separated,
+        {
+            "category": "release",
+            "priority": "normal",
+            "confidence": "confirmed",
+            "state": "released",
+            "products": ["tor-browser"],
+            "tags": ["release"],
+            "why_it_matters": "Users are advised to upgrade as soon as possible.",
+        },
+        {
+            "title": "tor browser 16.0 updates desktop Firefox ESR and Android GeckoView",
+            "summary": "Tor Browser 16.0 updates Firefox to 140.5.0esr on desktop, while Android updates GeckoView as noted by @arma.",
+            "why_it_matters": "The announcement asks relay operators to upgrade immediately.",
+        },
+    )
+    out_mi_pol = w_mi_pol.analyze(tb_src)
+    assert out_mi_pol["title"] == "Tor browser 16.0 updates desktop Firefox ESR and Android GeckoView"
+    assert "by arma." in out_mi_pol["summary"] and "@arma" not in out_mi_pol["summary"]
+    assert out_mi_pol["why_it_matters"] == ""
+    assert w_mi_pol.clears == 1
+
+    # 3. Best-of-2 fallback preserves raw handle-led penalty for @external_contributor_90210 after @ stripping.
+    ext_ev = "Relay descriptor timeout reported during bootstrap."
+    ext_src = item(
+        kind="gitlab_issue",
+        product="arti",
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/1995",
+        title="Arti relay descriptor timeout",
+        content=ext_ev,
+        labels=[],
+    )
+    cand_raw_at_underscore = analysis(
+        title="@external_contributor_90210 reports Arti relay descriptor timeout",
+        summary="Contributor @external_contributor_90210 reports an Arti relay descriptor timeout.",
+        why_it_matters="",
+        products=["arti"],
+        evidence=[ext_ev],
+    )
+    cand_clean_ext = analysis(
+        title="Arti relay descriptor timeout reported",
+        summary="An Arti relay descriptor timeout occurs during bootstrap.",
+        why_it_matters="",
+        products=["arti"],
+        evidence=[ext_ev],
+    )
+    w_ext_bo = Analyzer(cfg, best_of=2, editorial_polish=False, metadata_impact_pass=False)
+    w_ext_bo.client = FakeLLM(cand_raw_at_underscore, cand_clean_ext, CompletionDeferred("selector timeout"))
+    assert w_ext_bo.analyze(ext_src)["title"] == cand_clean_ext["title"]
+
+    # 4. Metadata-impact introducing platform component conflation falls back cleanly even with polish disabled.
+    w_tb_mi = Analyzer(cfg, metadata_impact_pass=True, editorial_polish=False)
+    w_tb_mi.client = FakeLLM(
+        cand_separated,
+        {
+            "category": "release",
+            "priority": "normal",
+            "confidence": "confirmed",
+            "state": "released",
+            "products": ["tor-browser"],
+            "tags": ["release"],
+            "why_it_matters": "Android users receive Firefox ESR security fixes.",
+        },
+    )
+    out_tb_mi = w_tb_mi.analyze(tb_src)
+    assert out_tb_mi["why_it_matters"] == ""
+    assert out_tb_mi["summary"] == cand_separated["summary"]
