@@ -2087,8 +2087,20 @@ def repeats_covered_update(
     if probe_polarity - prior_polarity:
         return None
     if prior_neg_sent_toks or prior_pos_sent_toks:
-        for sent in re.split(r"(?<=[.!?])\s+|\n+", probe_text):
+        norm_title = " ".join(raw_title.lower().split())
+        norm_prior_title = " ".join(str(prior_story.get("title") or "").lower().split())
+        prior_norm_sents = {
+            " ".join(s.lower().split())
+            for s in re.split(r"(?<=[.!?])\s+|\n+", prior_text)
+            if s.strip()
+        }
+        scan_parts = [*all_parts, cand_upd]
+        if raw_title and norm_title != norm_prior_title:
+            scan_parts = [raw_title, *scan_parts]
+        for sent in re.split(r"(?<=[.!?])\s+|\n+", "\n".join(scan_parts)):
             if not sent.strip():
+                continue
+            if " ".join(sent.lower().split()) in prior_norm_sents:
                 continue
             has_neg = any(m.group(0).casefold() in _UPDATE_NEG_MARKERS for m in _UPDATE_POLARITY_RE.finditer(sent))
             stoks = set(_norm_update_tokens(sent))
