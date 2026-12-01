@@ -2038,6 +2038,11 @@ def repeats_covered_update(
 
     prior_updates = [e for e in (prior_story.get("updates") or ()) if isinstance(e, dict) and isinstance(e.get("text"), str)]
     prior_latest_text = prior_updates[-1]["text"] if prior_updates else str(prior_story.get("summary") or "")
+    prior_all_neg = Counter(
+        tok
+        for m in _UPDATE_POLARITY_RE.finditer(prior_text)
+        if (tok := m.group(0).casefold()) in _UPDATE_NEG_MARKERS
+    )
     prior_latest_neg = Counter(
         tok
         for m in _UPDATE_POLARITY_RE.finditer(prior_latest_text)
@@ -2048,6 +2053,12 @@ def repeats_covered_update(
         for s in re.split(r"(?<=[.!?])\s+|\n+", prior_latest_text)
         if s.strip()
         and any(m.group(0).casefold() in _UPDATE_NEG_MARKERS for m in _UPDATE_POLARITY_RE.finditer(s))
+    ]
+    prior_pos_sent_toks = [
+        set(_norm_update_tokens(s))
+        for s in re.split(r"(?<=[.!?])\s+|\n+", prior_text)
+        if s.strip()
+        and not any(m.group(0).casefold() in _UPDATE_NEG_MARKERS for m in _UPDATE_POLARITY_RE.finditer(s))
     ]
     prior_neg_preds = {m.group("pred").casefold() for m in _UPDATE_NEGATED_PRED_RE.finditer(prior_latest_text)}
 
@@ -2069,23 +2080,25 @@ def repeats_covered_update(
         for m in _UPDATE_POLARITY_RE.finditer(all_parts_text)
         if (tok := m.group(0).casefold()) in _UPDATE_NEG_MARKERS
     )
-    if prior_latest_neg - all_parts_neg:
+    if (prior_latest_neg - all_parts_neg) or (all_parts_neg - prior_all_neg):
         return None
     probe_text = "\n".join([raw_title, *all_parts, cand_upd])
     probe_polarity = {m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(probe_text)}
     if probe_polarity - prior_polarity:
         return None
-    if prior_neg_sent_toks:
+    if prior_neg_sent_toks or prior_pos_sent_toks:
         for sent in re.split(r"(?<=[.!?])\s+|\n+", probe_text):
             if not sent.strip():
                 continue
-            if any(m.group(0).casefold() in _UPDATE_NEG_MARKERS for m in _UPDATE_POLARITY_RE.finditer(sent)):
-                continue
+            has_neg = any(m.group(0).casefold() in _UPDATE_NEG_MARKERS for m in _UPDATE_POLARITY_RE.finditer(sent))
             stoks = set(_norm_update_tokens(sent))
-            if stoks and any(
-                len(stoks & ntoks) >= 2 and len(stoks & ntoks) / len(stoks) >= 0.5
-                for ntoks in prior_neg_sent_toks
-                if ntoks
+            if not stoks:
+                continue
+            opposite_sents = prior_pos_sent_toks if has_neg else prior_neg_sent_toks
+            if any(
+                len(stoks & otoks) >= 2 and len(stoks & otoks) / len(stoks) >= 0.5
+                for otoks in opposite_sents
+                if otoks
             ):
                 return None
     if prior_neg_preds:
