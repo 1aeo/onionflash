@@ -715,6 +715,24 @@ def test_repeats_covered_update_preserves_negations_and_reopenings():
     )
     assert review_gate.repeats_covered_update(neg_body_pos_comment, prior_neg) is None
 
+    two_sent_prior = {
+        **prior,
+        "title": "Bridge and transport status",
+        "summary": (
+            "The bridge connection mechanism is not experiencing packet losses. "
+            "The transport handshake mechanism is not experiencing connection failures."
+        ),
+    }
+    two_sent_reversal = item(
+        url="https://example.org/x",
+        title="Bridge and transport status",
+        content=(
+            "The bridge connection mechanism is experiencing packet losses. "
+            "The transport handshake mechanism is not experiencing connection failures."
+        ),
+    )
+    assert review_gate.repeats_covered_update(two_sent_reversal, two_sent_prior) is None
+
     new_title_update = item(
         url="https://example.org/x",
         title="Guard selection failures now affect 500 relays",
