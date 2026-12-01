@@ -517,7 +517,10 @@ def load_config(path: str | Path) -> dict:
             source.setdefault(key, config["collection"][global_key])
             if not _check_range(source[key], *BOUNDS[global_key]):
                 raise ValueError(f"Invalid source {key}")
-        if "lookback_days" in source and not _check_range(source["lookback_days"], *BOUNDS["lookback_days"]):
-            raise ValueError("Invalid source lookback_days")
+        if "lookback_days" in source:
+            if source["kind"] == "metrics_timeline":
+                raise ValueError("metrics_timeline sources do not support lookback_days")
+            if not _check_range(source["lookback_days"], *BOUNDS["lookback_days"]):
+                raise ValueError("Invalid source lookback_days")
     enabled_consensus_sources(sources, check_single=True)
     return config

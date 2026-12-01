@@ -1437,7 +1437,7 @@ def _hackerone(
                     break
         offset += consumed
         exhausted = (
-            reached_cutoff
+            (reached_cutoff and consumed == len(nodes))
             or (consumed == len(nodes) and len(nodes) < _HACKERONE_PAGE_SIZE)
             or (isinstance(total_count, int) and offset >= total_count)
         )

@@ -42,6 +42,7 @@ def _h1_node(
 
 
 def _h1_source(**overrides):
+    defaults = {"max_pages": 4, "max_items": 50, **overrides}
     return source(
         id="h1-torproject",
         kind="hackerone",
@@ -49,9 +50,7 @@ def _h1_source(**overrides):
         hackerone_team="torproject",
         url="https://hackerone.com/graphql",
         website_url="https://hackerone.com/torproject/hacktivity",
-        max_pages=4,
-        max_items=50,
-        **overrides,
+        **defaults,
     )
 
 
@@ -111,6 +110,42 @@ def test_hackerone_old_activity_timestamp_stops_pagination_and_keeps_newer_discl
     assert any(it["url"] == "https://hackerone.com/reports/300090" for it in res["items"])
 
 
+def test_hackerone_partial_page_max_items_does_not_finalize_on_reached_cutoff():
+    """Resume via cursor when `max_items` stops mid-page even if `reached_cutoff` was set earlier on that page."""
+    nodes = [
+        _h1_node(310001, activity_at="2026-09-01T00:00:00Z", disclosed_at="2026-11-09T00:00:00Z"),
+        _h1_node(310002, activity_at="2026-11-09T12:00:00Z", disclosed_at="2026-11-08T10:00:00Z"),
+        _h1_node(310003, activity_at="2026-11-09T11:00:00Z", disclosed_at="2026-11-09T01:00:00Z"),
+        _h1_node(310004, activity_at="2026-09-01T00:00:00Z", disclosed_at="2026-11-09T02:00:00Z"),
+    ]
+    offsets_seen: list[int] = []
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        offset = json.loads(request.content)["variables"]["from"]
+        offsets_seen.append(offset)
+        return httpx.Response(200, json={"data": {"search": {"total_count": 4, "nodes": nodes[offset:]}}})
+
+    src = _h1_source(max_pages=2, max_items=2)
+    with HttpClient(DEFAULTS["http"], transport=httpx.MockTransport(_handle), resolver=public_dns) as client:
+        with pytest.raises(collect.CollectionError, match="catching up") as caught:
+            collect.collect_source(client, src, {}, DEFAULTS["collection"], "2026-11-10T12:00:00Z")
+        assert caught.value.catching_up is True
+        assert [it["url"] for it in caught.value.items] == [
+            "https://hackerone.com/reports/310001",
+            "https://hackerone.com/reports/310002",
+        ]
+        assert json.loads(caught.value.watermark)["offset"] == 2
+
+        res2 = collect.collect_source(
+            client, src, {"watermark": caught.value.watermark}, DEFAULTS["collection"], "2026-11-10T12:05:00Z"
+        )
+    assert offsets_seen == [0, 2]
+    assert [it["url"] for it in res2["items"]] == [
+        "https://hackerone.com/reports/310003",
+        "https://hackerone.com/reports/310004",
+    ]
+
+
 @pytest.mark.parametrize("valid_days", [1, 14, 90])
 def test_source_lookback_days_config_accepts_valid_bounds(tmp_path, valid_days):
     """Accept integer `lookback_days` overrides between 1 and 90 inclusive."""
@@ -142,6 +177,23 @@ def test_source_lookback_days_config_rejects_invalid_values(tmp_path, raw_val):
         with_source=False,
     )
     with pytest.raises(ValueError, match="Invalid source lookback_days"):
+        load_config(cfg_path)
+
+
+def test_source_lookback_days_rejected_for_metrics_timeline(tmp_path):
+    """Reject `lookback_days` on `metrics_timeline` sources since snapshots use collection default."""
+    cfg_path = write_toml(
+        tmp_path,
+        '[[sources]]\n'
+        'id = "timeline"\n'
+        'kind = "metrics_timeline"\n'
+        'authority = "telemetry"\n'
+        'url = "https://gitlab.example.org/api/v4/projects/644/repository/files/README.md?ref=master"\n'
+        'website_url = "https://gitlab.example.org/group/timeline"\n'
+        'lookback_days = 30\n',
+        with_source=False,
+    )
+    with pytest.raises(ValueError, match="metrics_timeline sources do not support lookback_days"):
         load_config(cfg_path)
 
 
