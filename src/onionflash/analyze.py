@@ -1241,7 +1241,8 @@ _NEGATED_REVERT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _SEPARATE_SUBJECT_PREFIX_RE = re.compile(
-    r"^\s*(?:(?:however|though|meanwhile|separately|otherwise|additionally),?\s+)?(?:(?:the|a|an)\s+)?$",
+    r"^\s*(?:(?:however|though|meanwhile|separately|otherwise|additionally|"
+    r"later|subsequently|afterwards?|eventually|then|next|soon),?\s+)?(?:(?:the|a|an)\s+)?$",
     re.IGNORECASE,
 )
 

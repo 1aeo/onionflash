@@ -410,6 +410,7 @@ def test_normalize_editorial_state_precision(monkeypatch):
         "The private fix MR was merged and wasn\u2019t reverted.",
         "The private fix MR was merged and hasn't been reverted.",
         "The private fix MR was merged; another MR was reverted.",
+        "The private fix MR was merged; later, another MR was reverted.",
         "The private fix MR was merged; this other issue is still under review.",
     ):
         completed_fix_item = item(
