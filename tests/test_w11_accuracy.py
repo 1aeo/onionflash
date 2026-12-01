@@ -814,6 +814,11 @@ def test_invented_count_ignores_years_and_handles_comma_formatting():
     assert "invented_count" in review.final_holds(ec["candidate"], prepared_mismatched, mismatched_noun_pkt)
     assert "invented_count" in review.final_holds(cand_plain_num, prepared_mismatched, mismatched_noun_pkt)
 
+    id_prefixed_pkt = copy.deepcopy(ec["packet"])
+    id_prefixed_pkt["sources"][0]["passages"][1]["text"] = "Issue 2026 affects relays."
+    prepared_id = {"mode": "story", "payload": witem, "packet": id_prefixed_pkt}
+    assert "invented_count" in review.final_holds(ec["candidate"], prepared_id, id_prefixed_pkt)
+
 
 def test_compromise_headline_allows_negated_lead():
     ec_bad, w_bad = CASES["badexit-as-hacked"]

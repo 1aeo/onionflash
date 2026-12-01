@@ -1589,6 +1589,7 @@ def _has_invented_scale_count(texts: tuple[str, ...], all_proof: str) -> bool:
     proof_entity_pairs = {
         (int(m.group("num")), _norm_scale_noun(m.group("noun")))
         for m in _PROOF_ENTITY_NUM_RE.finditer(norm_proof)
+        if not _SCALE_ID_PREFIX_RE.search(norm_proof[max(0, m.start() - 24) : m.start()])
     }
     proof_scale_pairs = {
         (_scale_word_kind(m.group("scale")), _norm_scale_noun(m.group("noun")))
