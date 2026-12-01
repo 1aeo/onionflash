@@ -1199,7 +1199,12 @@ _INCOMPLETE_PRIVATE_MR_RE = re.compile(
 
 
 _NEXT_CLAUSE_SAME_MR_RE = re.compile(
-    r"^\s*(?:it|this|that|which|the\s+(?:private\s+)?(?:fix\s+)?mr)\b|\bprivate\s+(?:fix\s+)?mr\b",
+    r"^\s*(?:"
+    r"(?:it|which)\b"
+    r"|(?:this|that)(?:\s+(?:still|currently))?\s+"
+    r"(?:is|are|was|were|remains?|has|have|had|will|would|may|might|could|should|needs?|seems?|appears?)\b"
+    r"|(?:this|that|the)\s+(?:private\s+)?(?:fix\s+)?(?:mr|merge\s+request)\b"
+    r")|\bprivate\s+(?:fix\s+)?mr\b",
     re.IGNORECASE,
 )
 _SEPARATE_FOLLOWUP_RE = re.compile(
@@ -1207,6 +1212,29 @@ _SEPARATE_FOLLOWUP_RE = re.compile(
     r"(?:other|second|next|another|subsequent)\s+(?:mr|merge\s+request|pr|pull\s+request|fix|patch|change|commit|follow[- ]?up))\b",
     re.IGNORECASE,
 )
+_PAST_INCOMPLETE_PREFIX_RE = re.compile(
+    r"\b(?:was|were)\s+(?:still\s+|initially\s+|originally\s+)?$",
+    re.IGNORECASE,
+)
+_LATER_COMPLETED_RE = re.compile(
+    r"\s*(?:,\s*)?(?:and(?:\s+(?:then|later|subsequently|eventually|finally|now))?|"
+    r"then|but(?:\s+(?:now|later|subsequently|since))?)\s+"
+    r"(?:(?:was|is)\s+(?:then\s+|later\s+|subsequently\s+|now\s+)?|has\s+(?:now|since\s+)?been\s+)?"
+    r"(?:merged|landed|shipped|applied|fixed|resolved)\b",
+    re.IGNORECASE,
+)
+
+
+def _find_incomplete_private_mr(clause: str) -> re.Match[str] | None:
+    for m_inc in _INCOMPLETE_PRIVATE_MR_RE.finditer(clause):
+        is_past = bool(
+            re.search(r"\b(?:was|were)\b", m_inc.group(0), re.IGNORECASE)
+            or _PAST_INCOMPLETE_PREFIX_RE.search(clause[: m_inc.start()])
+        )
+        if is_past and _LATER_COMPLETED_RE.match(clause, m_inc.end()):
+            continue
+        return m_inc
+    return None
 
 
 def _has_affirmative_fixed_version_cite(text: str) -> bool:
@@ -1228,7 +1256,7 @@ def _has_closed_as_fixed(text: str) -> bool:
             sent_start = max((text.rfind(sep, 0, match.start()) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
             sent_end_candidates = [pos for sep in (".", "!", "?", ";", "\n") if (pos := text.find(sep, match.end())) != -1]
             sent_end = min(sent_end_candidates) if sent_end_candidates else len(text)
-            if _INCOMPLETE_PRIVATE_MR_RE.search(text[sent_start:sent_end]):
+            if _find_incomplete_private_mr(text[sent_start:sent_end]):
                 continue
             if sent_end < len(text) and text[sent_end] == ";":
                 next_end_candidates = [
@@ -1236,7 +1264,7 @@ def _has_closed_as_fixed(text: str) -> bool:
                 ]
                 next_end = min(next_end_candidates) if next_end_candidates else len(text)
                 next_clause = text[sent_end + 1 : next_end]
-                m_inc = _INCOMPLETE_PRIVATE_MR_RE.search(next_clause)
+                m_inc = _find_incomplete_private_mr(next_clause)
                 if m_inc and _NEXT_CLAUSE_SAME_MR_RE.search(next_clause):
                     m_sep = _SEPARATE_FOLLOWUP_RE.search(next_clause)
                     if not (m_sep and m_sep.start() < m_inc.start()):

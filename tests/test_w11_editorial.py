@@ -402,6 +402,22 @@ def test_normalize_editorial_state_precision(monkeypatch):
     analyze._normalize_editorial_labels(cand_other_mr, merged_with_other_mr, analyze.SCHEMA)
     assert cand_other_mr["state"] == "fixed"
 
+    for completed_fix_content in (
+        "The private fix MR was a draft and then merged.",
+        "The private fix MR was merged; this other issue is still under review.",
+    ):
+        completed_fix_item = item(
+            kind="gitlab_issue",
+            upstream_state="closed",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44011",
+            title="Onion service DoS vector",
+            content=completed_fix_content,
+            labels=[],
+        )
+        cand_completed = analysis(state="resolved")
+        analyze._normalize_editorial_labels(cand_completed, completed_fix_item, analyze.SCHEMA)
+        assert cand_completed["state"] == "fixed"
+
     merged_pending_requests = item(
         kind="gitlab_issue",
         upstream_state="closed",
