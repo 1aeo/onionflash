@@ -1,5 +1,7 @@
 """Tests for per-source lookback overrides, collector cutoff diagnostics, and HackerOne pagination."""
 
+import base64
+import hashlib
 import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -279,19 +281,48 @@ def test_per_source_lookback_days_and_cutoff_counts_across_collectors():
     assert h1_default["items"] == [] and h1_default["upstream_entries"] == 1 and h1_default["cutoff_filtered"] == 1
     assert len(h1_override["items"]) == 1 and h1_override["upstream_entries"] == 1 and h1_override["cutoff_filtered"] == 0
 
-    # 4) Metrics timeline 304 via collect_source also exposes default diagnostic counts.
+    # 4) Metrics timeline uncached snapshot counts all rows and cutoff-excluded rows; 304 reports 0/0.
+    tl_url = "https://gitlab.example.org/api/v4/projects/644/repository/files/README.md?ref=master"
+    tl_repo = "https://gitlab.example.org/group/timeline"
+    tl_rev = "a" * 40
+    tl_text = (
+        "## Timeline\n\n"
+        "|start date|end date|places|protocols|description|links|?  |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "|2020-01-01|ongoing|cn||Historical network event|||\n"
+        "|2026-11-24||ir||Recent network event|||\n"
+    ).encode("utf-8")
+    tl_record = {
+        "encoding": "base64",
+        "size": len(tl_text),
+        "file_path": "README.md",
+        "content_sha256": hashlib.sha256(tl_text).hexdigest(),
+        "last_commit_id": tl_rev,
+        "content": base64.b64encode(tl_text).decode("ascii"),
+    }
+    tl_commit = {"id": tl_rev, "committed_date": started}
+    tl_src = source(kind="metrics_timeline", authority="telemetry", url=tl_url, website_url=tl_repo)
+
+    tl_uncached = collect.collect_source(
+        FakeClient([response(json.dumps(tl_record).encode(), {"etag": '"tl-v1"'}), response(json.dumps(tl_commit).encode())]),
+        tl_src,
+        {},
+        DEFAULTS["collection"],
+        started,
+    )
+    assert len(tl_uncached["items"]) == 1
+    assert tl_uncached["items"][0]["title"] == "Recent network event"
+    assert tl_uncached["upstream_entries"] == 2
+    assert tl_uncached["cutoff_filtered"] == 1
+
     tl_304 = collect.collect_source(
         FakeClient([response(b"", status=304)]),
-        source(
-            kind="metrics_timeline",
-            authority="telemetry",
-            url="https://gitlab.example.org/api/v4/projects/644/repository/files/README.md?ref=master",
-            website_url="https://gitlab.example.org/group/timeline",
-        ),
-        {"active_url": "https://gitlab.example.org/api/v4/projects/644/repository/files/README.md?ref=master"},
+        tl_src,
+        {"active_url": tl_url},
         DEFAULTS["collection"],
         DATE,
     )
+    assert tl_304["items"] == []
     assert tl_304["upstream_entries"] == 0 and tl_304["cutoff_filtered"] == 0
 
 
