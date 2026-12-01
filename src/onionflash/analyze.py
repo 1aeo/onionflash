@@ -1235,10 +1235,22 @@ _PRIOR_REVERT_PREFIX_RE = re.compile(
 )
 _NEGATED_REVERT_PREFIX_RE = re.compile(
     r"(?:\b(?:not(?:\s+yet)?|never|no)\s+(?:(?:be|been|got|gotten|is|was|were)\s+)?"
-    r"|\b(?:is|are|was|were|has|have|had|did|does|will|would|could|should|cannot)\s+(?:not|never)(?:\s+yet)?(?:\s+(?:be|been|got|gotten))?\s+"
-    r"|\bn['’]t\s+(?:(?:yet|be|been|got|gotten)\s+)*)$",
+    r"|\b(?:is|are|was|were|has|have|had|did|does|will|would|could|should)\s+(?:not|never)(?:\s+yet)?(?:\s+(?:be|been|got|gotten))?\s+"
+    r"|\bcannot\s+(?:(?:yet|be|been|got|gotten)\s+)*"
+    r"|\b(?:isn|aren|wasn|weren|hasn|haven|hadn|didn|doesn|won|wouldn|couldn|shouldn|can)['’]t\s+(?:(?:yet|be|been|got|gotten)\s+)*)$",
     re.IGNORECASE,
 )
+_SEPARATE_SUBJECT_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:however|though|meanwhile|separately|otherwise|additionally),?\s+)?(?:(?:the|a|an)\s+)?$",
+    re.IGNORECASE,
+)
+
+
+def _has_separate_followup_subject(clause: str, event_start: int) -> bool:
+    m_sep = _SEPARATE_FOLLOWUP_RE.search(clause)
+    if not m_sep or m_sep.start() >= event_start:
+        return False
+    return bool(_SEPARATE_SUBJECT_PREFIX_RE.match(clause[: m_sep.start()]))
 
 
 def _find_reverted_or_unfixed(clause: str) -> re.Match[str] | None:
@@ -1297,18 +1309,15 @@ def _has_closed_as_fixed(text: str) -> bool:
             next_end = min(next_end_candidates) if next_end_candidates else len(text)
             next_clause = text[sent_end + 1 : next_end]
             m_rev = _find_reverted_or_unfixed(next_clause)
-            if m_rev:
-                m_sep = _SEPARATE_FOLLOWUP_RE.search(next_clause)
-                if not (m_sep and m_sep.start() < m_rev.start()):
-                    continue
+            if m_rev and not _has_separate_followup_subject(next_clause, m_rev.start()):
+                continue
         if "private" in match.group(0).lower():
             if _find_incomplete_private_mr(text[sent_start:sent_end]):
                 continue
             if next_clause:
                 m_inc = _find_incomplete_private_mr(next_clause)
                 if m_inc and _NEXT_CLAUSE_SAME_MR_RE.search(next_clause):
-                    m_sep = _SEPARATE_FOLLOWUP_RE.search(next_clause)
-                    if not (m_sep and m_sep.start() < m_inc.start()):
+                    if not _has_separate_followup_subject(next_clause, m_inc.start()):
                         continue
         return True
     return False
