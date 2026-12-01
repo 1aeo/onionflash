@@ -523,6 +523,13 @@ _MAIN_CLAUSE_SPLIT_RE = re.compile(
     r"|(?:\s+|,\s+)(?:although|though|whereas|even\s+though|because|since)\b",
     re.IGNORECASE,
 )
+_REL_CLAUSE_HEDGE_RE = re.compile(
+    r"\b(?:that|which|who)\s+(?:(?:also|often|sometimes|only|still|already|even)\s+)?"
+    r"(?:may|might|could|can(?!['’]t\b)|reported(?:ly)?|plausibly|possibly|potentially)\b"
+    r"|\b(?:where|whose)\s+(?:[\w'-]+\s+){1,2}"
+    r"(?:may|might|could|can(?!['’]t\b)|reported(?:ly)?|plausibly|possibly|potentially)\b",
+    re.IGNORECASE,
+)
 _GENERIC_TROVE_RE = re.compile(r"\b(?:TROVE|Trove)\b(?!-\d)")
 _GENERIC_CVE_RE = re.compile(r"\b(?:CVE|Cve)\b(?!-\d)")
 _QUOTED_SPAN_RE = re.compile(
@@ -565,7 +572,8 @@ def strip_meta_impact_opener(text: str, *, confidence: str = "confirmed") -> str
         return text
     if confidence != "confirmed":
         main_clause = _MAIN_CLAUSE_SPLIT_RE.split(rest, maxsplit=1)[0]
-        if not _REPORTED_IMPACT_HEDGE_RE.search(main_clause):
+        main_predicate_scope = _REL_CLAUSE_HEDGE_RE.sub(" ", main_clause)
+        if not _REPORTED_IMPACT_HEDGE_RE.search(main_predicate_scope):
             return text
     candidate = capitalize_title_lead(rest)
     if not is_complete_sentence(candidate):

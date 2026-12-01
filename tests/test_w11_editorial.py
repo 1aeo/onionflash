@@ -155,6 +155,15 @@ def test_meta_impact_opener_detection_and_stripping():
     assert strip_meta_impact_opener(unhedged_because_hedge, confidence="reported") == unhedged_because_hedge
     unhedged_since_hedge = "The report says relays crash under load since operators may enable feature X."
     assert strip_meta_impact_opener(unhedged_since_hedge, confidence="reported") == unhedged_since_hedge
+    unhedged_rel_hedge = "The report says relays that may accept malformed cells crash under load."
+    assert strip_meta_impact_opener(unhedged_rel_hedge, confidence="reported") == unhedged_rel_hedge
+    assert (
+        strip_meta_impact_opener(
+            "The report says relays that accept malformed cells may crash under load.",
+            confidence="reported",
+        )
+        == "Relays that accept malformed cells may crash under load."
+    )
 
 
 def test_bind_advisory_id_in_title_and_wiring(monkeypatch):
@@ -368,6 +377,18 @@ def test_normalize_editorial_state_precision(monkeypatch):
     cand_opened_merged = analysis(state="resolved")
     analyze._normalize_editorial_labels(cand_opened_merged, opened_then_merged, analyze.SCHEMA)
     assert cand_opened_merged["state"] == "fixed"
+
+    merged_with_followup = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44008",
+        title="Onion service DoS vector",
+        content="The private fix MR was merged; the follow-up will be merged separately.",
+        labels=[],
+    )
+    cand_followup = analysis(state="resolved")
+    analyze._normalize_editorial_labels(cand_followup, merged_with_followup, analyze.SCHEMA)
+    assert cand_followup["state"] == "fixed"
 
     # Closed duplicate / non-fix or under-review/still-open/future private fix MR stays resolved.
     for non_fix_content in (
