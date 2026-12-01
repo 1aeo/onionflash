@@ -1431,7 +1431,7 @@ _INVENTED_LARGE_NUM_RE = re.compile(
     re.IGNORECASE,
 )
 _SCALE_ID_PREFIX_RE = re.compile(
-    r"(?:proposal|trove|cve|issue|ticket|mr|pr|rfc|port|version|v)\s*[-#:]?\s*$|[#.\-]\s*$",
+    r"(?:\b(?:proposal|trove|cve|issue|ticket|mr|pr|rfc|port|version|no|v)\.?\s*[-#:]?\s*$|[#\-]\s*$|\d\.$)",
     re.IGNORECASE,
 )
 _PROOF_ENTITY_NUM_RE = re.compile(

@@ -844,6 +844,25 @@ def test_invented_count_ignores_years_and_handles_comma_formatting():
         hundred_thousands_pkt,
     )
 
+    # Sentence-ending period must not be treated as an ID prefix on proof or candidate side.
+    sentence_proof_pkt = copy.deepcopy(ec["packet"])
+    sentence_proof_pkt["sources"][0]["passages"][1]["text"] = "Measurements completed. 1,000 relays experienced timeouts."
+    assert "invented_count" not in review.final_holds(
+        cand_plain_num,
+        {"mode": "story", "payload": witem, "packet": sentence_proof_pkt},
+        sentence_proof_pkt,
+    )
+    sentence_cand = {
+        **ec["candidate"],
+        "title": "Done. 1,000 relays affected",
+        "summary": "Done. 1,000 relays experienced timeouts.",
+    }
+    assert "invented_count" in review.final_holds(
+        sentence_cand,
+        {"mode": "story", "payload": witem, "packet": ec["packet"]},
+        ec["packet"],
+    )
+
 
 def test_compromise_headline_allows_negated_lead():
     ec_bad, w_bad = CASES["badexit-as-hacked"]
