@@ -1398,11 +1398,12 @@ DONE = {"removed": "remove", "removes": "remove", "fixed": "fix", "patched": "pa
 _DONE_WORD = re.compile(r"\b(" + "|".join(DONE) + r")\b(?!-)")
 _HEDGED = re.compile(r"(?:plausib|suspect|possib|potential|alleg|unconfirmed|likely|(?:may|might|could)\s+(?:have\s+)?be(?:en)?)"
                      r"\w*\s+(?:\w+\s+){0,2}(?:compromis|hack|breach)")
+_NEG_CLAUSE_CHAR = r"(?:(?!\b(?:but|however|although|though|yet|while|whereas)\b)[^.!?\n,;:])"
 _NEGATED_COMPROMISE_RE = re.compile(
-    r"(?:\b(?:does\s+not|do\s+not|did\s+not|cannot|can\s+not|not|no|never|neither|nor|without)\b"
-    r"[^.!?\n]{0,55}(?:\b(?:establish|prove|confirm|mean|indicate|show|suggest|evidence\s+of)\b[^.!?\n]{0,40})?"
-    r"\b(?:malicious\s+control|compromis\w*|hack\w*|breach\w*)"
-    r"|\b(?:rather\s+than|instead\s+of|not\s+evidence\s+of)\b[^.!?\n]{0,30}\b(?:malicious\s+control|compromis\w*|hack\w*|breach\w*))",
+    rf"(?:\b(?:does\s+not|do\s+not|did\s+not|cannot|can\s+not|not|no|never|neither|nor|without)\b"
+    rf"{_NEG_CLAUSE_CHAR}{{0,55}}(?:\b(?:establish|prove|confirm|mean|indicate|show|suggest|evidence\s+of)\b{_NEG_CLAUSE_CHAR}{{0,40}})?"
+    rf"\b(?:malicious\s+control|compromis\w*|hack\w*|breach\w*)"
+    rf"|\b(?:rather\s+than|instead\s+of|not\s+evidence\s+of)\b{_NEG_CLAUSE_CHAR}{{0,30}}\b(?:malicious\s+control|compromis\w*|hack\w*|breach\w*))",
     re.IGNORECASE,
 )
 _COMPROMISE = re.compile(r"compromis|hack|breach")

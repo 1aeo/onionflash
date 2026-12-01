@@ -1780,7 +1780,11 @@ _STALE_RELEASE_REOPEN_RE = re.compile(
     r"\b(?:reopened|re-opened|regression\s+in|still\s+(?:affected|broken)\s+in|not\s+fixed\s+in\s+v?\d+\.\d+)\b",
     re.I,
 )
-_ALL_POINT_VERSION_RE = re.compile(r"(?<!\d\.)\bv?(0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+)\b(?!\.\d)")
+_ALL_POINT_VERSION_RE = re.compile(
+    r"(?<!\d\.)\bv?(0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+)\b"
+    r"(?!\.\d|-(?:alpha|beta|rc|pre|dev|nightly)\d*\b)",
+    re.I,
+)
 _LOW_SIGNAL_SECURITY_GUARD_RE = re.compile(
     r"\b(?:"
     r"security|vulnerabilit\w*|exploit\w*|deanonymiz\w*|out[- ]of[- ]bounds|use[- ]after[- ]free|"
@@ -1810,12 +1814,21 @@ _LOW_SIGNAL_TORSPEC_BODY_RE = re.compile(
     re.I,
 )
 _LOW_SIGNAL_TORSPEC_RFC2119_RE = re.compile(
-    r"\b(?:MUST(?:\s+NOT)?|SHALL(?:\s+NOT)?|REQUIRED|SHOULD\s+NOT|NOT\s+RECOMMENDED)\b"
+    r"\b(?:MUST(?:\s+NOT)?|SHALL(?:\s+NOT)?|REQUIRED|SHOULD(?:\s+NOT)?|(?:NOT\s+)?RECOMMENDED)\b"
 )
 _UPDATE_POLARITY_RE = re.compile(
     r"\b(?:not|no|never|neither|nor|cannot|can['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|"
     r"doesn['’]?t|don['’]?t|didn['’]?t|won['’]?t|unaffected|dispute[ds]?|incorrect|false|"
     r"revert(?:ed|s|ing)?|reopen(?:ed|s|ing)?|broken|regression|vulnerable)\b",
+    re.I,
+)
+_UPDATE_NEGATED_PRED_RE = re.compile(
+    r"\b(?:not|never|cannot|can['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|doesn['’]?t|don['’]?t|didn['’]?t)\b"
+    r"(?:\s+\w+){0,2}\s+(?P<pred>vulnerable|affected|exploitable|compromised|patched|fixed|resolved|merged|released|supported|abusable)\b",
+    re.I,
+)
+_UPDATE_PRED_RE = re.compile(
+    r"\b(?P<pred>vulnerable|affected|exploitable|compromised|patched|fixed|resolved|merged|released|supported|abusable)\b",
     re.I,
 )
 _LATEST_COMMENT_PREFIX_RE = re.compile(r"^the\s+latest\s+comment\s+says\s*:\s*", re.I)
@@ -2011,6 +2024,11 @@ def repeats_covered_update(
     prior_polarity = {m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(prior_text)}
     prior_refs = _story_gitlab_refs(prior_story)
 
+    prior_updates = [e for e in (prior_story.get("updates") or ()) if isinstance(e, dict) and isinstance(e.get("text"), str)]
+    prior_latest_text = prior_updates[-1]["text"] if prior_updates else str(prior_story.get("summary") or "")
+    prior_neg_preds = {m.group("pred").casefold() for m in _UPDATE_NEGATED_PRED_RE.finditer(prior_latest_text)}
+
+    raw_title = str(item.get("title") or "").strip()
     raw_body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
     url = str(item.get("url") or "")
     unquoted = unquoted_mail_text(raw_body) if is_quoted_list_post(url, raw_body) else raw_body
@@ -2022,8 +2040,16 @@ def repeats_covered_update(
         if isinstance(last_upd, dict) and isinstance(last_upd.get("text"), str):
             cand_upd = last_upd["text"].strip()
 
-    probe_text = "\n".join([*all_parts, cand_upd])
+    probe_text = "\n".join([raw_title, *all_parts, cand_upd])
     if ({m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(probe_text)} - prior_polarity):
+        return None
+    if prior_neg_preds:
+        probe_neg_preds = {m.group("pred").casefold() for m in _UPDATE_NEGATED_PRED_RE.finditer(probe_text)}
+        probe_pos_preds = {m.group("pred").casefold() for m in _UPDATE_PRED_RE.finditer(probe_text)} - probe_neg_preds
+        if prior_neg_preds & probe_pos_preds:
+            return None
+    title_toks = _norm_update_tokens(raw_title)
+    if sum(t not in prior_toks for t in title_toks) >= 2:
         return None
     if ({m.casefold() for m in _VERSION_TOKEN.findall(probe_text)} - prior_vers):
         return None

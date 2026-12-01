@@ -595,7 +595,8 @@ def test_prerelease_cluster_key_does_not_raise_or_supersede():
             "products": ["tor"],
             "state": "released",
             "category": "release",
-            "title": "Tor alpha prerelease",
+            "title": "Tor 0.4.9.16-alpha released",
+            "summary": "Prerelease Tor 0.4.9.16-alpha for testing.",
         }]
     }
     assert review_gate._parse_point_version("0.4.9.1-alpha", "tor") is None
@@ -603,7 +604,7 @@ def test_prerelease_cluster_key_does_not_raise_or_supersede():
 
 
 def test_low_signal_spec_skip_preserves_rfc2119_normative_clarifications():
-    normative_spec = item(
+    normative_must = item(
         kind="gitlab_mr",
         product="torspec",
         url="https://gitlab.torproject.org/tpo/core/torspec/-/merge_requests/510",
@@ -612,7 +613,30 @@ def test_low_signal_spec_skip_preserves_rfc2119_normative_clarifications():
         labels=[],
         upstream_state="merged",
     )
-    assert review_gate.low_signal_mr_or_spec_skip(normative_spec) is None
+    assert review_gate.low_signal_mr_or_spec_skip(normative_must) is None
+
+    normative_should = item(
+        kind="gitlab_mr",
+        product="torspec",
+        url="https://gitlab.torproject.org/tpo/core/torspec/-/merge_requests/511",
+        title="Clarify padding cell guidance",
+        content="Clarification: relays SHOULD send padding cells and this behavior is RECOMMENDED.",
+        labels=[],
+        upstream_state="merged",
+    )
+    assert review_gate.low_signal_mr_or_spec_skip(normative_should) is None
+
+    editorial_only = item(
+        kind="gitlab_mr",
+        product="torspec",
+        url="https://gitlab.torproject.org/tpo/core/torspec/-/merge_requests/512",
+        title="Clarify padding section headings",
+        content="Editorial reorganization fixing typos so readers should find section titles clearer.",
+        labels=[],
+        upstream_state="merged",
+    )
+    hit = review_gate.low_signal_mr_or_spec_skip(editorial_only)
+    assert hit is not None and hit[0] == "skipped.gate.housekeeping"
 
 
 def test_repeats_covered_update_preserves_negations_and_reopenings():
@@ -629,6 +653,31 @@ def test_repeats_covered_update_preserves_negations_and_reopenings():
         content="Maintainer clarified component X is not vulnerable.",
     )
     assert review_gate.repeats_covered_update(negation_update, prior) is None
+
+    prior_neg = {
+        **prior,
+        "summary": "Maintainer clarified component X is not vulnerable to malformed input.",
+    }
+    reversal_update = item(
+        url="https://example.org/x",
+        title="Component X vulnerability reported",
+        content="Follow-up testing shows component X is vulnerable to malformed input.",
+    )
+    assert review_gate.repeats_covered_update(reversal_update, prior_neg) is None
+
+    new_title_update = item(
+        url="https://example.org/x",
+        title="Guard selection failures now affect 500 relays",
+        content="Issue says component X is vulnerable to malformed input.",
+    )
+    assert review_gate.repeats_covered_update(new_title_update, prior) is None
+
+    new_non_num_title = item(
+        url="https://example.org/x",
+        title="Guard selection regression triggers circuit stalls",
+        content="Issue says component X is vulnerable to malformed input.",
+    )
+    assert review_gate.repeats_covered_update(new_non_num_title, prior) is None
 
     reopened = item(
         kind="gitlab_issue",
@@ -720,3 +769,11 @@ def test_compromise_headline_allows_negated_lead():
         "confidence": "reported",
     }
     assert "compromise_headline" not in review.final_holds(negated_lead, prep_bad, ec_bad["packet"])
+
+    mixed_clause = {
+        **ec_bad["candidate"],
+        "title": "No downtime, but relays were compromised",
+        "summary": "BadExit flags followed a confirmed compromise report.",
+        "confidence": "reported",
+    }
+    assert "compromise_headline" in review.final_holds(mixed_clause, prep_bad, ec_bad["packet"])
