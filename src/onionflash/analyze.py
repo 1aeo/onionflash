@@ -1188,9 +1188,9 @@ _NEGATED_CLOSED_PREFIX_RE = re.compile(
 _INCOMPLETE_PRIVATE_MR_RE = re.compile(
     r"\b(?:(?:under|in)\s+review|"
     r"(?:still|remains?|currently)\s+open(?:ed)?|is\s+open|"
-    r"(?:is|are|was|were|remains?)\s+(?:still\s+|currently\s+)?(?:pending(?:\s+(?:review|merge|approval|landing|fix))?|(?:a\s+)?draft|wip|awaiting|planned|proposed)|"
+    r"(?:is|are|was|were|remains?)\s+(?:still\s+|currently\s+)?(?:pending(?:\s+(?:review|merge|approval|landing|fix))?|(?:a\s+)?(?:draft|wip)|awaiting|planned|proposed)|"
     r"(?:private\s+)?(?:fix\s+)?(?:mr|merge\s+request|fix|patch|change)\s+"
-    r"(?:is\s+|was\s+|remains\s+)?(?:pending(?:\s+(?:review|merge|approval|landing|fix))?|wip|awaiting|planned|proposed)|"
+    r"(?:is\s+|was\s+|remains\s+)?(?:pending(?:\s+(?:review|merge|approval|landing|fix))?|(?:a\s+)?(?:draft|wip)|awaiting|planned|proposed)|"
     r"not\s+(?:yet\s+)?(?:merged|landed|fixed|closed)|"
     r"(?:will|would|may|might|could|should|yet\s+to|to|(?:expected|scheduled|planned|needs?|must)\s+to)\s+"
     r"(?:be\s+)?(?:merged|landed|shipped|applied|closed|fixed|resolved))\b",
@@ -1204,7 +1204,7 @@ _NEXT_CLAUSE_SAME_MR_RE = re.compile(
 )
 _SEPARATE_FOLLOWUP_RE = re.compile(
     r"\b(?:follow[- ]?up|separate(?:ly)?|"
-    r"(?:other|second|next|another|subsequent)\s+(?:mr|merge\s+request|pr|pull\s+request|fix|patch|change|commit|issue|ticket|follow[- ]?up))\b",
+    r"(?:other|second|next|another|subsequent)\s+(?:mr|merge\s+request|pr|pull\s+request|fix|patch|change|commit|follow[- ]?up))\b",
     re.IGNORECASE,
 )
 
@@ -1236,12 +1236,11 @@ def _has_closed_as_fixed(text: str) -> bool:
                 ]
                 next_end = min(next_end_candidates) if next_end_candidates else len(text)
                 next_clause = text[sent_end + 1 : next_end]
-                if (
-                    _INCOMPLETE_PRIVATE_MR_RE.search(next_clause)
-                    and _NEXT_CLAUSE_SAME_MR_RE.search(next_clause)
-                    and not _SEPARATE_FOLLOWUP_RE.search(next_clause)
-                ):
-                    continue
+                m_inc = _INCOMPLETE_PRIVATE_MR_RE.search(next_clause)
+                if m_inc and _NEXT_CLAUSE_SAME_MR_RE.search(next_clause):
+                    m_sep = _SEPARATE_FOLLOWUP_RE.search(next_clause)
+                    if not (m_sep and m_sep.start() < m_inc.start()):
+                        continue
         return True
     return False
 

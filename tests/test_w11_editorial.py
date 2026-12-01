@@ -390,6 +390,18 @@ def test_normalize_editorial_state_precision(monkeypatch):
     analyze._normalize_editorial_labels(cand_followup, merged_with_followup, analyze.SCHEMA)
     assert cand_followup["state"] == "fixed"
 
+    merged_with_other_mr = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44010",
+        title="Onion service DoS vector",
+        content="The private fix MR was merged; another MR will be merged separately.",
+        labels=[],
+    )
+    cand_other_mr = analysis(state="resolved")
+    analyze._normalize_editorial_labels(cand_other_mr, merged_with_other_mr, analyze.SCHEMA)
+    assert cand_other_mr["state"] == "fixed"
+
     merged_pending_requests = item(
         kind="gitlab_issue",
         upstream_state="closed",
@@ -409,6 +421,9 @@ def test_normalize_editorial_state_precision(monkeypatch):
         "Closed because a private fix MR is still open.",
         "Closed this issue in favor of a private fix MR; it is still under review.",
         "Closed this issue in favor of a private fix MR; it is still under review by another maintainer.",
+        "Closed this issue in favor of a private fix MR; it is still under review because of another issue.",
+        "Closed this issue in favor of a private fix MR; it is still under review because of another MR.",
+        "Closed this issue in favor of a private fix MR; it is a WIP.",
         "The private fix MR was opened and will be merged.",
         "The private fix MR is expected to be merged in 0.4.9.17.",
     ):
