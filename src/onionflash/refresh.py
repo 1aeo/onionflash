@@ -22,7 +22,7 @@ from .llm import (
 from .schema import FIELD_LIMITS
 from .util import LIST_ARCHIVE_HOST, _url_host, safe_canonical_url
 
-REFRESH_VERSION = "onionflash-refresh-5"
+REFRESH_VERSION = "onionflash-refresh-6"
 MAX_REFRESHES_PER_RUN = 4
 
 _ADVISORY_ID_RE = re.compile(r"\b(?:TROVE|CVE)-\d{4}-\d+\b", re.IGNORECASE)
@@ -63,25 +63,32 @@ covering both the initial report/event and the verified developments recorded in
   vote-metric ratios (such as `197020/456033`), and use zero tracker openers ("Tor issue...",
   "Issue asks...", "Open issue...", "Orbot feed item lists...") or contributor/domain-handle
   openers ("arma reports...", "aayankarmali's merged...", "Opara reports...", "1aeo.com reply...").
-  Preserve the exact subject, any advisory/vulnerability identifiers (`TROVE-...`, `CVE-...`),
+  Preserve the exact subject, full canonical advisory/vulnerability identifiers (`TROVE-YYYY-NNN`,
+  `CVE-YYYY-NNNN` — never abbreviate to bare `TROVE` or `CVE` when a numeric ID is in `packet`),
   required hedges (`reported`, `suspected`, `plausibly`, `may`, `proposed`, `unmerged`), and
-  version qualifiers. Never invent ALL-CAPS shouting or 3-part C-Tor version typos.
-- summary: Write 2-4 clear, complete, punctuated sentences weaving the original event and the
+  version qualifiers. Never invent ALL-CAPS shouting or 3-part C-Tor version typos, and never use
+  unanchored relative-time words (`yesterday`, `tomorrow`, `today's`, `this week`, `last week`,
+  `next week`, `this month`) outside literal quotes.
+- summary: Write 2-4 tight, complete, punctuated sentences (target <= 520 characters) weaving the original event and the
   verified milestones from `current_story.updates` into a cohesive timeline narrative. Preserve
   who did what, explicit stated roles (never infer developer or relay-operator occupations not
-  stated in `packet`), lifecycle status, preconditions, version/platform scope, dates, and
-  material maintainer disagreement. Write contributor names without leading `@` (`dgoulet`, not
-  `@dgoulet`), omit unexplained raw vote-metric ratios (such as `197020/456033`), and shorten
-  standalone 40-char commit SHAs outside URLs to 8 chars. Respect `unquoted_content` on
-  mailing-list posts and never present unmerged issues as fixed/removed/resolved unless a merged
-  MR, official release, or explicit packet passage confirms it.
+  stated in `packet`), lifecycle status, preconditions, version/platform scope, dates (never
+  relative-time words such as `yesterday`, `tomorrow`, `today's`, `this week`, `last week`,
+  `next week`, or `this month`), and material maintainer disagreement. Write contributor names
+  without leading `@` (`dgoulet`, not `@dgoulet`), omit unexplained raw vote-metric ratios (such as
+  `197020/456033`), and shorten standalone 40-char commit SHAs outside URLs to 8 chars. Respect
+  `unquoted_content` on mailing-list posts and never present unmerged issues as
+  fixed/removed/resolved unless a merged MR, official release, or explicit packet passage confirms it.
 - why_it_matters: Write 1 concise, non-redundant, complete, punctuated sentence stating the
-  concrete operational, security, or user consequence (or explicit reader action) directly
-  supported by unquoted text in `packet` without merely repeating `summary`, preserving
-  preconditions, hedges, scope, and material disagreement; or return "" when no distinct concrete
-  consequence is supported or when all sources are untrusted `community` posts on
-  `lists.torproject.org`. Never write generic filler ("improves reliability/security/privacy"),
-  raw `@username` handles, unexplained raw vote-metric ratios, or unstated operator advice.
+  concrete operational, security, or user consequence (or explicit reader action) directly — do NOT
+  open with meta wrappers ("The announcement says/notes...", "The release notes...", "The advisory
+  explains...", "The post states...", "The merged fix ensures...") unless attributing an unhedged
+  `reported` claim ("The report says...", "The issue says...") — strictly supported by unquoted text
+  in `packet` without merely repeating `summary`, preserving preconditions, hedges, scope, and
+  material disagreement; or return "" when no distinct concrete consequence is supported or when all
+  sources are untrusted `community` posts on `lists.torproject.org`. Never write generic filler
+  ("improves reliability/security/privacy"), raw `@username` handles, unexplained raw vote-metric
+  ratios, unanchored relative-time words, or unstated operator advice.
   Shorten standalone 40-char commit SHAs outside URLs to 8 chars. When restating an official
   upgrade notice, preserve the source's own directive phrasing (e.g., "encourages" or
   "recommends") rather than inventing "advises" or "instructs", and never introduce
@@ -110,12 +117,15 @@ keeping the narrative grounded strictly in `packet` and `current_story.updates`:
   "aayankarmali's merged...", "Opara reports...", "1aeo.com reply..."). Strip raw `@username`
   handles, omit unexplained raw vote-metric ratios, and shorten standalone 40-char commit SHAs
   outside URLs to 8 chars across all prose fields.
-- If `why_it_matters` lacked exact unquoted packet support, repeated `summary`, omitted
-  preconditions/hedges, or contained unstated operator advice, either rewrite it strictly from
-  unquoted `packet` text preserving every qualifier or return "".
-- Preserve all advisory/vulnerability IDs (`TROVE-...`, `CVE-...`), version qualifiers, dates,
-  and material maintainer disagreement without introducing ALL-CAPS shouting or 3-part C-Tor
-  version typos.
+- If `why_it_matters` lacked exact unquoted packet support, repeated `summary`, opened with a
+  meta wrapper ("The announcement says/notes...", "The advisory explains...", "The merged fix
+  ensures..."), omitted preconditions/hedges, or contained unstated operator advice, either rewrite
+  it directly and strictly from unquoted `packet` text preserving every qualifier or return "".
+- Preserve full canonical advisory/vulnerability IDs (`TROVE-YYYY-NNN`, `CVE-YYYY-NNNN` — never
+  bare `TROVE` or `CVE`), version qualifiers, explicit dates (zero unanchored relative-time words
+  such as `yesterday`, `tomorrow`, `today's`, `this week`, `last week`, `next week`, or
+  `this month`), and material maintainer disagreement without introducing ALL-CAPS shouting or
+  3-part C-Tor version typos. Keep `summary` tight and concise (2-4 sentences).
 
 Return only the JSON object matching REFRESH_SCHEMA, without Markdown or extra prose.
 """
@@ -244,13 +254,35 @@ def _has_disallowed_lowercase_title(title: str, story_payload: dict, packet: dic
     return not any(token_re.search(src_title) for src_title in source_titles)
 
 
+def _advisory_source_texts(story_payload: dict, packet: dict) -> list[str]:
+    texts: list[str] = []
+    for field in ("title", "summary"):
+        if isinstance(story_payload.get(field), str) and story_payload[field]:
+            texts.append(story_payload[field])
+    for src in packet.get("sources") or ():
+        if not isinstance(src, dict):
+            continue
+        for field in ("title", "unquoted_content", "content"):
+            if isinstance(src.get(field), str) and src[field]:
+                texts.append(src[field])
+        for passage in src.get("passages") or ():
+            if isinstance(passage, dict) and isinstance(passage.get("text"), str) and passage["text"]:
+                texts.append(passage["text"])
+    return texts
+
+
 def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) -> dict:
-    """Enforce normalization, completeness, advisory-ID, community-impact, and advice invariants."""
+    """Enforce normalization, completeness, advisory-ID, meta-impact, relative-time, community-impact, and advice invariants."""
     for key in ("title", "summary", "why_it_matters"):
         if cleaned[key]:
             cleaned[key] = llm_mod.shorten_commit_hashes(cleaned[key])
     if cleaned["title"]:
         cleaned["title"] = llm_mod.strip_title_backticks(cleaned["title"])
+        cleaned["title"] = llm_mod.bind_advisory_id_in_title(
+            cleaned["title"],
+            _advisory_source_texts(story_payload, packet),
+            max_len=REFRESH_SCHEMA["properties"]["title"]["maxLength"],
+        )
     if not cleaned["title"]:
         raise AnalysisError("Invalid refresh title", code="refresh.invalid_output")
     products = story_payload.get("products") or ()
@@ -282,6 +314,12 @@ def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) ->
     if orig_ids - new_ids:
         raise AnalysisError("Refresh dropped advisory identifier from title", code="refresh.dropped_advisory_id")
 
+    story_confidence = str(story_payload.get("confidence") or "reported")
+    if cleaned["why_it_matters"]:
+        cleaned["why_it_matters"] = llm_mod.strip_meta_impact_opener(
+            cleaned["why_it_matters"],
+            confidence=story_confidence,
+        )
     impact = cleaned["why_it_matters"]
     if impact:
         if len(impact) > FIELD_LIMITS["why_it_matters"]:
@@ -292,12 +330,24 @@ def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) ->
             not is_complete_sentence(impact)
             or has_shouting_caps(impact)
             or has_malformed_tor_version(impact, products)
+            or (story_confidence == "confirmed" and llm_mod.has_meta_impact_opener(impact))
         ):
             raise AnalysisError("Refresh why_it_matters failed completeness or normalization checks", code="refresh.invalid_impact")
         else:
             if (filler_fn := getattr(llm_mod, "is_incomplete_or_filler_impact", None)) is not None:
                 if filler_fn(impact):
                     raise AnalysisError("Refresh why_it_matters triggered filler/incomplete guard", code="refresh.invalid_impact")
+    if any(
+        llm_mod.has_deictic_relative_time(cleaned[k])
+        for k in ("title", "summary", "why_it_matters")
+        if cleaned[k]
+    ):
+        err = AnalysisError(
+            "Refresh prose must not use deictic relative-time wording",
+            code="refresh.deictic_relative_time",
+        )
+        err.draft = dict(cleaned)
+        raise err
     if (advice_fn := getattr(llm_mod, "has_unattributed_advice", None)) is not None:
         if any(advice_fn(cleaned[k], packet) for k in ("title", "summary", "why_it_matters") if cleaned[k]):
             raise AnalysisError("Refresh prose contains unattributed advice", code="refresh.unattributed_advice")
@@ -512,8 +562,35 @@ def refresh_story(
             extra={"title": title},
         )
 
+    def _within_repair_budget() -> bool:
+        active_deadline = deadline if deadline is not None else getattr(refresher, "deadline", None)
+        clock = getattr(refresher, "clock", None)
+        return callable(getattr(refresher, "repair", None)) and (
+            active_deadline is None or not callable(clock) or clock() < active_deadline
+        )
+
+    refreshed_fields: dict = {}
     try:
-        refreshed_fields = refresher.synthesize(story_payload, packet)
+        try:
+            refreshed_fields = refresher.synthesize(story_payload, packet)
+        except AnalysisError as exc:
+            if exc.retryable or exc.code != "refresh.deictic_relative_time" or not _within_repair_budget():
+                raise
+            draft_for_repair = getattr(exc, "draft", None) or {
+                "title": title or "",
+                "summary": story_payload.get("summary") or "",
+                "why_it_matters": story_payload.get("why_it_matters") or "",
+            }
+            synthetic_timing_review = {
+                "criteria": {
+                    "scope_timing": {
+                        "outcome": "fail",
+                        "reason": "Replace deictic relative-time wording (yesterday, tomorrow, today's, this/last/next week, this month) with explicit dates or timeless phrasing.",
+                        "source_refs": [],
+                    }
+                }
+            }
+            refreshed_fields = refresher.repair(story_payload, draft_for_repair, synthetic_timing_review, packet)
         candidate_raw = {**copy.deepcopy(story_payload), **refreshed_fields}
         refreshed_public = render.prepare_story(
             candidate_raw,
@@ -640,10 +717,7 @@ def refresh_story(
             return {"story_id": story_id, "status": "skipped", "reason": "stale_or_locked"}
 
     def _attempt_repair(reason_criteria: dict) -> tuple[dict | None, dict | None]:
-        active_deadline = deadline if deadline is not None else getattr(refresher, "deadline", None)
-        clock = getattr(refresher, "clock", None)
-        within_budget = active_deadline is None or not callable(clock) or clock() < active_deadline
-        if not callable(getattr(refresher, "repair", None)) or not within_budget:
+        if not _within_repair_budget():
             return None, None
         synthetic_review = {"criteria": {
             k: {"outcome": "fail", "reason": v.removeprefix("fail: ").removeprefix("insufficient: "), "source_refs": []}
@@ -712,53 +786,70 @@ def refresh_story(
     elif verdict_name == "skip":
         return _record_verdict_rejection(verdict, refreshed_public)
 
-    elif verdict_name == "revise":
-        raw_repair = verdict.get("repair") if isinstance(verdict, dict) else None
-        if isinstance(raw_repair, dict):
-            raw_repair = {k: v for k, v in raw_repair.items() if v is not None}
-        limits = review_mod.label_limits(packet["sources"])
-        if (
-            not isinstance(raw_repair, dict)
-            or not raw_repair
-            or (set(raw_repair) - _PROSE_ONLY_FIELDS)
-            or not review_mod.within_label_limits(raw_repair, limits)
-        ):
-            return _record_verdict_rejection(verdict, refreshed_public)
-        try:
-            repaired_public = review_mod.apply_repair(refreshed_public, raw_repair, update=False)
-            checked_prose = _check_prose_invariants(
-                {k: repaired_public[k] for k in _PROSE_ONLY_FIELDS},
-                story_payload,
-                packet,
-            )
-            repaired_public = {**repaired_public, **checked_prose}
-        except (review_mod.ReviewError, AnalysisError, ValueError, TypeError, KeyError, AttributeError):
-            return _record_verdict_rejection(verdict, refreshed_public)
-        holds = _final_holds(repaired_public)
-        if holds:
-            return _record_status(
-                "held",
-                code="held.refresh.final_check",
-                reason=f"final_check_{holds[0]}",
-                extra={"title": _title_for(repaired_public), "hold_code": holds[0]},
-            )
-        refreshed_public = repaired_public
-    else:
+    elif verdict_name in {"revise", "hold"}:
         raw_criteria = verdict.get("criteria") if isinstance(verdict, dict) else None
         failed = decisions.failed_criteria(raw_criteria) if isinstance(raw_criteria, dict) else {}
-        fixable_factual = (
-            verdict_name == "hold"
-            and bool(failed)
-            and not (set(failed) & review_mod.EDITORIAL_CRITERIA)
-        )
-        if not fixable_factual:
-            return _record_verdict_rejection(verdict, refreshed_public)
-        repaired_public, repair_err = _attempt_repair(failed)
-        if repair_err is not None:
-            return repair_err
-        if repaired_public is None:
-            return _record_verdict_rejection(verdict, refreshed_public)
-        refreshed_public = repaired_public
+        inline_applied = False
+        inline_holds: list[str] = []
+        if verdict_name == "revise":
+            raw_repair = verdict.get("repair") if isinstance(verdict, dict) else None
+            if isinstance(raw_repair, dict):
+                raw_repair = {k: v for k, v in raw_repair.items() if v is not None}
+            limits = review_mod.label_limits(packet["sources"])
+            if (
+                isinstance(raw_repair, dict)
+                and raw_repair
+                and not (set(raw_repair) - _PROSE_ONLY_FIELDS)
+                and review_mod.within_label_limits(raw_repair, limits)
+            ):
+                repaired_public = None
+                try:
+                    repaired_public = review_mod.apply_repair(refreshed_public, raw_repair, update=False)
+                    checked_prose = _check_prose_invariants(
+                        {k: repaired_public[k] for k in _PROSE_ONLY_FIELDS},
+                        story_payload,
+                        packet,
+                    )
+                    repaired_public = {**repaired_public, **checked_prose}
+                except (review_mod.ReviewError, AnalysisError, ValueError, TypeError, KeyError, AttributeError):
+                    repaired_public = None
+                if repaired_public is not None:
+                    inline_holds = _final_holds(repaired_public)
+                    if not inline_holds:
+                        refreshed_public = repaired_public
+                        inline_applied = True
+        if not inline_applied:
+            pure_news_value = bool(failed) and "news_value" in failed and not (set(failed) - review_mod.EDITORIAL_CRITERIA)
+            if pure_news_value:
+                return _record_verdict_rejection(verdict, refreshed_public)
+            repair_criteria = dict(failed)
+            if not repair_criteria:
+                if inline_holds:
+                    repair_criteria = {
+                        "status": f"fail: Final check rejected {', '.join(inline_holds)}; remove unstated completed-action verbs, shouting caps, or ungrounded claims."
+                    }
+                else:
+                    reason_text = (
+                        verdict.get("reason").strip()
+                        if isinstance(verdict, dict) and isinstance(verdict.get("reason"), str) and verdict["reason"].strip()
+                        else f"Verification returned {verdict_name} without usable prose repair."
+                    )
+                    repair_criteria = {"source_support": f"fail: {reason_text}"}
+            repaired_public, repair_err = _attempt_repair(repair_criteria)
+            if repair_err is not None:
+                return repair_err
+            if repaired_public is None:
+                if inline_holds:
+                    return _record_status(
+                        "held",
+                        code="held.refresh.final_check",
+                        reason=f"final_check_{inline_holds[0]}",
+                        extra={"title": _title_for(refreshed_public), "hold_code": inline_holds[0]},
+                    )
+                return _record_verdict_rejection(verdict, refreshed_public)
+            refreshed_public = repaired_public
+    else:
+        return _record_verdict_rejection(verdict, refreshed_public)
 
     # Round 2 verification (bounded 2-round fail-closed check)
     verdict2, err_outcome2 = _verify_once(refreshed_public)

@@ -11,15 +11,16 @@ import threading
 from . import comments as _comments, util as _util
 from .comments import THREAD_DIGEST_PROMPT, THREAD_DIGEST_SCHEMA, analysis_context, build_long_thread_digest
 from .llm import (
-    AnalysisError, CompletionClient, CompletionDeferred, apply_label_limits,
-    capitalize_title_lead, generation_options, has_handle_led_title,
-    has_malformed_tor_version, has_platform_component_conflation, has_shouting_caps,
+    AnalysisError, CompletionClient, CompletionDeferred, _unquoted_source_text,
+    apply_label_limits, bind_advisory_id_in_title, capitalize_title_lead, generation_options,
+    has_deictic_relative_time, has_handle_led_title, has_malformed_tor_version,
+    has_meta_impact_opener, has_platform_component_conflation, has_shouting_caps,
     has_tracker_opener, has_tracker_summary_opener, has_unattributed_advice,
     is_action_stated_in_source, is_complete_sentence, is_excused_done_verb,
     is_generic_impact_boilerplate, is_incomplete_or_filler_impact, is_quoted_list_post,
     is_redundant_impact, label_limits, normalize_priority, shorten_commit_hashes,
-    strip_at_handles, strip_title_backticks, strip_unreleased_tag, tag_name,
-    unquoted_mail_text, validate_schema_field, widen_release_state_for_update,
+    strip_at_handles, strip_meta_impact_opener, strip_title_backticks, strip_unreleased_tag,
+    tag_name, unquoted_mail_text, validate_schema_field, widen_release_state_for_update,
 )
 from .schema import CATEGORIES, CONFIDENCES, FIELD_LIMITS, PRIORITIES, PRODUCTS, SOFTWARE, STATES, UPDATE_CHARS
 from .source_packet import OPTIONAL_SOURCE_FIELDS
@@ -30,7 +31,7 @@ from .util import (
     tag_enrichment_kind,
 )
 
-PROMPT_VERSION = "onionflash-28"
+PROMPT_VERSION = "onionflash-29"
 # Change this when update input filtering changes, independently of prompt prose.
 UPDATE_INPUT_VERSION = 2
 WRITER_REASONING_OPTIONS = {
@@ -131,19 +132,24 @@ remaining strictly faithful to source:
   contributor-handle or domain-handle openers ('arma reports...', 'aayankarmali\'s merged...',
   'nickm\'s patch...', 'tla\'s report...', 'Opara reports...', '1aeo.com reply...'). Keep all
   required hedges ('reported', 'suspected', 'plausibly', 'may', 'proposed', 'unmerged',
-  'requests'), explicit advisory, vulnerability or proposal identifiers ('TROVE-...', 'CVE-...',
-  numbered proposals) and version qualifiers directly in the headline. Shorten any standalone
+  'requests'), full canonical advisory, vulnerability or proposal identifiers ('TROVE-YYYY-NNN',
+  'CVE-YYYY-NNNN', numbered proposals — never abbreviate to bare 'TROVE' or 'CVE' when a numeric ID
+  is in source) and version qualifiers directly in the headline. Shorten any standalone
   40-char commit SHA to 8 chars (never alter URLs). When source.thread_root is present on a
   mailing-list reply, use it ONLY as background thread-topic context to frame the headline around
   the thread topic, while keeping all claims, attribution and why_it_matters strictly on
   source.unquoted_content.
-- summary: Tighten into 1-3 clear, factual sentences leading directly with the concrete software,
-  defect, change, or incident — NEVER open with boilerplate tracker/feed leads ('A GitLab issue
-  opened by...', 'An opened GitLab issue...', 'An open GitLab issue...', 'A Tor GitLab issue
-  opened...', 'An opened ... issue reports...', 'A closed ... issue...', 'A merged Tor MR dated...',
-  'A merged ... MR by...', 'A merged ... change...', 'The merged Arti change...', 'The post
-  says...', 'The feed item lists...'). Write contributor usernames without a leading '@' (e.g.
-  dgoulet, arma, not @dgoulet, @arma). On multi-platform releases where source separates Android
+- summary: Tighten into 1-3 clear, factual sentences (2-3 tight sentences, target <= 420
+  characters) leading directly with the concrete software, defect, change, or incident — NEVER open
+  with boilerplate tracker/feed leads ('A GitLab issue opened by...', 'An opened GitLab issue...',
+  'An open GitLab issue...', 'An open ... GitLab issue...', 'A closed ... GitLab issue...', 'A Tor
+  GitLab issue opened...', 'An opened ... issue reports...', 'A closed ... issue...', 'A GitLab
+  merge request in...', 'A merged Tor MR dated...', 'A merged ... MR by...', 'A merged ...
+  change...', 'The merged Arti change...', 'The post says...', 'The feed item lists...'). Write
+  contributor usernames without a leading '@' (e.g. dgoulet, arma, not @dgoulet, @arma). Never use
+  unanchored relative-time words ('yesterday', 'tomorrow', "today's", 'this week', 'last week',
+  'next week', 'this month') outside literal quotes across title, summary, or why_it_matters — use
+  explicit dates or timeless phrasing. On multi-platform releases where source separates Android
   components (such as GeckoView, Jetpack Compose, or Material Design 3) from desktop Firefox ESR,
   keep desktop Firefox ESR strictly scoped to Windows, macOS, and Linux and describe Android
   components separately for Android — never attribute Firefox ESR to Android. Preserve who did
@@ -165,7 +171,11 @@ remaining strictly faithful to source:
   when source.authority is "community" on lists.torproject.org). Never copy or paraphrase the same
   sentence already in summary: explain the operational/user consequence distinctly from summary.
   Write contributor usernames without a leading '@' and preserve per-platform component separation
-  on multi-platform releases. Do NOT clear or blank a valid, grounded, non-redundant why_it_matters
+  on multi-platform releases. Never open why_it_matters with meta wrappers ('The announcement
+  says/notes...', 'The release notes...', 'The advisory explains...', 'The post states...', 'The
+  merged fix ensures...'): state the concrete operational, security, or user consequence directly
+  (retaining 'The report says...' / 'The issue says...' attribution only on unhedged `reported`
+  claims). Do NOT clear or blank a valid, grounded, non-redundant why_it_matters
   from draft. Whenever source states a concrete operational, consensus, guard-selection,
   connectivity, crash, security or user consequence (including when draft.why_it_matters is empty
   or was redundant with summary on a substantive non-community story), write that 1 distinct
@@ -258,7 +268,12 @@ and why_it_matters against the supplied source and draft:
     and keep desktop Firefox ESR strictly separated from Android components (GeckoView, Jetpack
     Compose, Material Design 3) on multi-platform releases.
   - Return "" on community lists.torproject.org posts, checklists, chores, or when no concrete
-    distinct consequence is stated. Never emit standalone generic upgrade exhortations lacking a
+    distinct consequence is stated. Never open why_it_matters with meta wrappers ('The announcement
+    says/notes...', 'The release notes...', 'The advisory explains...', 'The post states...', 'The
+    merged fix ensures...') — state the consequence directly (keeping 'The report says...' / 'The
+    issue says...' attribution only on unhedged `reported` claims) — and never use unanchored
+    relative-time words ('yesterday', 'tomorrow', "today's", 'this week', 'last week', 'next week',
+    'this month') outside literal quotes. Never emit standalone generic upgrade exhortations lacking a
     specific consequence clause, version, or CVE/TROVE (e.g., never write "The announcement asks
     relay operators to upgrade as soon as possible." without stating why), generic filler ("improves
     reliability/security/privacy"), meta link-CTA filler ("click here", "link below", "follow the
@@ -325,14 +340,15 @@ Score every candidate strictly in priority order:
 2. Coverage of material maintainer nuances, narrowings, disagreements and thread progression:
    - Inspect public_comments and thread_digest (when present) as well as prior_story (in update
      mode), favoring drafts that capture material maintainer triage, narrowings, disagreements,
-     advisory IDs (TROVE-..., CVE-...) and named directory authorities accurately, and penalizing
-     raw 40-char commit SHAs in prose (preferring 8-char short SHAs).
-3. Crisp <= 95 char (hard max 110) software-named event-first headline and clear plain summary (or single-sentence update in update mode):
+     full canonical advisory IDs (TROVE-YYYY-NNN, CVE-YYYY-NNNN — penalize bare 'TROVE'/'CVE'
+     without numeric IDs when source supplies them) and named directory authorities accurately, and
+     penalizing raw 40-char commit SHAs in prose (preferring 8-char short SHAs).
+3. Crisp <= 95 char (hard max 110) software-named event-first headline and tight <= 420 char summary (2-3 concise sentences; or single-sentence update in update mode):
    - Strongly reward <= 95 char headlines that lead directly with the affected Tor
      software/component + concrete event (Tor, Arti, Tor Browser, Snowflake, WebTunnel, Lyrebird,
      Tails, Orbot, oniux, torspec, or Tor dirauth/bridge) whenever products has a concrete software
-     slug (while keeping required hedges and identifiers), with zero inline Markdown backticks in
-     title.
+     slug (while keeping required hedges and canonical TROVE/CVE identifiers), with zero inline
+     Markdown backticks in title.
    - Penalize boilerplate tracker/feed openers in title ('Tor issue reports...', 'Arti issue
      says...', 'Arti issue requests...', 'Issue asks...', 'Issue by ...', 'Issue author ...',
      'Tor issue: ...', 'Open issue...', 'Closed issue...', 'Opened Tor issue...', 'Merged Arti
@@ -340,14 +356,19 @@ Score every candidate strictly in priority order:
      'Orbot feed item lists...', 'An opened Tor Browser issue...', 'GitLab issue reports...'), bare
      or possessive contributor-handle or domain-handle openers in title ('arma reports...',
      'aayankarmali\'s merged...', 'nickm\'s patch...', 'tla\'s report...', 'Opara reports...',
-     '1aeo.com reply...'), inline backticks or raw @username handles in prose, platform component
+     '1aeo.com reply...'), inline backticks or raw @username handles in prose, unanchored relative-
+     time words ('yesterday', 'tomorrow', "today's", 'this week', 'last week', 'next week', 'this
+     month') outside quotes, meta-framed why_it_matters openers ('The announcement says/notes...',
+     'The release notes...', 'The advisory explains...', 'The merged fix ensures...'), platform component
      conflation (attributing desktop Firefox ESR to Android when source separates Android GeckoView/
      Jetpack Compose/Material Design 3), standalone generic upgrade exhortations without specific
-     consequence/version/CVE in why_it_matters, AND boilerplate tracker/feed leads in summary ('A
-     GitLab issue opened by...', 'An opened GitLab issue...', 'An open GitLab issue...', 'A Tor
-     GitLab issue opened...', 'An opened ... issue reports...', 'A closed ... issue...', 'A merged
-     Tor MR dated...', 'A merged ... MR by...', 'A merged ... change...', 'The merged Arti
-     change...', 'The post says...', 'The feed item lists...').
+     consequence/version/CVE in why_it_matters, bloated summaries (> 420 chars for single items),
+     AND boilerplate tracker/feed leads in summary ('A GitLab issue opened by...', 'An opened GitLab
+     issue...', 'An open GitLab issue...', 'An open ... GitLab issue...', 'A closed ... GitLab
+     issue...', 'A GitLab merge request in...', 'A Tor GitLab issue opened...', 'An opened ...
+     issue reports...', 'A closed ... issue...', 'A merged Tor MR dated...', 'A merged ... MR
+     by...', 'A merged ... change...', 'The merged Arti change...', 'The post says...', 'The feed
+     item lists...').
 4. Exact label accuracy (confidence, state, category, tags, products):
    - Keep confidence=confirmed strictly for official non-tag announcements, official enriched tags, or merged gitlab_mr
      (never project-sender on tor-relays or issues), category=security ONLY for real
@@ -367,15 +388,19 @@ _STORY_FOCUS_HINTS = (
     "\n\nDRAFTING FOCUS (thread nuance and named details): Inspect public_comments and thread_digest "
     "(when present) carefully, capturing material maintainer triage, scope narrowings, disagreements, "
     "named hosts/authorities, exact versions and 8-char short commit SHAs faithfully.",
-    "\n\nDRAFTING FOCUS (crisp <= 95 char headline, concrete impact and label audit): Write a crisp "
+    "\n\nDRAFTING FOCUS (crisp <= 95 char headline, <= 420 char summary, direct impact and label audit): Write a crisp "
     "<= 95 char (hard max 110) event-first headline leading with the affected Tor software/component "
-    "+ concrete event whenever products has a concrete software slug, omit inline backticks and raw "
-    "@username handles from prose, keep desktop Firefox ESR separate from Android components on "
+    "+ concrete event whenever products has a concrete software slug, include canonical TROVE-YYYY-NNN "
+    "/ CVE-YYYY-NNNN IDs directly in title (never bare 'TROVE' or 'CVE'), keep single-item summary to "
+    "2-3 tight sentences (<= 420 chars), omit inline backticks and raw "
+    "@username handles from prose, avoid unanchored relative-time words ('yesterday', 'tomorrow', "
+    "\"today's\", 'this week', 'last week', 'next week', 'this month'), keep desktop Firefox ESR separate from Android components on "
     "multi-platform releases, avoid tracker/feed or bare/possessive contributor/domain-handle "
     "openers in title and summary ('Tor issue reports...', 'Merged Arti change...', 'torspec merged "
     "a change...', 'Issue asks...', 'arma reports...', 'nickm\\'s patch...', '1aeo.com reply...', "
-    "'A GitLab issue opened by...', 'A Tor GitLab issue opened...', 'The post says...', 'The feed "
-    "item lists...'), include a concrete distinct non-filler, non-boilerplate why_it_matters "
+    "'A GitLab issue opened by...', 'An open Arti GitLab issue...', 'A GitLab merge request in...', "
+    "'A Tor GitLab issue opened...', 'The post says...', 'The feed item lists...'), include a direct "
+    "(non-meta-framed, non-filler, non-boilerplate) concrete distinct why_it_matters "
     "(affected audience + risk/action) when stated (else \"\"), shorten commit SHAs to 8 chars "
     "outside URLs, and calibrate every label.",
 )
@@ -480,15 +505,18 @@ relay operator. Do not infer another personal role or affiliation from technical
 discussion or internal sender tags. Preserve the person's actual report or request.
 
 {claim_check}Write a reader-first factual headline (target <= 95 chars, hard limit 110) and 1-3 concise
-sentences. Lead the headline with the affected Tor software/component (Tor, Arti, Tor Browser,
+sentences (2-3 tight sentences, target <= 420 chars for single items). Lead the headline with the affected Tor software/component (Tor, Arti, Tor Browser,
 Snowflake, WebTunnel, Lyrebird, Tails, Orbot, oniux, torspec, or Tor dirauth/bridge) + concrete
 event (defect, protocol change, incident or release) whenever products contains a concrete software
-slug, capitalizing normal leading words/products (keeping exact lowercase tool/crate names like
+slug, include canonical TROVE-YYYY-NNN / CVE-YYYY-NNNN IDs directly in title whenever present in source
+(never bare 'TROVE' or 'CVE'), capitalizing normal leading words/products (keeping exact lowercase tool/crate names like
 oniux, tor-dirauth, tor-netdoc, tor-hsservice, tor-rtcompat, arti-relay, obfs4, obfs4proxy,
 lyrebird) and with zero inline Markdown backticks in title (keep backticks inside summary if
 appropriate). Never use raw @username handles in prose (title, summary, why_it_matters): write plain
 usernames without '@' (e.g. dgoulet, arma, not @dgoulet, @arma), keeping literal evidence excerpts
-verbatim. Never open title with bare or possessive contributor handles or domain handles ('arma
+verbatim. Never use unanchored relative-time words ('yesterday', 'tomorrow', "today's", 'this week',
+'last week', 'next week', 'this month') outside literal quotes in title, summary, or why_it_matters —
+use explicit calendar dates or timeless phrasing. Never open title with bare or possessive contributor handles or domain handles ('arma
 reports...', 'aayankarmali\'s merged...', 'nickm\'s patch...', 'tla\'s report...', 'Opara
 reports...', '1aeo.com reply...'), and never open title or summary with ticket-log or feed-item
 phrasing ('Tor issue reports...', 'Arti issue reports...', 'Arti issue requests...', 'Issue asks...',
@@ -496,7 +524,8 @@ phrasing ('Tor issue reports...', 'Arti issue reports...', 'Arti issue requests.
 issue...', 'Opened Tor issue...', 'Open issue...', 'Closed issue...', 'Merged Arti change...',
 'Merged Tor change...', 'Merged Torspec change...', 'torspec merged a change...', 'Tor GitLab
 issue...', 'Orbot feed item lists...', 'A GitLab issue opened by...', 'An opened GitLab
-issue...', 'An open GitLab issue...', 'A Tor GitLab issue opened...', 'An opened ... issue
+issue...', 'An open GitLab issue...', 'An open ... GitLab issue...', 'A closed ... GitLab issue...',
+'A GitLab merge request in...', 'A Tor GitLab issue opened...', 'An opened ... issue
 reports...', 'A closed ... issue...', 'A merged Tor MR dated...', 'A merged ... MR by...', 'A
 merged ... change...', 'The merged Arti change...', 'The post says...', 'The feed item lists...',
 or '<domain> reply offers...'). On multi-platform releases where source separates Android components
@@ -595,7 +624,10 @@ consensus, guard-selection, connectivity, crash, security or user consequence (o
 action) is explicitly stated or directly supported by the unquoted source text (preserving
 prerequisites, opt-in flags, channel/platform scope, affected audience, material disagreement and
 uncertainty). Write one concise, distinct sentence naming the concrete affected audience and risk
-or action — for example, what a missing CA revocation means for trusting certificates, what a 16 MB
+or action directly — do NOT open why_it_matters with meta wrappers ("The announcement says/notes...",
+"The release notes...", "The advisory explains...", "The post states...", "The merged fix ensures...")
+when stating confirmed or hedged consequences (keep "The report says..." / "The issue says..."
+attribution only on unhedged reported claims) — for example, what a missing CA revocation means for trusting certificates, what a 16 MB
 vote truncation means for large directory votes, what a consensus or guard-selection issue means for
 relays or clients, or what missing final-hop encryption means — rather than speculative consequences
 not stated in the source, generic feature/release recaps, or standalone generic upgrade exhortations
@@ -889,11 +921,18 @@ def validate_analysis(result: dict, item: dict, schema: dict = SCHEMA) -> dict:
     for key, rule in fields.items():
         result[key] = validate_schema_field(result[key], rule, empty=True, message=f"Invalid model {key}")
     if "title" in result:
-        result["title"] = capitalize_title_lead(strip_at_handles(strip_title_backticks(result["title"])))
+        result["title"] = bind_advisory_id_in_title(
+            capitalize_title_lead(strip_at_handles(strip_title_backticks(result["title"]))),
+            (_unquoted_source_text(item),),
+            max_len=fields["title"]["maxLength"],
+        )
     if "summary" in result and result["summary"]:
         result["summary"] = strip_at_handles(result["summary"])
     if "why_it_matters" in result and result["why_it_matters"]:
-        result["why_it_matters"] = strip_at_handles(result["why_it_matters"])
+        result["why_it_matters"] = strip_meta_impact_opener(
+            strip_at_handles(result["why_it_matters"]),
+            confidence=str(result.get("confidence") or "reported"),
+        )
     evidence = result["evidence"]
     context = _plain(item["title"] + "\n" + item["content"])
     for index, quote in enumerate(evidence, 1):
@@ -1121,8 +1160,72 @@ def _normalize_priority_label(result: dict, source: dict, schema: dict) -> None:
         result["priority"] = calibrated
 
 
+_MR_REF_RE = re.compile(r"(?:^|[\s(\[,:])!\d+\b|/merge_requests/", re.IGNORECASE)
+_FIXED_VERSION_CITE_RE = re.compile(
+    r"\b(?:fixed\s+in|fix(?:es)?\s+reported\s+in)\b",
+    re.IGNORECASE,
+)
+_NEGATED_FIXED_VERSION_PREFIX_RE = re.compile(
+    r"\b(?:not|never|no|yet\s+to\s+be|will\s+be|to\s+be|would\s+be|may\s+be|might\s+be|could\s+be)\s+$"
+    r"|\bn['’]t\s+$",
+    re.IGNORECASE,
+)
+_CLOSED_AS_FIXED_RE = re.compile(
+    r"\bclosed\b[^.!?\n]{0,60}\bas\s+fixed\b|\bprivate\s+fix\s+mr\b",
+    re.IGNORECASE,
+)
+_NEGATED_CLOSED_PREFIX_RE = re.compile(
+    r"\b(?:not|never|n['’]t)\s+$",
+    re.IGNORECASE,
+)
+
+
+def _has_affirmative_fixed_version_cite(text: str) -> bool:
+    for match in _FIXED_VERSION_CITE_RE.finditer(text):
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        if not _NEGATED_FIXED_VERSION_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
+def _has_closed_as_fixed(text: str) -> bool:
+    for match in _CLOSED_AS_FIXED_RE.finditer(text):
+        prefix = text[max(0, match.start() - 24) : match.start()]
+        if _NEGATED_CLOSED_PREFIX_RE.search(prefix):
+            continue
+        if re.search(r"\bas\s+not\s+fixed\b", match.group(0), re.IGNORECASE):
+            continue
+        return True
+    return False
+
+
+def _normalize_editorial_state(result: dict, source: dict, schema: dict) -> None:
+    """Enforce state precision on non-MR version-fix items and closed-as-fixed GitLab issues."""
+    if "state" not in result or not isinstance(source, dict):
+        return
+    allowed_states = tuple(schema.get("properties", {}).get("state", {}).get("enum") or ())
+    src_text = _unquoted_source_text(source)
+    draft_text = "\n".join(str(result.get(k) or "") for k in ("title", "summary", "why_it_matters"))
+    state = result.get("state")
+    if state == "merged" and source.get("kind") != "gitlab_mr":
+        ref_text = f"{source.get('url') or ''}\n{src_text}"
+        if not _MR_REF_RE.search(ref_text) and _has_affirmative_fixed_version_cite(f"{src_text}\n{draft_text}"):
+            for candidate in ("fixed", "developing", "resolved"):
+                if not allowed_states or candidate in allowed_states:
+                    result["state"] = candidate
+                    break
+    elif (
+        state == "resolved"
+        and source.get("kind") == "gitlab_issue"
+        and source.get("upstream_state") == "closed"
+        and (not allowed_states or "fixed" in allowed_states)
+        and _has_closed_as_fixed(src_text)
+    ):
+        result["state"] = "fixed"
+
+
 def _normalize_editorial_labels(result: dict, source: dict, schema: dict) -> None:
-    """Enforce deterministic merged-MR/official-feed confidence, dirauth, and non-vuln survey label guardrails."""
+    """Enforce deterministic merged-MR/official-feed confidence, state, dirauth, and non-vuln survey label guardrails."""
     sources = [source]
     if (
         source.get("authority") == "official"
@@ -1169,6 +1272,7 @@ def _normalize_editorial_labels(result: dict, source: dict, schema: dict) -> Non
         )
         result["products"] = inferred_products[:max_products] if isinstance(max_products, int) else inferred_products
     _normalize_non_vuln_survey_labels(result, source, schema)
+    _normalize_editorial_state(result, source, schema)
     _normalize_priority_label(result, source, schema)
 
 
@@ -1337,11 +1441,21 @@ class Analyzer(CompletionClient):
         """Validate one candidate draft against schema, literal evidence, and source label limits."""
         candidate = copy.deepcopy(reply) if isinstance(reply, dict) else reply
         if not is_update and isinstance(candidate, dict):
+            source_texts = (_unquoted_source_text(source),)
             for field in ("title", "summary", "why_it_matters"):
                 if isinstance(candidate.get(field), str) and candidate[field]:
                     candidate[field] = strip_at_handles(shorten_commit_hashes(candidate[field]))
             if isinstance(candidate.get("title"), str) and candidate["title"]:
-                candidate["title"] = capitalize_title_lead(strip_title_backticks(candidate["title"]))
+                candidate["title"] = bind_advisory_id_in_title(
+                    capitalize_title_lead(strip_title_backticks(candidate["title"])),
+                    source_texts,
+                    max_len=base_schema["properties"]["title"]["maxLength"],
+                )
+            if isinstance(candidate.get("why_it_matters"), str) and candidate["why_it_matters"]:
+                candidate["why_it_matters"] = strip_meta_impact_opener(
+                    candidate["why_it_matters"],
+                    confidence=str(candidate.get("confidence") or "reported"),
+                )
         stated = candidate.get("why_it_matters") if isinstance(candidate, dict) else None
         result = validate_analysis(candidate, source, base_schema)
         if any(
@@ -1400,6 +1514,7 @@ class Analyzer(CompletionClient):
             handle_led,
             has_tracker_summary_opener(summary),
             conflated,
+            any(has_deictic_relative_time(t) for t in (title, summary, wim) if t),
             is_generic_impact_boilerplate(summary, wim),
             bool(wim.strip()) and is_redundant_impact(summary, wim),
             not _title_names_software(title, candidate.get("products")),
@@ -1530,6 +1645,18 @@ class Analyzer(CompletionClient):
             return fb, fb
         return "", cand
 
+    @staticmethod
+    def _editorial_warnings(draft: dict) -> list[str]:
+        warnings: list[str] = []
+        if has_meta_impact_opener(str(draft.get("why_it_matters") or "")):
+            warnings.append("meta_impact_opener")
+        if any(
+            has_deictic_relative_time(str(draft.get(field) or ""))
+            for field in ("title", "summary", "why_it_matters")
+        ):
+            warnings.append("deictic_relative_time")
+        return warnings
+
     def _polish_with_stated(self, draft: dict, bounded: dict, source: dict, base_schema: dict = SCHEMA) -> tuple[dict, str]:
         """Run non-thinking copy-editor polish on `title`, `summary`, and `why_it_matters` and validate against `source`."""
         polish_payload = {
@@ -1539,6 +1666,8 @@ class Analyzer(CompletionClient):
             },
             "source": bounded,
         }
+        if warnings := self._editorial_warnings(draft):
+            polish_payload["editorial_warnings"] = warnings
         reply = self._complete_with_settings(
             self._non_thinking_llm(), POLISH_PROMPT, polish_payload, POLISH_SCHEMA, "onionflash_polish"
         )
@@ -1572,12 +1701,20 @@ class Analyzer(CompletionClient):
             and has_platform_component_conflation(merged_prose, source)
         ):
             raise AnalysisError("Polish introduced platform component conflation")
-        merged["title"] = capitalize_title_lead(strip_at_handles(merged["title"]))
+        source_texts = (_unquoted_source_text(source),)
+        merged["title"] = bind_advisory_id_in_title(
+            capitalize_title_lead(strip_at_handles(merged["title"])),
+            source_texts,
+            max_len=POLISH_SCHEMA["properties"]["title"]["maxLength"],
+        )
         if not merged["title"]:
             raise AnalysisError("Invalid model title")
         merged["summary"] = strip_at_handles(merged["summary"])
         if merged.get("why_it_matters"):
-            merged["why_it_matters"] = strip_at_handles(merged["why_it_matters"])
+            merged["why_it_matters"] = strip_meta_impact_opener(
+                strip_at_handles(merged["why_it_matters"]),
+                confidence=str(merged.get("confidence") or "reported"),
+            )
         draft_ids = {m.upper() for m in _ADVISORY_ID_RE.findall(str(draft.get("title") or ""))}
         merged_ids = {m.upper() for m in _ADVISORY_ID_RE.findall(str(merged.get("title") or ""))}
         if draft_ids - merged_ids:
@@ -1641,6 +1778,8 @@ class Analyzer(CompletionClient):
             },
             "source": bounded,
         }
+        if warnings := self._editorial_warnings(draft):
+            mi_payload["editorial_warnings"] = warnings
         reply = self._complete_with_settings(
             self._non_thinking_llm(), METADATA_IMPACT_PROMPT, mi_payload, mi_schema, "onionflash_metadata_impact"
         )
@@ -1663,10 +1802,24 @@ class Analyzer(CompletionClient):
             raise AnalysisError("Metadata/impact labels exceed this source's limits")
         strip_unreleased_tag(merged)
         _normalize_editorial_labels(merged, source, label_schema or mi_schema)
+        source_texts = (_unquoted_source_text(source),)
+        if isinstance(merged.get("title"), str) and merged["title"]:
+            merged["title"] = bind_advisory_id_in_title(
+                merged["title"],
+                source_texts,
+                max_len=base_schema["properties"]["title"]["maxLength"],
+            )
+        if not has_deictic_relative_time(str(draft.get("why_it_matters") or "")) and has_deictic_relative_time(
+            str(merged.get("why_it_matters") or "")
+        ):
+            raise AnalysisError("Metadata/impact introduced deictic relative time")
+        conf = str(merged.get("confidence") or "reported")
+        cand_wim = strip_meta_impact_opener(str(merged.get("why_it_matters") or ""), confidence=conf)
+        fb_wim = strip_meta_impact_opener(str(draft.get("why_it_matters") or ""), confidence=conf)
         products = merged.get("products") or [source.get("product", "")]
         merged["why_it_matters"], stated = self._resolve_non_redundant_impact(
-            str(merged.get("why_it_matters") or ""),
-            str(draft.get("why_it_matters") or ""),
+            cand_wim,
+            fb_wim,
             merged["summary"],
             source,
             products,
@@ -1834,7 +1987,19 @@ class Analyzer(CompletionClient):
                         with self._state_lock:
                             self.clears = int(self.clears or (result["why_it_matters"] != polish_stated.strip()))
             _normalize_non_vuln_survey_labels(result, source, schema)
+            _normalize_editorial_state(result, source, schema)
             _normalize_priority_label(result, source, schema)
+            if isinstance(result.get("title"), str) and result["title"]:
+                result["title"] = bind_advisory_id_in_title(
+                    result["title"],
+                    (_unquoted_source_text(source),),
+                    max_len=base_schema["properties"]["title"]["maxLength"],
+                )
+            if result.get("why_it_matters"):
+                result["why_it_matters"] = strip_meta_impact_opener(
+                    str(result["why_it_matters"]),
+                    confidence=str(result.get("confidence") or "reported"),
+                )
             if result.get("why_it_matters"):
                 products = result.get("products") or [source.get("product", "")]
                 resolved_wim, wim_stated = self._resolve_non_redundant_impact(

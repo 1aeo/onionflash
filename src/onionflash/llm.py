@@ -17,10 +17,10 @@ from .transport import DeadlineReached, FetchError, HttpClient, Response, is_eve
 
 _HTTP_CLIENT_CLASS = HttpClient
 from .util import (  # noqa: E402
-    DEFAULT_TOR_CORE_USERS, DIRAUTH_GITLAB_USERS, LIST_ARCHIVE_HOST, _url_host, folded_labels,
-    has_invalid_text_chars, is_dirauth_category_story, is_github_prerelease_item,
-    is_official_psa_announcement, is_official_release_announcement, is_trove_item,
-    is_unenriched_github_bare_tag, normalize_evidence, should_confirm_merged_mr,
+    CVE_RE, DEFAULT_TOR_CORE_USERS, DIRAUTH_GITLAB_USERS, LIST_ARCHIVE_HOST, TROVE_RE,
+    _url_host, folded_labels, has_invalid_text_chars, is_dirauth_category_story,
+    is_github_prerelease_item, is_official_psa_announcement, is_official_release_announcement,
+    is_trove_item, is_unenriched_github_bare_tag, normalize_evidence, should_confirm_merged_mr,
     should_confirm_official_feed, strict_json,
 )
 
@@ -416,9 +416,9 @@ _COMMIT_SHA_ALLOWED_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _TRACKER_PRODUCT_RE = (
-    r"(?:tor(?:[- ]browser|[- ]project|[- ]spec(?:ification)?)?|arti|tails|snowflake|"
-    r"webtunnel|lyrebird|orbot|oniux|torspec|obfs4(?:proxy)?|meek|conjure|"
-    r"ooni(?:probe)?|onionoo|stem|nyx|shadow|upstream|gitlab|github)"
+    r"(?:c[- ]?tor|tor(?:[- ]browser|[- ]project|[- ]spec(?:ification)?|-[a-z0-9-]+)?|"
+    r"arti(?:-[a-z0-9-]+)?|tails|snowflake|webtunnel|lyrebird|orbot|oniux|torspec|"
+    r"obfs4(?:proxy)?|meek|conjure|ooni(?:probe)?|onionoo|stem|nyx|shadow|upstream|gitlab|github)"
 )
 _TRACKER_OPENER_RE = re.compile(
     r"^(?:"
@@ -451,11 +451,14 @@ _TRACKER_SUMMARY_OPENER_RE = re.compile(
     r"(?:by|from|dated|reports?|says?|states?|notes?|describes?|requests?|proposes?|flags?|warns?|highlights?|"
     r"details?|discusses?|asks?|suggests?|raises?|identifies?|opens?|tracks?|alleges?|claims?|announces?|"
     r"investigates?|addresses?|outlines?|explains?|summarizes?|covers?|documents?)\b"
-    rf"|(?:a|an|the|this)\s+(?:open|opened|closed|resolved)\s+(?:{_TRACKER_PRODUCT_RE}\s+)?"
+    rf"|(?:(?:a|an|the|this)\s+)?(?:(?:open|opened|closed|resolved|merged|new)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?"
+    r"(?:gitlab\s+|github\s+)?(?:merge\s+request|mr|pull\s+request|pr|ticket)(?:\s+#?\d+)?\s+"
+    r"(?:in|on|for|about|regarding|concerning)\b"
+    rf"|(?:a|an|the|this)\s+(?:open|opened|closed|resolved)\s+(?:(?:[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+)?)\s+)?"
     r"(?:gitlab\s+|github\s+)?(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
     rf"|(?:a|an|the|this)\s+merged\s+{_TRACKER_PRODUCT_RE}\s+(?:gitlab\s+|github\s+)?(?:change|commit|patch)\b"
     rf"|(?:a|an|the|this)\s+merged\s+(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab\s+|github\s+)?(?:merge\s+request|mr|pull\s+request|pr)\b"
-    rf"|(?:(?:a|an|the|this)\s+)?(?:(?:open|opened|closed|resolved|merged|new)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?(?:gitlab|github)\s+(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
+    rf"|(?:(?:a|an|the|this)\s+)?(?:(?:open|opened|closed|resolved|merged|new)\s+)?(?:(?:[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+)?)\s+)?(?:gitlab|github)\s+(?:issue|ticket|merge\s+request|mr|pull\s+request|pr)\b"
     rf"|(?:(?:a|an|the|this)\s+)?(?:{_TRACKER_PRODUCT_RE}\s+)?feed\s+item\s+"
     r"(?:lists?|shows?|records?|notes?|reports?|announces?|mentions?|links?|describes?)\b"
     r"|(?:the|this)\s+(?:upstream\s+|linked\s+)?post\s+"
@@ -498,6 +501,106 @@ def has_tracker_summary_opener(summary: str) -> bool:
     return bool(stripped) and (
         bool(_TRACKER_SUMMARY_OPENER_RE.match(stripped)) or bool(_TRACKER_OPENER_RE.match(stripped))
     )
+
+
+_META_IMPACT_OPENER_RE = re.compile(
+    r"^the\s+"
+    r"(?:"
+    r"(?P<rn>release\s+notes)\s+(?P<rn_verb>say|state|note|explain|ensure)"
+    r"|(?P<noun>announcement|release|advisory|post|thread|proposal|issue|report|patch|"
+    r"merged\s+fix|merged\s+change|merge\s+request)\s+"
+    r"(?P<verb>says|states|notes|explains|ensures)"
+    r")"
+    r"(?:\s+that)?\s+(?P<rest>.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_REPORTED_IMPACT_HEDGE_RE = re.compile(
+    r"\b(?:may|might|could|can(?!['’]t\b)|reported(?:ly)?|plausibly|possibly|potentially|suspected|alleged(?:ly)?|if|when|unless)\b",
+    re.IGNORECASE,
+)
+_GENERIC_TROVE_RE = re.compile(r"\b(?:TROVE|Trove)\b(?!-\d)")
+_GENERIC_CVE_RE = re.compile(r"\b(?:CVE|Cve)\b(?!-\d)")
+_QUOTED_SPAN_RE = re.compile(
+    r"`+[^`\n]*?`+"
+    r'|"[^"\n]*"'
+    r"|“[^”\n]*”"
+    r"|(?:^|(?<=[\s(\[]))'[^'\n]*'(?=$|[\s.,;:!?)\]])"
+    r"|‘[^’\n]*’"
+)
+_DEICTIC_RELATIVE_TIME_RE = re.compile(
+    r"(?:"
+    r"\b(?:yesterday|tomorrow)(?:'s|’s)?\b"
+    r"|\btoday(?:'s|’s)\b"
+    r"|\bthis\s+(?:week|month)(?:'s|’s)?\b"
+    r"|\b(?P<rel_wk>last|next)\s+week(?:'s|’s)?\b"
+    r")",
+    re.IGNORECASE,
+)
+_THE_PREFIX_RE = re.compile(r"\bthe\s+$", re.IGNORECASE)
+_OF_SUFFIX_RE = re.compile(r"^\s+of\b", re.IGNORECASE)
+
+
+def has_meta_impact_opener(text: str) -> bool:
+    """Return whether `text` opens with a meta wrapper such as 'The announcement says...'."""
+    if not isinstance(text, str):
+        return False
+    return bool(_META_IMPACT_OPENER_RE.match(text.strip()))
+
+
+def strip_meta_impact_opener(text: str, *, confidence: str = "confirmed") -> str:
+    """Deterministically unwrap meta-framed `why_it_matters` openers when confidence/hedging allow."""
+    if not isinstance(text, str):
+        return text
+    stripped = text.strip()
+    match = _META_IMPACT_OPENER_RE.match(stripped)
+    if match is None:
+        return text
+    rest = match.group("rest").strip()
+    if not rest:
+        return text
+    if confidence != "confirmed" and not _REPORTED_IMPACT_HEDGE_RE.search(rest):
+        return text
+    candidate = capitalize_title_lead(rest)
+    if not is_complete_sentence(candidate):
+        return text
+    return candidate
+
+
+def bind_advisory_id_in_title(title: str, source_texts: Iterable[str], *, max_len: int = 110) -> str:
+    """Bind a unique canonical `TROVE-YYYY-NNN` or `CVE-YYYY-NNNN` ID into a generic `TROVE`/`CVE` headline."""
+    if not isinstance(title, str) or not title.strip():
+        return title
+    texts = [t for t in source_texts if isinstance(t, str) and t]
+    if not texts:
+        return title
+    joined = "\n".join(texts)
+    troves = list(dict.fromkeys(m.upper() for m in TROVE_RE.findall(joined)))
+    cves = list(dict.fromkeys(m.upper() for m in CVE_RE.findall(joined)))
+    out = title
+    if len(troves) == 1 and not TROVE_RE.search(out) and _GENERIC_TROVE_RE.search(out):
+        candidate = _GENERIC_TROVE_RE.sub(troves[0], out, count=1)
+        if len(candidate) <= max_len:
+            out = candidate
+    if len(cves) == 1 and not CVE_RE.search(out) and _GENERIC_CVE_RE.search(out):
+        candidate = _GENERIC_CVE_RE.sub(cves[0], out, count=1)
+        if len(candidate) <= max_len:
+            out = candidate
+    return out
+
+
+def has_deictic_relative_time(text: str) -> bool:
+    """Return whether `text` contains unanchored deictic relative-time phrasing outside quotes."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    unquoted = _QUOTED_SPAN_RE.sub(" ", text)
+    for match in _DEICTIC_RELATIVE_TIME_RE.finditer(unquoted):
+        if match.group("rel_wk") is not None:
+            before = unquoted[max(0, match.start() - 8) : match.start()]
+            after = unquoted[match.end() : match.end() + 8]
+            if _THE_PREFIX_RE.search(before) and _OF_SUFFIX_RE.match(after):
+                continue
+        return True
+    return False
 
 
 _CODE_FILE_EXTENSIONS = frozenset({
