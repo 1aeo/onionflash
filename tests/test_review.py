@@ -421,7 +421,11 @@ def test_prompts_coverage_isolation_repairs_and_transport_settings(monkeypatch):
         _reviewer(monkeypatch, Response(200, json.dumps(dup_raw).encode(), {}, "https://llm.example/v1")).review(_candidate(), _packet())
     assert not cdup.value.retryable
     with pytest.raises(AnalysisError, match="truncated") as ctr:
-        _reviewer(monkeypatch, completion(verdict(), finish_reason="length")).review(_candidate(), _packet())
+        _reviewer(
+            monkeypatch,
+            completion(verdict(), finish_reason="length"),
+            completion(verdict(), finish_reason="length"),
+        ).review(_candidate(), _packet())
     assert not ctr.value.retryable
 
     fb_cfg = _cfg_llm()
@@ -820,7 +824,7 @@ def _specialist_verdict(action="approve", **kwargs):
 
 def test_reviewer_specialist_prompts_validation_and_policy_hash(monkeypatch):
     """Specialist lenses inject domain guidance, preserve default None, and affect policy_hash."""
-    assert review.REVIEW_VERSION == "onionflash-review-25"
+    assert review.REVIEW_VERSION == "onionflash-review-26"
     assert review.SPECIALISTS == (
         "grounding_status",
         "attribution_scope_advice",
@@ -1792,13 +1796,13 @@ def test_validate_review_deduplicates_valid_source_refs_and_rejects_invalid_or_o
 
 def test_review_llm_thinking_budget_and_multisource_developing_prompts():
     """Raise reviewer output/response caps when `enable_thinking=True` and keep multi-source status prompt rules."""
-    assert review.OUTPUT_TOKENS == 2200
+    assert review.OUTPUT_TOKENS == 2800
     assert review.THINKING_OUTPUT_TOKENS == 8192
     assert review.THINKING_RESPONSE_BYTES == 131072
 
     base_cfg = _cfg_llm()
     non_thinking = review._llm(base_cfg)
-    assert non_thinking["max_output_tokens"] == 2200
+    assert non_thinking["max_output_tokens"] == 2800
     assert non_thinking["max_response_bytes"] == base_cfg["llm"]["max_response_bytes"]
 
     thinking_cfg = copy.deepcopy(base_cfg)
@@ -1878,7 +1882,7 @@ def test_final_holds_and_prompts_allow_confirmed_on_official_psa_and_clamp_other
 
 def test_review_priority_calibration_guidance_and_version():
     """Verify bumped REVIEW_VERSION and aligned priority calibration guidance across review prompts."""
-    assert review.REVIEW_VERSION == "onionflash-review-25"
+    assert review.REVIEW_VERSION == "onionflash-review-26"
     sys_norm = " ".join(review.SYSTEM_PROMPT.split())
     ground_norm = " ".join(review.SPECIALIST_PROMPTS["grounding_status"].split())
     novelty_norm = " ".join(review.SPECIALIST_PROMPTS["novelty_news"].split())
