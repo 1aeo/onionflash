@@ -982,6 +982,7 @@ def run(config: dict, store: Store) -> dict:
                     min(REFRESH_RESERVE_MAX_SECONDS, max(0.0, budget * REFRESH_RESERVE_FRACTION))
                     if (
                         refresh_enabled
+                        and endpoint_failures < 2
                         and budget >= REFRESH_RESERVE_MIN_BUDGET_SECONDS
                         and store.refresh_candidates(limit=1, policy_hash=refresh_policy_hash)
                     )

@@ -1193,29 +1193,30 @@ class Store:
             and row["story_id"] is None
             and row["status"] in {"skipped", "ignored"}
         ):
+            escalated = has_material_requeue_escalation(
+                old,
+                item,
+                check_requested=check_requested,
+                dirauth_users=effective_users,
+                tor_core_users=effective_tor_core,
+            )
             suppress_requeue = False
-            if is_housekeeping_item(item) is not None:
-                suppress_requeue = True
-            else:
-                latest_decision = self.db.execute(
-                    "SELECT code, decided_at FROM decision_log WHERE item_id=? ORDER BY id DESC LIMIT 1",
-                    (item_id,),
-                ).fetchone()
-                latest_code = latest_decision["code"] if latest_decision is not None else None
-                if (
-                    isinstance(latest_code, str)
-                    and latest_code in SKIPPED_COOLDOWN_CODES
-                    and self.db.execute("SELECT 1 FROM stories WHERE cluster_key=?", (cluster,)).fetchone() is None
-                    and is_within_skipped_cooldown(latest_decision["decided_at"], row["last_seen"], observed)
-                    and not has_material_requeue_escalation(
-                        old,
-                        item,
-                        check_requested=check_requested,
-                        dirauth_users=effective_users,
-                        tor_core_users=effective_tor_core,
-                    )
-                ):
+            if not escalated:
+                if is_housekeeping_item(item) is not None:
                     suppress_requeue = True
+                else:
+                    latest_decision = self.db.execute(
+                        "SELECT code, decided_at FROM decision_log WHERE item_id=? ORDER BY id DESC LIMIT 1",
+                        (item_id,),
+                    ).fetchone()
+                    latest_code = latest_decision["code"] if latest_decision is not None else None
+                    if (
+                        isinstance(latest_code, str)
+                        and latest_code in SKIPPED_COOLDOWN_CODES
+                        and self.db.execute("SELECT 1 FROM stories WHERE cluster_key=?", (cluster,)).fetchone() is None
+                        and is_within_skipped_cooldown(latest_decision["decided_at"], row["last_seen"], observed)
+                    ):
+                        suppress_requeue = True
             if suppress_requeue:
                 try:
                     with self.db:

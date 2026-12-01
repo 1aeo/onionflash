@@ -246,6 +246,11 @@ def test_w11_skipped_requeue_cooldown_housekeeping_and_escalations(tmp_path):
         assert store.ingest({**delayed, "content": "Minor tweak 1d after skip.", "updated_at": day11}, day11) is False
         assert item_row(store, delayed["id"])["status"] == "ignored"
 
+        # 5) Housekeeping item that gains a material escalation (author/severity/check_requested) re-queues immediately.
+        hk_escalated = {**hk_upd, "author": "nickm", "labels": ["severity::high"], "updated_at": day11}
+        assert store.ingest(hk_escalated, day11) is True
+        assert item_row(store, hk["id"])["status"] == "pending"
+
 
 def test_w11_excludes_dead_non_story_items_from_comment_polling(tmp_path):
     """Stop polling standalone skipped/ignored/rejected items while keeping pending, story-linked, and story-cited items active."""
@@ -530,3 +535,129 @@ def test_w11_reconcile_story_states_private_fixes_and_merged_without_mr(tmp_path
         assert by_id[s_merged_patched["id"]] == "fixed"
         assert by_id[s_merged_with_mr["id"]] == "merged"
         assert by_id[s_merged_with_bang_ref["id"]] == "merged"
+
+
+def test_w11_candidates_pagination_does_not_starve_cited_items(tmp_path):
+    """Page through suppressed standalone dead items so eligible story-cited items later in the queue still poll."""
+    src = gitlab_source()
+    cfg = make_config(tmp_path, sources=[src], comments={"enabled": True})
+    key = comments._source_key(src)
+    overflow = max(comments.MAX_ISSUES_PER_SOURCE * 4, 100) + 5
+    with Store(cfg["storage"]["database"]) as store:
+        u_story = f"{TOR_WORK_ITEM_URL}898"
+        u_cited = f"{TOR_WORK_ITEM_URL}899"
+        it_story = _item(source_id=src["id"], url=u_story, title="Base story", content="Story body.", published_at=DATE, updated_at=DATE)
+        it_cited = _item(source_id=src["id"], url=u_cited, title="Cited standalone", content="Cited body.", published_at=DATE, updated_at=DATE)
+        store.ingest(it_cited, DATE)
+        story_row = seed_story(
+            store,
+            it_story,
+            analysis(title="Base story", summary="Story body.", evidence=["Story body."]),
+            key="page-story",
+            at=DATE,
+        )
+        story_row["sources"].append({"id": it_cited["id"], "url": u_cited, "title": it_cited["title"], "published_at": DATE})
+        with store.db:
+            store.db.execute("UPDATE stories SET payload=? WHERE id=?", (json.dumps(story_row), story_row["id"]))
+            store.db.execute("UPDATE items SET status='ignored' WHERE id=?", (it_cited["id"],))
+            decisions.record(store.db, it_cited["id"], "skipped.review.new_information", DATE)
+            later_req = after(60, DATE)
+            store.db.execute("INSERT INTO comment_cache VALUES(?,?,?,?,0,NULL)", (it_cited["id"], key, later_req, later_req))
+
+        for idx in range(overflow):
+            hk = _item(
+                source_id=src["id"],
+                url=f"{TOR_WORK_ITEM_URL}{9000 + idx}",
+                title="Arti December release checklist",
+                content=f"Checklist step {idx}.",
+                published_at=DATE,
+                updated_at=DATE,
+            )
+            store.ingest(hk, DATE)
+            with store.db:
+                store.db.execute("UPDATE items SET status='ignored' WHERE id=?", (hk["id"],))
+                decisions.record(store.db, hk["id"], "skipped.gate.housekeeping", DATE)
+                store.db.execute("INSERT INTO comment_cache VALUES(?,?,?,?,0,NULL)", (hk["id"], key, DATE, DATE))
+
+        cands = comments._candidates(store, src, after(120, DATE), key)
+        assert any(c["id"] == it_cited["id"] for c in cands)
+
+
+def test_w11_refresh_reserve_skipped_when_breaker_open(tmp_path, monkeypatch):
+    """Do not withhold a refresh time slice from pending_rows once endpoint_failures has tripped the breaker."""
+    cfg = make_config(tmp_path)
+    cfg["sources"] = [{
+        "id": "consensus",
+        "kind": "mailman_hyperkitty",
+        "url": "https://lists.torproject.org/mailman3/hyperkitty/list/tor-consensus-health@lists.torproject.org/feed/",
+        "authority": "official",
+        "enabled": True,
+        "alert_format": "consensus",
+    }]
+    cfg["collection"]["run_budget_seconds"] = 200
+    cfg["collection"]["analysis_reserve_fraction"] = 0.5
+    cfg["llm"]["base_url"] = "https://llm.example/v1"
+
+    with Store(cfg["storage"]["database"]) as store:
+        s1 = seed_story(
+            store,
+            _item(url="https://example.org/breaker-story", title="Consensus issue", content="Initial body."),
+            analysis(title="Consensus issue", summary="Initial body.", evidence=["Initial body."]),
+            key="br-init",
+            at=DATE,
+        )
+        for idx in range(1, 4):
+            ts = after(idx * 3600, DATE)
+            upd = _item(
+                url=f"https://example.org/breaker-story/{idx}",
+                title=f"Update {idx}",
+                content=f"Update {idx} body.",
+                published_at=ts,
+                updated_at=ts,
+            )
+            r = pending(store, upd, at=ts, ready=ts, target=s1["id"])
+            finish_reviewed(store, r, update_analysis(update=f"Update {idx}.", evidence=[upd["content"]]), cache_key(r, cfg["llm"]), ts)
+
+        for idx in (1, 2):
+            store.ingest(_item(url=f"https://example.org/br-pend-{idx}", title=f"Pending {idx}", content=f"Body {idx}."), LATER)
+
+        clock_val = [100.0]
+        monkeypatch.setattr(cli.time, "monotonic", lambda: clock_val[0])
+        monkeypatch.setattr(cli, "now_iso", lambda: LATER)
+        monkeypatch.setattr(cli, "build", lambda *_a: {})
+        monkeypatch.setattr(cli, "collect_source", lambda *_a, **_kw: {"items": [], "skipped": 0})
+        monkeypatch.setattr(
+            cli.doctor,
+            "evaluate",
+            lambda *_a, **_kw: {
+                "incidents_open": 0, "stories_written": 0, "updates_written": 0,
+                "held": 0, "dry_run": True, "endpoint_failures": 2,
+            },
+        )
+
+        def _wrap_client(factory, deadline=None):
+            client = factory()
+            client.deadline = deadline
+            return contextlib.nullcontext(client)
+
+        monkeypatch.setattr(cli, "Analyzer", lambda _cfg, deadline=None: _wrap_client(Writer, deadline))
+        monkeypatch.setattr(cli, "Reviewer", lambda _cfg, deadline=None: _wrap_client(Reviewer, deadline))
+
+        processed_items = []
+        item_deadlines = []
+
+        def _fake_process(_cfg, _store, row, analyzer_obj, reviewer_obj, *_a, **_kw):
+            processed_items.append(row["id"])
+            item_deadlines.append((analyzer_obj.deadline, reviewer_obj.deadline))
+            clock_val[0] = 265.0
+            return {"status": "published", "cache_hit": False}
+
+        refresh_calls = []
+        monkeypatch.setattr(cli, "process_item", _fake_process)
+        monkeypatch.setattr(refresh, "refresh_due_stories", lambda *_a, **_kw: refresh_calls.append(True))
+
+        report = cli.run(cfg, store)
+        assert len(processed_items) == 2
+        assert item_deadlines == [(300.0, 300.0), (300.0, 300.0)]
+        assert report["budget_reached"] is False
+        assert refresh_calls == []
