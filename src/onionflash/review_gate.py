@@ -1809,6 +1809,15 @@ _LOW_SIGNAL_TORSPEC_BODY_RE = re.compile(
     r"\b(?:clarification\w*|clarity\s+issues?|address(?:es|ing)?\s+questions?|reorganiz\w*|editorial|non[- ]normative|typo\w*)\b",
     re.I,
 )
+_LOW_SIGNAL_TORSPEC_RFC2119_RE = re.compile(
+    r"\b(?:MUST(?:\s+NOT)?|SHALL(?:\s+NOT)?|REQUIRED|SHOULD\s+NOT|NOT\s+RECOMMENDED)\b"
+)
+_UPDATE_POLARITY_RE = re.compile(
+    r"\b(?:not|no|never|neither|nor|cannot|can['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|"
+    r"doesn['’]?t|don['’]?t|didn['’]?t|won['’]?t|unaffected|dispute[ds]?|incorrect|false|"
+    r"revert(?:ed|s|ing)?|reopen(?:ed|s|ing)?|broken|regression|vulnerable)\b",
+    re.I,
+)
 _LATEST_COMMENT_PREFIX_RE = re.compile(r"^the\s+latest\s+comment\s+says\s*:\s*", re.I)
 _UPDATE_SYNONYMS = {
     "assessing": "evaluating",
@@ -1829,7 +1838,12 @@ _UPDATE_STOPWORDS = frozenset({
 
 def _parse_point_version(raw: str, product: str) -> tuple[int, ...] | None:
     cleaned = raw.lstrip("vV")
-    parts = [int(p) for p in cleaned.split(".")]
+    if not cleaned:
+        return None
+    raw_parts = cleaned.split(".")
+    if any(not p.isdigit() for p in raw_parts):
+        return None
+    parts = [int(p) for p in raw_parts]
     if product == "tor" and len(parts) == 3 and parts[0] in (3, 4):
         parts = [0, *parts]
     return tuple(parts) if len(parts) >= 3 else None
@@ -1949,7 +1963,7 @@ def low_signal_mr_or_spec_skip(item: dict) -> tuple[str, str] | None:
         if is_chutney_reactor or is_wip_arti_relay:
             return "skipped.gate.housekeeping", "Routine incremental internal arti-relay or test-only plumbing MR"
     is_torspec = item.get("product") == "torspec" or "/tpo/core/torspec/" in url_low
-    if is_torspec and not _LOW_SIGNAL_TORSPEC_NORM_RE.search(full_text):
+    if is_torspec and not _LOW_SIGNAL_TORSPEC_NORM_RE.search(full_text) and not _LOW_SIGNAL_TORSPEC_RFC2119_RE.search(full_text):
         if _LOW_SIGNAL_TORSPEC_TITLE_RE.search(title.strip()) and _LOW_SIGNAL_TORSPEC_BODY_RE.search(body):
             return "skipped.gate.housekeeping", "Non-normative torspec editorial or specification clarification MR"
     return None
@@ -1984,6 +1998,9 @@ def repeats_covered_update(
     elif kind == "gitlab_issue" and item.get("upstream_state") == "closed":
         if prior_state not in {"fixed", "resolved", "merged", "released"}:
             return None
+    elif kind == "gitlab_issue" and item.get("upstream_state") == "opened":
+        if prior_state in {"fixed", "resolved", "merged", "released"}:
+            return None
 
     prior_text = _story_text(prior_story)
     prior_low = prior_text.casefold()
@@ -1991,6 +2008,7 @@ def repeats_covered_update(
     prior_vers = {m.casefold() for m in _VERSION_TOKEN.findall(prior_text)}
     prior_props = {m.casefold() for m in _PROPOSAL_TOKEN.findall(prior_text)}
     prior_nums = set(re.findall(r"\b\d+(?:\.\d+)?%?\b", prior_low))
+    prior_polarity = {m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(prior_text)}
     prior_refs = _story_gitlab_refs(prior_story)
 
     raw_body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
@@ -2005,6 +2023,8 @@ def repeats_covered_update(
             cand_upd = last_upd["text"].strip()
 
     probe_text = "\n".join([*all_parts, cand_upd])
+    if ({m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(probe_text)} - prior_polarity):
+        return None
     if ({m.casefold() for m in _VERSION_TOKEN.findall(probe_text)} - prior_vers):
         return None
     if ({m.casefold() for m in _PROPOSAL_TOKEN.findall(probe_text)} - prior_props):
@@ -2882,13 +2902,14 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
 
     running = base_offset
     wave_reqs: list[int] = []
-    for used in s_used_list:
+    for idx, used in enumerate(s_used_list):
         running += used
-        wave_reqs.append(max(1, min(requests.state["reserved"], running)))
+        wave_reqs.append(spec_req_overrides.get(idx, max(1, min(requests.state["reserved"], running))))
+    ordered_inconsistent = sorted(inconsistent, key=lambda pair: (wave_reqs[pair[0]], pair[0]))
     can_reask = requests.state["reserved"] < requests.max_requests
-    trigger_pos = inconsistent[-1][0]
+    trigger_pos = ordered_inconsistent[-1][0]
     proposals = record.setdefault("untrusted_proposals", [])
-    for idx, _exc in inconsistent:
+    for idx, _exc in ordered_inconsistent:
         req_num = wave_reqs[idx]
         requests.state["inconsistent_requests"].append(req_num)
         proposals.append({
@@ -2916,7 +2937,7 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
         "response": None,
         "transport_failed": False,
     }
-    failed_set = {idx for idx, _ in inconsistent}
+    failed_set = {idx for idx, _ in ordered_inconsistent}
     completed = [
         {
             "specialist": review.SPECIALISTS[idx],
@@ -2926,7 +2947,7 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
         for idx in range(len(review.SPECIALISTS))
         if idx not in failed_set
     ]
-    pending_specs = [review.SPECIALISTS[idx] for idx, _ in inconsistent]
+    pending_specs = [review.SPECIALISTS[idx] for idx, _ in ordered_inconsistent]
     record["pending_specialist_wave"] = {
         "trigger": trigger_req,
         "candidate_hash": cand_hash,

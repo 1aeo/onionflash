@@ -1402,7 +1402,7 @@ _NEGATED_COMPROMISE_RE = re.compile(
     r"(?:\b(?:does\s+not|do\s+not|did\s+not|cannot|can\s+not|not|no|never|neither|nor|without)\b"
     r"[^.!?\n]{0,55}(?:\b(?:establish|prove|confirm|mean|indicate|show|suggest|evidence\s+of)\b[^.!?\n]{0,40})?"
     r"\b(?:malicious\s+control|compromis\w*|hack\w*|breach\w*)"
-    r"|\bmisconfiguration\b[^.!?\n]{0,50}\b(?:not|rather\s+than)\b[^.!?\n]{0,30}\b(?:compromis\w*|hack\w*|breach\w*))",
+    r"|\b(?:rather\s+than|instead\s+of|not\s+evidence\s+of)\b[^.!?\n]{0,30}\b(?:malicious\s+control|compromis\w*|hack\w*|breach\w*))",
     re.IGNORECASE,
 )
 _COMPROMISE = re.compile(r"compromis|hack|breach")
@@ -1412,15 +1412,29 @@ _UNGROUNDED_RELEASED_EXCUSE_RE = re.compile(
     r"\b(?:not|never|yet|unreleased|will\s+be|would\s+be|may\s+be|could\s+be|might\s+be|should\s+be|"
     r"to\s+be|until|before|once|when|if)\b(?:\s+(?:been|be|yet|officially|publicly|formally)){0,3}\s*$"
 )
+_SCALE_ENTITY_NOUNS = (
+    r"relays?|exits?|guards?|bridges?|clients?|users?|operators?|nodes?|"
+    r"servers?|hosts?|connections?|circuits?|instances?|authorities"
+)
+_SCALE_PLURAL_NOUNS = (
+    r"relays|exits|guards|bridges|clients|users|operators|nodes|"
+    r"servers|hosts|connections|circuits|instances|authorities"
+)
 _INVENTED_SCALE_WORD_RE = re.compile(
-    r"\b(?P<scale>(?:several\s+(?:hundred|thousand)|tens\s+of\s+thousands|hundreds\s+of\s+thousands|"
-    r"hundreds|thousands|millions|dozens))\s+(?:of\s+)?(?:[a-z]+\s+){0,2}?"
-    r"(?P<noun>relays?|exits?|guards?|bridges?|clients?|users?|operators?|nodes?|servers?|hosts?|"
-    r"connections?|circuits?|instances?|authorities)\b",
+    rf"\b(?P<scale>(?:several\s+(?:hundred|thousand)|tens\s+of\s+thousands|hundreds\s+of\s+thousands|"
+    rf"hundreds|thousands|millions|dozens))\s+(?:of\s+)?(?:[a-z]+\s+){{0,2}}?(?P<noun>{_SCALE_ENTITY_NOUNS})\b",
     re.IGNORECASE,
 )
 _INVENTED_LARGE_NUM_RE = re.compile(
-    r"\b(?P<num>\d{3,})\s+(?P<noun>relays?|exits?|guards?|bridges?|clients?|operators?|nodes?|servers?|hosts?|instances?)\b",
+    rf"\b(?P<num>\d{{1,3}}(?:,\d{{3}})+|\d{{3,}})\s+(?:(?:affected|active|honest|distinct|tor)\s+)?(?P<noun>{_SCALE_PLURAL_NOUNS})\b",
+    re.IGNORECASE,
+)
+_SCALE_ID_PREFIX_RE = re.compile(
+    r"(?:proposal|trove|cve|issue|ticket|mr|pr|rfc|port|version|v)\s*[-#:]?\s*$|[#.\-]\s*$",
+    re.IGNORECASE,
+)
+_PROOF_ENTITY_NUM_RE = re.compile(
+    rf"\b(?P<num>\d+)\s+(?:[a-z]+\s+){{0,2}}?(?P<noun>{_SCALE_ENTITY_NOUNS})\b",
     re.IGNORECASE,
 )
 _BROWSER_DELIVERY_RE = re.compile(
@@ -1555,26 +1569,29 @@ def _has_ungrounded_merged_release_claim(texts: tuple[str, ...], all_proof: str)
 
 def _has_invented_scale_count(texts: tuple[str, ...], all_proof: str) -> bool:
     """Return whether candidate text asserts large entity counts absent from packet passages."""
-    proof_nums = {int(tok) for tok in re.findall(r"\b\d{2,}\b", all_proof)}
+    norm_proof = re.sub(r"(?<=\d),(?=\d{3}\b)", "", all_proof)
+    proof_entity_nums = {int(m.group("num")) for m in _PROOF_ENTITY_NUM_RE.finditer(norm_proof)}
     for raw in texts:
         text = _plain(raw)
         for match in _INVENTED_SCALE_WORD_RE.finditer(text):
             scale = match.group("scale").lower()
             if "million" in scale:
-                if "million" not in all_proof and not any(n >= 1_000_000 for n in proof_nums):
+                if "million" not in norm_proof and not any(n >= 1_000_000 for n in proof_entity_nums):
                     return True
             elif "thousand" in scale:
-                if "thousand" not in all_proof and not any(n >= 1000 for n in proof_nums):
+                if "thousand" not in norm_proof and not any(n >= 1000 for n in proof_entity_nums):
                     return True
             elif "hundred" in scale:
-                if "hundred" not in all_proof and not any(n >= 200 for n in proof_nums):
+                if "hundred" not in norm_proof and not any(n >= 200 for n in proof_entity_nums):
                     return True
             elif "dozen" in scale:
-                if "dozen" not in all_proof and not any(n >= 24 for n in proof_nums):
+                if "dozen" not in norm_proof and not any(n >= 24 for n in proof_entity_nums):
                     return True
         for match in _INVENTED_LARGE_NUM_RE.finditer(text):
-            num_str = match.group("num")
-            if int(num_str) >= 100 and num_str not in all_proof:
+            if _SCALE_ID_PREFIX_RE.search(text[max(0, match.start() - 24) : match.start()]):
+                continue
+            num_val = int(match.group("num").replace(",", ""))
+            if num_val >= 100 and num_val not in proof_entity_nums:
                 return True
     return False
 
@@ -1669,8 +1686,9 @@ def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> 
             for t in texts
         )
     )
+    cleaned_lead = _NEGATED_COMPROMISE_RE.sub(" ", lead)
     compromise_headline = bool(
-        (has_compromise_doubt and _COMPROMISE.search(lead) and not _QUALIFIED.search(lead))
+        (has_compromise_doubt and _COMPROMISE.search(cleaned_lead) and not _QUALIFIED.search(cleaned_lead))
         or unhedged_badexit_compromise
     )
     is_alert = candidate.get("origin") == "network-health"

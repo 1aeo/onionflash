@@ -102,10 +102,10 @@ class _BudgetPoolReviewer:
                 on_request(1)
             if concise_retry and self.on_concise is not None:
                 step = self.on_concise.pop(0)
-            elif verification and not concise_retry:
-                step = self.verify_seq.pop(0) if self.verify_seq else "approve"
             elif (verification, specialist) in self.initial_map and not concise_retry:
                 step = self.initial_map[(verification, specialist)].pop(0)
+            elif verification and not concise_retry:
+                step = self.verify_seq.pop(0) if self.verify_seq else "approve"
             elif specialist in self.initial_map and not concise_retry:
                 step = self.initial_map[specialist].pop(0)
             else:
@@ -257,17 +257,29 @@ def test_parallel_specialist_truncation_recovers_and_preserves_evidence(llm_cont
     cfg, store = llm_context
     row = pending(store, item(url="https://example.org/trunc-spec", title="Tor authority update"))
     main_rev = _BudgetPoolReviewer(on_concise=["approve", "approve"])
+    recorded_calls = []
+
+    class _RecordingReviewer(_BudgetPoolReviewer):
+        def review(self, *args, **kwargs):
+            out_val = None
+            try:
+                out_val = super().review(*args, **kwargs)
+                return out_val
+            finally:
+                recorded_calls.append(self.calls[-1])
 
     def _factory():
-        return _BudgetPoolReviewer(
+        return _RecordingReviewer(
             initial_map={
-                (False, "grounding_status"): [AnalysisError("spec trunc", code="review.truncated")],
-                (False, "attribution_scope_advice"): ["approve"],
-                (False, "novelty_news"): ["approve"],
-                (True, "grounding_status"): [AnalysisError("verify spec trunc", code="review.truncated")],
-                (True, "attribution_scope_advice"): ["approve"],
-                (True, "novelty_news"): ["approve"],
-            }
+                (False, None): [AnalysisError("init trunc", code="review.truncated")],
+                (True, "grounding_status"): [
+                    AnalysisError("speculative spec trunc", code="review.truncated"),
+                    AnalysisError("verify spec trunc", code="review.truncated"),
+                ],
+                (True, "attribution_scope_advice"): ["approve", "approve"],
+                (True, "novelty_news"): ["approve", "approve"],
+            },
+            on_concise=["approve"],
         )
 
     out = run_gate(
@@ -282,7 +294,11 @@ def test_parallel_specialist_truncation_recovers_and_preserves_evidence(llm_cont
     audit = saved_audit(store)
     assert audit["specialists"] == len(review.SPECIALISTS)
     assert len(audit["reviews"]) == 2
+    assert audit["request_budget"]["reserved"] == 9
     assert audit["request_budget"]["reserved"] <= review_gate.MAX_SPECIALIST_REVIEW_REQUESTS
+    concise_calls = [c for c in recorded_calls if c[3] is True]
+    assert any(c[1] is False and c[2] is None for c in concise_calls)
+    assert any(c[1] is True and c[2] == "grounding_status" for c in concise_calls)
 
 
 def test_concise_retry_fails_closed_when_budget_exhausted(llm_context):
@@ -564,3 +580,143 @@ def test_specialist_prompts_calibrate_subjective_distinctions():
     assert "measurement" in novelty.lower()
     assert "further releases" in novelty
     assert "re: building with an older compiler" in novelty.lower()
+
+
+# ---------------------------------------------------------------------------
+# Edge-case and review-feedback regressions
+# ---------------------------------------------------------------------------
+
+
+def test_prerelease_cluster_key_does_not_raise_or_supersede():
+    _, witem = CASES["stale-0-4-9-14-cross-cancellation-issue-edit"]
+    cov_alpha = {
+        "recent": [{
+            "cluster_key": "release:tor:0.4.9.1-alpha",
+            "products": ["tor"],
+            "state": "released",
+            "category": "release",
+            "title": "Tor alpha prerelease",
+        }]
+    }
+    assert review_gate._parse_point_version("0.4.9.1-alpha", "tor") is None
+    assert review_gate.stale_release_issue_skip(None, witem, coverage=cov_alpha) is None
+
+
+def test_low_signal_spec_skip_preserves_rfc2119_normative_clarifications():
+    normative_spec = item(
+        kind="gitlab_mr",
+        product="torspec",
+        url="https://gitlab.torproject.org/tpo/core/torspec/-/merge_requests/510",
+        title="Clarify relay handshake requirements",
+        content="Clarification: clients MUST reject handshake messages with unknown extensions.",
+        labels=[],
+        upstream_state="merged",
+    )
+    assert review_gate.low_signal_mr_or_spec_skip(normative_spec) is None
+
+
+def test_repeats_covered_update_preserves_negations_and_reopenings():
+    prior = {
+        "id": "vuln-1",
+        "title": "Component X vulnerability reported",
+        "summary": "Issue says component X is vulnerable to malformed input.",
+        "state": "developing",
+        "sources": [{"url": "https://example.org/x", "title": "Component X issue"}],
+    }
+    negation_update = item(
+        url="https://example.org/x",
+        title="Component X vulnerability reported",
+        content="Maintainer clarified component X is not vulnerable.",
+    )
+    assert review_gate.repeats_covered_update(negation_update, prior) is None
+
+    reopened = item(
+        kind="gitlab_issue",
+        upstream_state="opened",
+        url="https://example.org/x",
+        title="Component X vulnerability reported",
+        content="Issue says component X is vulnerable to malformed input.",
+    )
+    assert review_gate.repeats_covered_update(reopened, {**prior, "state": "fixed"}) is None
+
+
+def test_multi_inconsistent_specialist_wave_preserves_concise_retry_request_numbers(llm_context):
+    cfg, store = llm_context
+    row = pending(store, item(url="https://example.org/wave-retry", title="Wave reask test"))
+    draft = Writer().analyze(json.loads(row["payload"]))
+    published = json.loads(row["payload"])["published_at"]
+    prepared = store.prepare_candidate(row, draft, published)
+    cand = prepared["candidate"]
+    cand_hash = review_gate.digest(cand)
+    rec = {
+        **review_gate.initial_review_state(),
+        "reviews": [],
+        "specialists": len(review.SPECIALISTS),
+        "policy_hash": review.policy_hash(cfg),
+    }
+    rec["request_budget"]["reserved"] = 3  # 3 parallel verify slots consumed requests 1..3
+    requests = review_gate.ReviewRequests(rec, lambda: None, specialists=len(review.SPECIALISTS))
+
+    inc0 = review.InconsistentReview(failed_criteria=("source_support",))
+    inc1 = review.InconsistentReview(failed_criteria=("actor_and_action",))
+    spec_outcomes = [
+        (None, AnalysisError("spec trunc", code="review.truncated")),
+        (None, inc1),
+        (approved_result(prepared["packet"]), None),
+    ]
+
+    class _ReaskRetryRev:
+        def review(self, candidate, packet, *, coverage=None, verification=False, issue=None, update=False,
+                   validation_error=None, specialist=None, tiebreaker=False, on_request=None, concise_retry=False):
+            if on_request is not None:
+                on_request(1)
+            if validation_error is not None:
+                if hasattr(on_request, "response_received"):
+                    on_request.response_received()
+                return approved_result(packet, update=update, coverage=coverage)
+            raise inc0
+
+    action, _ = review_gate._resolve_specialist_wave(
+        spec_outcomes, [1, 1, 1], cand, prepared, rec, requests,
+        base_offset=0, cand_hash=cand_hash, ctx={"mode": "story"},
+        reviewer_factory=lambda: _ReaskRetryRev(),
+    )
+    assert action == "approve"
+    # Slot 4 was consumed by specialist 0 concise retry -> sorted [2, 4] and trigger 4.
+    assert rec["request_budget"]["inconsistent_requests"] == [2, 4]
+    assert rec["request_budget"]["validation_reask"]["trigger"] == 4
+
+
+def test_invented_count_ignores_years_and_handles_comma_formatting():
+    ec, witem = CASES["invented-count"]
+    dated_pkt = copy.deepcopy(ec["packet"])
+    dated_pkt["sources"][0]["passages"][1]["text"] = "In 2026, two relays were affected."
+    prepared_dated = {"mode": "story", "payload": witem, "packet": dated_pkt}
+    holds = review.final_holds(ec["candidate"], prepared_dated, dated_pkt)
+    assert "invented_count" in holds
+
+    comma_pkt = copy.deepcopy(ec["packet"])
+    comma_pkt["sources"][0]["passages"][1]["text"] = "Measurements covered 1,000 relays experiencing timeouts."
+    cand_plain_num = {
+        **ec["candidate"],
+        "title": "1000 relays suffer connection timeouts",
+        "summary": "The measurements covered 1000 relays experiencing timeouts.",
+    }
+    prepared_comma = {"mode": "story", "payload": witem, "packet": comma_pkt}
+    assert "invented_count" not in review.final_holds(cand_plain_num, prepared_comma, comma_pkt)
+
+    prop_ec, prop_w = CASES["tordev-numbered-proposal-news"]
+    prop_prep = {"mode": "story", "payload": prop_w, "packet": prop_ec["packet"]}
+    assert "invented_count" not in review.final_holds(prop_ec["candidate"], prop_prep, prop_ec["packet"])
+
+
+def test_compromise_headline_allows_negated_lead():
+    ec_bad, w_bad = CASES["badexit-as-hacked"]
+    prep_bad = {"mode": "story", "payload": w_bad, "packet": ec_bad["packet"]}
+    negated_lead = {
+        **ec_bad["candidate"],
+        "title": "BadExit does not establish compromise",
+        "summary": "Authorities assigned BadExit flags due to DNS resolution errors rather than compromise.",
+        "confidence": "reported",
+    }
+    assert "compromise_headline" not in review.final_holds(negated_lead, prep_bad, ec_bad["packet"])
