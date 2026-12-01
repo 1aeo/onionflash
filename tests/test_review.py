@@ -2130,3 +2130,24 @@ def test_unsubstantiated_developer_role_detection_wiring_and_same_story_normaliz
         )
     assert exc_info.value.same_story == "063e82f1802be7cc8d686d22"
     assert exc_info.value.consistent_routing is True
+
+
+def test_apply_repair_normalizes_prose_and_clears_redundant_impact():
+    """`apply_repair` cleans `@handles`, commit SHAs, backticks, and clears newly redundant `why_it_matters`."""
+    base = _candidate(
+        title="Tor fixes relay bug",
+        summary="Relay descriptor bug causes timeouts.",
+        why_it_matters="Operators see timeouts because the descriptor bug triggers under load.",
+    )
+    sha40 = "0123456789abcdef0123456789abcdef01234567"
+    repaired = review.apply_repair(
+        base,
+        {
+            "title": "`Tor` fixes @arma commit " + sha40 + " timeout",
+            "summary": "Operators see timeouts because the descriptor bug triggers under load.",
+        },
+    )
+    assert "`" not in repaired["title"]
+    assert "@arma" not in repaired["title"] and "arma" in repaired["title"]
+    assert "01234567" in repaired["title"] and sha40 not in repaired["title"]
+    assert repaired["why_it_matters"] == ""

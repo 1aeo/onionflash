@@ -19,7 +19,7 @@ import threading
 import time
 import traceback
 
-from . import __version__, candidate as candidate_mod, decisions, doctor, editorial, refresh, registry, rejection, review, review_gate
+from . import __version__, candidate as candidate_mod, decisions, doctor, editorial, pipeline, refresh, registry, rejection, review, review_gate
 from .analyze import AnalysisError, Analyzer, cache_key
 from .collect import CollectionError, collect_source, enrich_stored_gitlab_tags_with_retries
 from .comments import RUN_BUDGET_SECONDS as COMMENTS_BUDGET, enrich_comments, merge_cached_comments, status as comments_status
@@ -165,7 +165,8 @@ def _operator_command(args, store: Store, config: dict) -> dict:
         return rejection.show_item(store, args.item, config=config)
     if args.action == "approve":
         return rejection.approve_item(config, store, args.item, args.approval_hash, args.reason)
-    return getattr(rejection, args.action + "_item")(store, args.item, args.expect_hash, args.reason)
+    actions = {"retry": rejection.retry_item, "dismiss": rejection.dismiss_item}
+    return actions[args.action](store, args.item, args.expect_hash, args.reason)
 
 
 def _effective_config(config: dict, store: Store) -> tuple[dict, list[str]]:
@@ -318,7 +319,7 @@ def _classify_pending_row(
             ):
                 return "skip", None
             if (
-                review_gate._eval_deterministic_skip(
+                pipeline.pre_draft_triage(
                     store.db,
                     item_payload,
                     existing,
@@ -507,86 +508,6 @@ def _effective_concurrency(run_config: dict) -> int:
     if type(raw) is not int:
         return MAX_CONCURRENT_LLM_ITEMS
     return max(1, min(16, raw))
-
-
-def _prefetch_drafts(
-    run_config: dict,
-    store: Store,
-    pending_rows: list[dict],
-    report: dict,
-    observed: str | None = None,
-    *,
-    run_deadline: float,
-    allow_network: bool = True,
-    endpoint_failures: int = 0,
-) -> tuple[int, int, set[str], bool]:
-    """Draft eligible queued items concurrently without accessing SQLite from worker threads."""
-    if not allow_network or endpoint_failures >= 2 or len(pending_rows) <= 1 or time.monotonic() >= run_deadline:
-        return 0, endpoint_failures, set(), False
-
-    concurrency = _effective_concurrency(run_config)
-    policy = review.policy_hash(run_config)
-    best_of, quote_digest = _draft_cache_options()
-    metadata_impact_pass = _draft_metadata_impact()
-    tasks: list[tuple[dict, dict, dict | None, str, dict | None, str]] = []
-    for row in pending_rows[: concurrency * 2]:
-        kind, payload = _classify_pending_row(
-            run_config, store, row, policy, execute_gates=False,
-            best_of=best_of, quote_digest=quote_digest, metadata_impact_pass=metadata_impact_pass,
-        )
-        if kind == "draft":
-            tasks.append(payload)
-
-    if len(tasks) < 2:
-        return 0, endpoint_failures, set(), False
-
-    prefetched_calls = 0
-    handled_ids: set[str] = set()
-    budget_reached = False
-    draft_semaphore = threading.Semaphore(concurrency)
-
-    with ThreadPoolExecutor(max_workers=min(concurrency, len(tasks))) as pool:
-        submitted = [
-            (
-                (row, writer_key, carry, dispatch_context),
-                pool.submit(_draft_one_task, run_config, run_deadline, writer_item_copy, prior_copy, draft_semaphore),
-            )
-            for row, writer_item_copy, prior_copy, writer_key, carry, dispatch_context in tasks
-        ]
-        for idx, ((row, writer_key, carry, dispatch_context), future) in enumerate(submitted):
-            if future.cancelled():
-                continue
-            draft, calls, clears, exc = future.result()
-            prefetched_calls += calls
-            outcome, endpoint_failures = _persist_draft_outcome(
-                run_config,
-                store,
-                report,
-                policy,
-                row,
-                writer_key,
-                carry,
-                draft,
-                clears,
-                exc,
-                observed=observed,
-                endpoint_failures=endpoint_failures,
-                dispatch_context=dispatch_context,
-                best_of=best_of,
-                quote_digest=quote_digest,
-                metadata_impact_pass=metadata_impact_pass,
-            )
-            if outcome == "budget_reached":
-                budget_reached = True
-                for _, rem in submitted[idx + 1 :]:
-                    rem.cancel()
-            elif outcome == "handled":
-                handled_ids.add(row["id"])
-                if endpoint_failures >= 2:
-                    for _, rem in submitted[idx + 1 :]:
-                        rem.cancel()
-
-    return prefetched_calls, endpoint_failures, handled_ids, budget_reached
 
 
 def _apply_item_result(report: dict, result: dict) -> None:
@@ -977,7 +898,7 @@ def run(config: dict, store: Store) -> dict:
                     or refresh.StoryRefresher is not _ORIG_REFRESHER
                     or refresh.refresh_due_stories is not _ORIG_REFRESH_DUE_STORIES
                 )
-                refresh_policy_hash = review.policy_hash(run_config) if refresh_enabled else ""
+                refresh_policy_hash = refresh.policy_hash(run_config) if refresh_enabled else ""
                 refresh_reserved = (
                     min(REFRESH_RESERVE_MAX_SECONDS, max(0.0, budget * REFRESH_RESERVE_FRACTION))
                     if (

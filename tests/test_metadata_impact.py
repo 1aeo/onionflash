@@ -1,4 +1,4 @@
-"""Tests for Wave 7 metadata, impact, and editorial craft guards and passes."""
+"""Tests for metadata, impact, and editorial craft guards and passes."""
 
 import copy
 import json

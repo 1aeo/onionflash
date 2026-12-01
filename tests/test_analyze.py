@@ -21,6 +21,7 @@ from onionflash.analyze import (
 from onionflash.comments import INPUT_CHARS, analysis_context
 from onionflash.config import DEFAULTS, load_config
 from onionflash.doctor import LinkChecker
+from onionflash.transport import HttpClient
 from onionflash.llm import (
     has_malformed_tor_version, has_shouting_caps, json_object, unquoted_mail_text, validate_schema_field,
 )
@@ -3801,3 +3802,63 @@ def test_prose_craft_cleanup_generic_boilerplate_and_platform_conflation_integra
     out_tb_mi = w_tb_mi.analyze(tb_src)
     assert out_tb_mi["why_it_matters"] == ""
     assert out_tb_mi["summary"] == cand_separated["summary"]
+
+
+def test_analyzer_use_parallel_workers_allows_real_httpclient_only(monkeypatch):
+    """Allow isolated parallel workers when `self.client` is `None` or an unmodified `HttpClient`, keeping injected transports working."""
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["llm"].update(base_url="https://llm.example/v1")
+    monkeypatch.setenv(cfg["llm"]["api_key_env"], "test-key")
+    a = Analyzer(cfg)
+    assert a._use_parallel_workers() is True
+    a.client = HttpClient(cfg["http"], allowed_networks=cfg["llm"]["allowed_networks"], allow_http=True)
+    try:
+        assert a._use_parallel_workers() is True
+    finally:
+        a.client.close()
+
+    transport_calls: list[str] = []
+    valid_draft = analysis(
+        title="Tor 0.4.9.16 fixes relay memory leak",
+        summary="A memory leak in relay descriptor parsing was fixed.",
+        why_it_matters="",
+        confidence="confirmed",
+        state="released",
+        products=["tor"],
+        tags=["release"],
+        evidence=["Relay memory leak fixed in Tor 0.4.9.16."],
+    )
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        transport_calls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(valid_draft)}}]},
+        )
+
+    a_inj = Analyzer(cfg, best_of=2)
+    a_inj.client = HttpClient(
+        cfg["http"],
+        allowed_networks=["8.8.8.8/32"],
+        transport=httpx.MockTransport(_mock_handler),
+        resolver=public_dns,
+    )
+    try:
+        assert a_inj._use_parallel_workers() is False
+        out = a_inj.analyze(
+            item(
+                kind="feed",
+                authority="official",
+                url="https://blog.torproject.org/tor-0-4-9-16/",
+                title="Tor 0.4.9.16 released",
+                content="Relay memory leak fixed in Tor 0.4.9.16.",
+                labels=[],
+            )
+        )
+        assert out["title"] == valid_draft["title"]
+        assert len(transport_calls) >= 2
+    finally:
+        a_inj.client.close()
+
+    a.client = object()
+    assert a._use_parallel_workers() is False

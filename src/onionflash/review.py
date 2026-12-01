@@ -14,6 +14,27 @@ from .llm import (AnalysisError, CompletionClient, apply_label_limits, has_malfo
                   is_quoted_list_post, label_limits, repair_schema, strip_unreleased_tag,
                   unquoted_mail_text, validate_schema_field, validate_text,
                   widen_release_state_for_update)
+from .deterministic.guards import (
+    DONE,
+    developer_role_issue,
+    final_holds,
+    has_unsubstantiated_developer_role,
+    release_labels_match_state,
+)
+from .deterministic.labels import (
+    allow_enriched_tag_confirmed as _allow_enriched_tag_confirmed,
+    cited_packet_sources as _cited_packet_sources,
+    repair_limits,
+    restrict_tag_only_release_state as _restrict_tag_only_release_state,
+    widen_update_state as _widen_update_state,
+    within_label_limits,
+)
+from .deterministic.prose import (
+    has_unhedged_conditional_impact,
+    is_redundant_impact,
+    normalize_story_prose as _normalize_story_prose,
+)
+from .deterministic.sources import source_full_text as _source_full_text, source_impact_text as _source_impact_text
 from .render import prepare_story
 from .schema import FIELD_LIMITS, LABEL_FIELDS, SEMANTIC_FIELDS as EDITABLE, STATES, STORY_ID_RE, UPDATE_CHARS
 from .util import (
@@ -602,7 +623,7 @@ publishes this exact update.
 SPECIALIST_PROMPTS = {
     "grounding_status": """
 SPECIALIST VERIFICATION FOCUS (grounding_status — validate all 9 criteria; focus on source_support, status, uncertainty_attribution, technical_details):
-- FIRST verify candidate.confidence, candidate.state, candidate.category, and candidate.tags against packet.sources kinds: a gitlab_issue (even closed and mentioning a release version in comments) NEVER supports introducing confidence="confirmed", state="released", category="release", or tag "release" (though in latest_update mode prior_story's already-confirmed or already-released labels may be retained unchanged); a gitlab_mr alone NEVER supports introducing state="released" or category="release" or claiming an unreleased change was "released" in prose. Whenever a gitlab_issue-only packet has confidence="confirmed" or state="released" or category="release" or "release" in tags, or a merged-only gitlab_mr has state="released", category="release", tag "release", or prose calling the change "released", FAIL status and uncertainty_attribution and revise those labels/prose (or hold). Treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue / gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even if passage bodies only say "Done". Do not fail status merely because state is "developing", especially on multi-source stories where one issue is closed or one MR is merged while another packet issue remains open (upstream_state="opened") or follow-up operator/ecosystem steps remain pending. On an open/unmerged gitlab_issue, fail status and source_support if the candidate states a requested action (such as "removed from source" or "has been removed") as already completed. Fail status and source_support whenever a merged gitlab_mr (in summary or why_it_matters) describes the reverted or merged change itself as "is requested" or "proposed", OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. On an official incident-response announcement, FAIL status and source_support when the candidate claims evaluated/planned defenses are "already deployed" or "shipped", claims the ongoing attack "ended" or "is no longer affected", or omits the announced evaluation of additional defenses and expected further releases while framing the announcement purely as a category="release"/state="released" story when the release is already covered. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Also fail status or uncertainty_attribution if an unconfirmed user comment is treated as confirming resolution or completed action, or if a single commenter's scope narrowing (e.g. "I can reproduce this only on...") is stated in title or summary as unattributed settled fact ("affects only... and... are not affected").
+- FIRST verify candidate.confidence, candidate.state, candidate.category, and candidate.tags against packet.sources kinds: a gitlab_issue NEVER supports introducing confidence="confirmed" (though in latest_update mode prior_story's already-confirmed or already-released labels may be retained unchanged); a gitlab_issue also NEVER supports introducing state="released", category="release", or tag "release" EXCEPT on a closed gitlab_issue (upstream_state="closed") that explicitly states its fix shipped/was released in a named versioned release (still reject when merely closed, mentioning a version without shipping evidence, or describing a planned or pending release). A gitlab_mr alone NEVER supports introducing state="released" or category="release" or claiming an unreleased change was "released" in prose. Whenever a gitlab_issue-only packet has confidence="confirmed" or ungrounded state="released", category="release", or "release" in tags (lacking explicit shipping evidence in a named versioned release for a closed gitlab_issue), or a merged-only gitlab_mr has state="released", category="release", tag "release", or prose calling the change "released", FAIL status and uncertainty_attribution and revise those labels/prose (or hold). Treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue / gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even if passage bodies only say "Done". Do not fail status merely because state is "developing", especially on multi-source stories where one issue is closed or one MR is merged while another packet issue remains open (upstream_state="opened") or follow-up operator/ecosystem steps remain pending. On an open/unmerged gitlab_issue, fail status and source_support if the candidate states a requested action (such as "removed from source" or "has been removed") as already completed. Fail status and source_support whenever a merged gitlab_mr (in summary or why_it_matters) describes the reverted or merged change itself as "is requested" or "proposed", OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. On an official incident-response announcement, FAIL status and source_support when the candidate claims evaluated/planned defenses are "already deployed" or "shipped", claims the ongoing attack "ended" or "is no longer affected", or omits the announced evaluation of additional defenses and expected further releases while framing the announcement purely as a category="release"/state="released" story when the release is already covered. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Also fail status or uncertainty_attribution if an unconfirmed user comment is treated as confirming resolution or completed action, or if a single commenter's scope narrowing (e.g. "I can reproduce this only on...") is stated in title or summary as unattributed settled fact ("affects only... and... are not affected").
 - Verify every factual claim, precondition, opt-in/experimental requirement, and maintainer narrowing or disagreement across title, summary, and why_it_matters independently (or updates[-1].text in latest_update mode): NEVER excuse missing attribution, hedges, non-default/experimental preconditions, or maintainer disputes in why_it_matters just because summary already included them. When why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact or whether a report is an abusable security issue), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact, OR attributes an unverified "the fix prevents..." claim to the bug report itself without packet support and maintainer caveats, FAIL source_support and uncertainty_attribution and revise (why_it_matters: "" or add exact preconditions and attribution) or hold. Also fail when a built-in software list is turned into operators' "intended configuration".
 - Verify technical_details and completeness: fail source_support/technical_details on ALL-CAPS shouting, nonexistent 3-part C-Tor version typos (e.g. 0.4.17), or (in standalone story mode) an incomplete why_it_matters fragment lacking terminal sentence punctuation (e.g. trailing "<= 0.4.8.x", trailing comma, or unpunctuated heading/chat), and flag priority when it materially misrepresents evidence (critical only for active network-wide outages, dirauth key compromise, actively exploited/unauthenticated RCE on deployed infrastructure, or emergency out-of-band patches for active attacks; high for official security releases, verified TROVE/CVE advisories on released software, official emergency PSAs, or widespread relay/bridge DoS/crashes; normal for ordinary releases, features, protocol specs, developing bugs, single-platform/test-only crashes, or non-default experimental component bugs; low for minor routine updates/tags).
 - Do NOT false-alarm on brief/plain supported summaries, empty why_it_matters (""), faithful attributed impacts ("The report says...", "The announcement asks..."), supported impacts repeating concrete consequences already in summary, or faithful hedged operational/mechanism consequences preserving material qualifiers and preconditions (e.g. "may experience..." with experimental features — reserve "generic recap" strictly for bland release/feature listings without an explicitly stated consequence or reader action).
@@ -683,16 +704,6 @@ class InconsistentReview(ReviewError):
         self.failed_criteria = tuple(failed_criteria)
 
 
-def developer_role_issue(phrase: str) -> str:
-    """Return an `application_issue` prompt instructing targeted removal of an unsubstantiated developer title."""
-    return (
-        f"Unsubstantiated personal developer role ({phrase}): the packet has no committed Tor/Arti "
-        "code authored by this person (sender authority, mailing-list posts, self-claims, and unmerged "
-        "code do not establish a developer role). Return verdict 'revise' (failing actor_and_action) "
-        "stripping the invented developer title while keeping the person's name and factual report."
-    )
-
-
 class ReviewLimitReached(ReviewError):
     """No further endpoint request fits the item's durable review budget."""
 
@@ -765,119 +776,6 @@ def _coverage_ids(coverage: dict | None) -> tuple[str | None, list[str], set[str
     return prior_id, sorted(live), retracted
 
 
-def _cited_packet_sources(
-    packet_sources: list[dict],
-    update_sources: list[dict] | tuple[dict, ...] | None,
-) -> list[dict]:
-    if not update_sources:
-        return []
-    exact_urls = {canonical_url(s["url"]) for s in update_sources if isinstance(s, dict) and isinstance(s.get("url"), str)}
-    base_urls = {url.split("#", 1)[0] for url in exact_urls}
-    return [
-        source for source in packet_sources
-        if isinstance(source, dict)
-        and isinstance(source.get("url"), str)
-        and canonical_url(source["url"]).split("#", 1)[0] in base_urls
-    ]
-
-
-def _widen_update_state(limits: dict, sources: list[dict], prior: dict, candidate_sources=()) -> None:
-    has_tag = any(s.get("kind") == "tag" for s in sources) or prior.get("state") == "tagged"
-    if limits["state"] == ["merged"] and (
-        (isinstance(prior.get("state"), str) and prior["state"] in STATES and prior["state"] != "merged")
-        or any(isinstance(s, dict) and "/-/merge_requests/" not in str(s.get("url") or "") for s in (candidate_sources or ()))
-    ):
-        limits["state"] = [s for s in STATES if (has_tag or s != "tagged") and s != "released"]
-    elif has_tag and limits["state"] != ["merged"] and "tagged" not in limits["state"]:
-        allowed = set(limits["state"])
-        allowed.add("tagged")
-        limits["state"] = [s for s in STATES if s in allowed]
-    widen_release_state_for_update(limits, prior)
-
-
-def _is_enriched_official_tag(source: dict) -> bool:
-    """Return whether a packet tag source carries explicit collector enrichment metadata."""
-    return (
-        isinstance(source, dict)
-        and source.get("kind") == "tag"
-        and source.get("authority") == "official"
-        and source.get("tag_enriched") is True
-    )
-
-
-def _allow_enriched_tag_confirmed(limits: dict, sources: list[dict], prepared: dict | None = None) -> dict:
-    """Permit `confirmed` confidence only when an official tag source carries enrichment metadata."""
-    if "confirmed" in limits.get("confidence", ()):
-        return limits
-    has_enriched = any(_is_enriched_official_tag(source) for source in sources)
-    if not has_enriched and isinstance(prepared, dict) and isinstance(prepared.get("row"), dict):
-        try:
-            raw_payload = json.loads(prepared["row"].get("payload") or "{}")
-        except (ValueError, TypeError):
-            raw_payload = {}
-        row_url = canonical_url(raw_payload.get("url")) if isinstance(raw_payload, dict) else ""
-        has_enriched = (
-            isinstance(raw_payload, dict)
-            and raw_payload.get("tag_enriched") is True
-            and bool(row_url)
-            and any(
-                source.get("kind") == "tag"
-                and source.get("authority") == "official"
-                and canonical_url(source.get("url")) == row_url
-                for source in sources
-            )
-        )
-    if has_enriched:
-        return {**limits, "confidence": [*limits["confidence"], "confirmed"]}
-    return limits
-
-
-def _restrict_tag_only_release_state(limits: dict, sources: list[dict], *, prior: dict | None = None) -> dict:
-    """Exclude `released` on tag-only packets unless `prior` already carries `released`."""
-    if not sources or not all(source.get("kind") == "tag" for source in sources):
-        return limits
-    if isinstance(prior, dict) and prior.get("state") == "released":
-        return limits
-    return {**limits, "state": [state for state in limits.get("state", ()) if state != "released"]}
-
-
-def repair_limits(
-    packet: dict,
-    coverage: dict | None = None,
-    *,
-    update: bool = False,
-    candidate_sources: list[dict] | tuple[dict, ...] | None = None,
-    update_sources: list[dict] | tuple[dict, ...] | None = None,
-) -> dict:
-    """Use the same source and prior-label bounds for every kind of proposed edit."""
-    prior = (coverage or {}).get("prior_story") or {} if update else None
-    limits = _allow_enriched_tag_confirmed(label_limits(packet["sources"]), packet["sources"])
-    limits = _restrict_tag_only_release_state(limits, packet["sources"], prior=prior)
-    if update:
-        if prior.get("confidence") == "confirmed":
-            limits["confidence"] = ["confirmed"]
-        cited = _cited_packet_sources(packet["sources"], update_sources)
-        if cited:
-            limits["state"] = label_limits(cited)["state"]
-            limits = _restrict_tag_only_release_state(limits, cited, prior=prior)
-        _widen_update_state(limits, cited or packet["sources"], prior, candidate_sources)
-    return limits
-
-
-def within_label_limits(mapping: dict, limits: dict) -> bool:
-    """Return whether every present classification field and tag in `mapping` obeys `limits`."""
-    tags = mapping.get("tags")
-    tags_allowed = limits.get("tags", limits["category"])
-    return (
-        all(
-            isinstance(mapping[key], str) and mapping[key] in allowed
-            for key, allowed in limits.items()
-            if key != "tags" and key in mapping
-        )
-        and (tags is None or (isinstance(tags, list) and all(isinstance(tag, str) and tag in tags_allowed for tag in tags)))
-    )
-
-
 def _repair_fields(repair: dict, *, update: bool = False) -> dict:
     """Check and normalize editable field shapes and values without granting factual approval."""
     editable = UPDATE_EDITABLE if update else EDITABLE
@@ -896,7 +794,7 @@ def _repair_fields(repair: dict, *, update: bool = False) -> dict:
     return normalized
 
 
-def apply_repair(candidate: dict, repair: dict, *, update: bool = False) -> dict:
+def apply_repair(candidate: dict, repair: dict, *, update: bool = False, packet: dict | None = None) -> dict:
     """Normalize a minimal semantic repair BEFORE its independent verification."""
     edits = _repair_fields(repair, update=update)
     if (impact := edits.get("why_it_matters")):
@@ -907,6 +805,21 @@ def apply_repair(candidate: dict, repair: dict, *, update: bool = False) -> dict
             or is_incomplete_or_filler_impact(impact) is not None
         ):
             raise ReviewError("Invalid repair field")
+    source_texts = (_source_full_text(packet, unquoted=True),) if isinstance(packet, dict) else ()
+    eff_conf = str(edits.get('confidence') or candidate.get('confidence') or 'reported')
+    prose_edits = {k: edits[k] for k in ('title', 'summary', 'why_it_matters', 'update') if k in edits}
+    if prose_edits:
+        norm_edits = _normalize_story_prose(
+            prose_edits,
+            source_texts=source_texts,
+            confidence=eff_conf,
+            max_title_len=FIELDS['title']['maxLength'],
+            summary_context=str(edits.get('summary') or candidate.get('summary') or ''),
+            clear_redundant_impact=('why_it_matters' in prose_edits),
+            capitalize_title=('title' in prose_edits),
+            strip_meta_impact=False,
+        )
+        edits.update(norm_edits)
     explicit_tags = "tags" in edits
     updated = copy.deepcopy(candidate)
     if update:
@@ -926,6 +839,9 @@ def apply_repair(candidate: dict, repair: dict, *, update: bool = False) -> dict
     ):
         updated["tags"] = [t for t in updated["tags"] if t != candidate.get("category")]
     updated.update(edits)
+    if not update and "summary" in edits and "why_it_matters" not in edits and updated.get("why_it_matters"):
+        if is_redundant_impact(updated["summary"], updated["why_it_matters"]):
+            updated["why_it_matters"] = ""
     if not explicit_tags:
         strip_unreleased_tag(updated)
     try:
@@ -935,330 +851,6 @@ def apply_repair(candidate: dict, repair: dict, *, update: bool = False) -> dict
     if normalized == candidate:
         raise ReviewError("Repair does not change the candidate")
     return normalized
-
-
-def _packet_impact_context(packet: dict) -> tuple[str, bool, list[str]]:
-    """Extract packet text allowed for impact grounding, community-list status, and products."""
-    sources = packet.get("sources") or ()
-    parts: list[str] = []
-    products: list[str] = []
-    for source in sources:
-        if not isinstance(source, dict):
-            continue
-        if isinstance(source.get("product"), str) and source["product"]:
-            products.append(source["product"])
-        passages = [p for p in (source.get("passages") or ()) if isinstance(p, dict)]
-        passage_texts = [p["text"] for p in passages if isinstance(p.get("text"), str)]
-        joined = "\n".join(passage_texts)
-        if isinstance(source.get("unquoted_content"), str) and source["unquoted_content"]:
-            parts.append(source["unquoted_content"])
-            parts.extend(p["text"] for p in passages if "author" in p and isinstance(p.get("text"), str))
-        elif is_quoted_list_post(source.get("url"), joined):
-            parts.append(unquoted_mail_text(joined))
-            parts.extend(p["text"] for p in passages if "author" in p and isinstance(p.get("text"), str))
-        else:
-            if isinstance(source.get("title"), str) and source["title"]:
-                parts.append(source["title"])
-            parts.extend(passage_texts)
-    community_list = bool(sources) and all(
-        isinstance(s, dict) and s.get("authority") == "community" and LIST_ARCHIVE_HOST in str(s.get("url") or "")
-        for s in sources
-    )
-    return "\n".join(parts), community_list, list(dict.fromkeys(products))
-
-
-_PACKET_CONDITIONAL_FEATURE_RE = re.compile(
-    r"\b(?:not\s+the\s+default|non-default|opt[- ]in|__is_experimental|"
-    r"experimental\s+(?:feature|flag|option|setting|support))\b",
-    re.IGNORECASE,
-)
-_QUALIFIED_IMPACT_RE = re.compile(
-    r"\b(?:non-default|not\s+(?:the\s+)?default|experimental|opt[- ]in|disabled\s+by\s+default|"
-    r"enabled|configured|when|if|unless|"
-    r"may|might|could|potentially|possibly|plausibly|likely|reportedly|suspected|allegedly|"
-    r"according\s+to|"
-    r"(?:in|per|from)\s+(?:the|this|that|these|those|an?)\s+(?:reports?|issues?|posts?|comments?|announcements?|advisory|advisories|threads?|disclosures?)|"
-    r"(?:(?:the|this|that|these|those|an?|some|several)\s+)?(?:reports?|reporters?|issues?|posts?|comments?|announcements?|advisory|advisories|authors?|maintainers?|researchers?|developers?|senders?)\s+"
-    r"(?:(?:have|has|had)\s+)?"
-    r"(?:say|says|said|state|states|stated|note|notes|noted|claim|claims|claimed|suggest|suggests|suggested|describe|describes|described|"
-    r"warn|warns|warned|argue|argues|argued|allege|alleges|alleged|indicate|indicates|indicated|assert|asserts|asserted|report|reports|reported|highlight|highlights|highlighted|ask|asks|asked)|"
-    r"says|said|states|stated|notes|noted|claims|claimed|suggests|suggested|describes|described|warns|warned|alleges|alleged)\b",
-    re.IGNORECASE,
-)
-_DEFECT_PRECONDITION_RE = re.compile(
-    r"\b(?:defect|bug|issue|flaw|bypass|attack|dos|crash|vulnerabilit\w*|problem|exploit|"
-    r"requires?|only\s+(?:when|if|applies|affects|occurs|happens)|must\s+be\s+enabled|"
-    r"disabled\s+by\s+default|not\s+the\s+default|__is_experimental)\b",
-    re.IGNORECASE,
-)
-_RELEASE_ADDITION_RE = re.compile(r"\bthis\s+release\s+also\s+adds\b", re.IGNORECASE)
-_IMPACT_STOPWORDS = frozenset({
-    "this", "that", "these", "those", "with", "from", "into", "onto", "over", "under",
-    "when", "while", "where", "which", "about", "after", "before", "their", "there",
-    "then", "than", "only", "also", "more", "most", "some", "such", "many", "each",
-    "they", "them", "been", "being", "were", "have", "has", "had", "does", "done",
-    "will", "would", "could", "should", "might", "must", "can", "cannot",
-    "release", "support", "experimental", "feature", "option", "setting", "flag",
-    "default", "non-default",
-})
-
-
-def _impact_content_tokens(text: str) -> set[str]:
-    return {tok for tok in re.findall(r"[a-z0-9]{4,}", text.lower()) if tok not in _IMPACT_STOPWORDS}
-
-
-def has_unhedged_conditional_impact(impact: str, packet: dict, candidate: dict) -> bool:
-    """Return whether a reported story's `why_it_matters` omits preconditions, hedges, and attribution
-    for a packet-stated non-default or experimental defect."""
-    if not impact or not impact.strip() or candidate.get("confidence") != "reported":
-        return False
-    if _QUALIFIED_IMPACT_RE.search(impact) is not None:
-        return False
-    impact_ctx, _, _ = _packet_impact_context(packet)
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", impact_ctx) if s.strip()]
-    cond_sents = [s for s in sents if _PACKET_CONDITIONAL_FEATURE_RE.search(s)]
-    if not cond_sents:
-        return False
-    imp_toks = _impact_content_tokens(impact)
-    cond_toks = _impact_content_tokens(" ".join(cond_sents))
-    if (imp_toks and imp_toks <= cond_toks) or len(imp_toks & cond_toks) >= 2:
-        return True
-    sources = packet.get("sources") or () if isinstance(packet, dict) else ()
-    is_release = (
-        candidate.get("category") == "release"
-        or candidate.get("state") in {"tagged", "released"}
-        or (bool(sources) and all(isinstance(s, dict) and s.get("kind") == "tag" for s in sources))
-    )
-    return not is_release and any(
-        _DEFECT_PRECONDITION_RE.search(s) and not _RELEASE_ADDITION_RE.search(s)
-        for s in cond_sents
-    )
-
-
-_DEV_ORG_PREFIX = r"(?:Tor\s+Project|C[-\s]?Tor|Arti|Tor|Snowflake|WebTunnel|Lyrebird|Tails|Orbot|Oniux)"
-_DEV_NAME_TOKEN = r"(?:@[A-Za-z0-9_.-]+|[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*)?)"
-_PERSONAL_DEV_PREFIX_RE = re.compile(
-    rf"\b(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\s+(?P<name>{_DEV_NAME_TOKEN})"
-)
-_PERSONAL_DEV_APPOSITIVE_RE = re.compile(
-    rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*"
-    rf"(?:,\s*(?:(?i:an?)\s+)?|\(\s*(?:(?i:an?)\s+)?|\s+(?i:is\s+(?:an?\s+)?))"
-    rf"(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\b"
-)
-_PERSONAL_DEV_BARE_INST_APPOSITIVE_RE = re.compile(
-    rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*,\s*(?P<role>(?i:{_DEV_ORG_PREFIX}\s+developer))(?!-)\b"
-)
-_DEV_NON_PERSON_ORGS = frozenset({
-    "tor project", "the tor project", "c-tor", "c tor", "tor team", "arti team",
-})
-_DEV_NON_PERSON_WORDS = frozenset({
-    "a", "an", "the", "this", "that", "these", "those", "who", "which", "whom", "whose",
-    "tor", "arti", "torspec", "snowflake", "webtunnel", "lyrebird", "tails", "orbot", "oniux",
-    "gitlab", "github", "hackerone", "trove", "cve", "rfc", "ietf", "preview", "mode", "project",
-    "tools", "tool", "guide", "docs", "documentation", "conference", "summit", "meeting",
-    "meetup", "team", "group", "community", "account", "accounts", "release", "releases",
-    "notes", "note", "builds", "build", "branch", "version", "edition", "channel", "survey",
-    "report", "reports", "reported", "issue", "issues", "patch", "list", "mailing", "feedback",
-    "comment", "comments", "access", "api", "portal", "experience", "workflow", "testing",
-    "test", "tests", "role", "roles", "title", "titles", "says", "said", "notes", "noted",
-    "and", "or", "but", "for", "in", "on", "to", "with", "from", "by", "at", "of", "as",
-    "is", "was", "are", "were", "has", "have", "had", "here", "there", "if", "when", "while",
-})
-_DEV_FOLLOW_VERBS = frozenset({
-    "reports", "reported", "says", "said", "notes", "noted", "warns", "warned", "finds", "found",
-    "fixes", "fixed", "proposes", "proposed", "requests", "requested", "asks", "asked",
-    "files", "filed", "submits", "submitted", "merges", "merged", "opens", "opened",
-    "closes", "closed", "describes", "described", "details", "detailed", "discusses",
-    "discussed", "confirms", "confirmed", "disputes", "disputed", "writes", "wrote",
-    "posts", "posted", "shares", "shared", "identifies", "identified", "highlights",
-    "highlighted", "clarifies", "clarified", "flags", "flagged", "reverts", "reverted",
-    "published", "authored", "attached", "compiled", "argues", "argued", "alleges",
-    "alleged", "claims", "claimed", "suggests", "suggested", "is", "was", "has", "had",
-    "and", "or", "for", "on", "in", "to", "from", "with", "by", "at", "of", "that", "who",
-})
-_QUOTED_SELF_CLAIM_RE = re.compile(r'"[^"\n]*"|“[^”\n]*”')
-_COMMIT_PROOF_DISQUALIFIER_RE = re.compile(
-    r"\b(?:unmerged|not\s+merged|not\s+committed|no\s+fix\s+has\s+been\s+merged|"
-    r"future\s+merge\s+request|propos(?:ed|es|ing)\s+(?:a|an|to)|attach(?:ed|es|ing)?\s+(?:a\s+)?proposed|"
-    r"unrelated|not\s+c[-\s]?tor|not\s+tor|self[- ]describ\w*)\b",
-    re.IGNORECASE,
-)
-_COMMIT_PROOF_RE = re.compile(
-    r"\b(?:"
-    r"commit\s+record|repository\s+commit|git\s+commit|author\s+of\s+committed|"
-    r"committed\s+(?:[a-z0-9_-]+\s+){0,5}code|"
-    r"authored\s+(?:the\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){0,3}code|commit|merged\s+(?:mr|merge\s+request|patch|code|commit))|"
-    r"merged\s+(?:into|to)\s+(?:c[-\s]?tor|tpo/core/tor|tor(?:'s)?\s+(?:codebase|repo\w*))\b"
-    r")\b",
-    re.IGNORECASE,
-)
-_TOR_REPO_CONTEXT_RE = re.compile(
-    r"\b(?:c[-\s]?tor|tpo/core/tor|tor(?:'s)?\s+(?:codebase|repo\w*|source|branch|main)|"
-    r"merged\s+(?:into|to)\s+tor|committed\s+(?:in|into|to)\s+tor)\b",
-    re.IGNORECASE,
-)
-_NON_CTOR_PROJECT_RE = re.compile(
-    r"\b(?:arti|snowflake|webtunnel|lyrebird|tails|orbot|oniux|torspec|tor[- ]browser|onion[- ]?browser)\b",
-    re.IGNORECASE,
-)
-
-
-def _is_c_tor_merged_mr(source: dict) -> bool:
-    if not (
-        isinstance(source, dict)
-        and source.get("kind") == "gitlab_mr"
-        and source.get("upstream_state") == "merged"
-        and source.get("authority") != "community"
-    ):
-        return False
-    url = str(source.get("url") or "").lower()
-    if "/tpo/core/tor/" in url:
-        return True
-    if "gitlab.torproject.org/" in url:
-        return False
-    meta = f"{url} {source.get('title') or ''}"
-    return source.get("product") == "tor" and _NON_CTOR_PROJECT_RE.search(meta) is None
-
-
-def _is_non_person_name(name: str) -> bool:
-    cleaned = " ".join(name.lstrip("@").split()).lower()
-    if not cleaned:
-        return True
-    if cleaned in _DEV_NON_PERSON_WORDS or cleaned in _DEV_NON_PERSON_ORGS:
-        return True
-    return all(word in _DEV_NON_PERSON_WORDS for word in cleaned.split())
-
-
-def _normalize_matched_dev_person(role: str, raw_name: str, *, allow_multiword: bool = True) -> tuple[str, str] | None:
-    parts = raw_name.split()
-    if not parts:
-        return None
-    if len(parts) == 2 and (not allow_multiword or parts[1].lower() in _DEV_FOLLOW_VERBS):
-        name = parts[0]
-    else:
-        name = " ".join(parts)
-    if _is_non_person_name(name):
-        return None
-    return name, f"{role} {name}"
-
-
-def _packet_unquoted_texts(packet: dict | None) -> list[str]:
-    if not isinstance(packet, dict):
-        return []
-    parts: list[str] = []
-    for source in packet.get("sources") or ():
-        if not isinstance(source, dict):
-            continue
-        passages = [p for p in (source.get("passages") or ()) if isinstance(p, dict)]
-        passage_texts = [p["text"] for p in passages if isinstance(p.get("text"), str)]
-        joined = "\n".join(passage_texts)
-        if isinstance(source.get("unquoted_content"), str) and source["unquoted_content"]:
-            parts.append(source["unquoted_content"])
-            parts.extend(p["text"] for p in passages if "author" in p and isinstance(p.get("text"), str))
-        elif is_quoted_list_post(source.get("url"), joined):
-            parts.append(unquoted_mail_text(joined))
-            parts.extend(p["text"] for p in passages if "author" in p and isinstance(p.get("text"), str))
-        else:
-            if isinstance(source.get("title"), str) and source["title"]:
-                parts.append(source["title"])
-            parts.extend(passage_texts)
-    return parts
-
-
-def _person_substantiated_as_developer(name: str, packet: dict | None) -> bool:
-    if not isinstance(packet, dict):
-        return False
-    clean_name = name.strip().lstrip("@")
-    if not clean_name:
-        return False
-    identities: set[str] = {clean_name.casefold()}
-    unquoted_parts = _packet_unquoted_texts(packet)
-    unquoted = "\n".join(unquoted_parts)
-    handle_link_re = re.compile(
-        rf"(?:\b{re.escape(clean_name)}\b[^.!?\n]{{0,50}}?@(?P<h1>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)"
-        rf"|@(?P<h2>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\s*\([^()\n]{{0,40}}\b{re.escape(clean_name)}\b)",
-        re.IGNORECASE,
-    )
-    for m in handle_link_re.finditer(unquoted):
-        h = (m.group("h1") or m.group("h2") or "").strip().lstrip("@").rstrip(".").casefold()
-        if h:
-            identities.add(h)
-    for source in packet.get("sources") or ():
-        if _is_c_tor_merged_mr(source):
-            author = str(source.get("author") or "").strip().lstrip("@").casefold()
-            if author and author in identities:
-                return True
-    stripped = _QUOTED_SELF_CLAIM_RE.sub(" ", unquoted)
-    id_alts = "|".join(re.escape(ident) for ident in sorted(identities, key=len, reverse=True))
-    id_pat = rf"(?:^|(?<=[^A-Za-z0-9_]))@?(?:{id_alts})(?![A-Za-z0-9_])"
-    ctor_repo = r"(?:c[-\s]?tor|tpo/core/tor|tor(?:'s)?\s+(?:codebase|repo\w*))"
-    authored_ctor_re = re.compile(
-        rf"(?:"
-        rf"\b{ctor_repo}\s+(?:repository\s+)?commit(?:\s+record)?\b[^.!?\n]{{0,70}}?"
-        rf"(?:identif(?:y|ies|ied|ying)|credits?|credited|crediting|lists?|listed|listing|"
-        rf"names?|named|naming|shows?|showed|shown|showing|reports?|reported|reporting)\s+{id_pat}\s+"
-        rf"(?:as\s+(?:the\s+)?author|with\s+committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code)"
-        rf"|\b{ctor_repo}\s+(?:repository\s+)?commit(?:\s+record)?\b[^.!?\n]{{0,70}}?"
-        rf"(?:lists?|listed|listing|shows?|shown|showing|names?|named|naming|has)\s+author\s+{id_pat}"
-        rf"|(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|repository\s+commit|git\s+commit|commit\s+record)\s+"
-        rf"(?:merged\s+)?(?:in|into|to|of|from)\s+{ctor_repo}\b[^.!?\n]{{0,50}}?(?:authored\s+by|by)\s+{id_pat}"
-        rf"|(?:merged\s+)?\b{ctor_repo}\s+(?:merge\s+request|mr|commit|patch)\b[^.!?\n]{{0,50}}?\bauthored\s+by\s+{id_pat}"
-        rf"|{id_pat}\s+(?:has\s+|had\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|"
-        rf"authored\s+(?:the\s+|a\s+)?(?:committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code|commit|merged\s+(?:mr|merge\s+request|patch|code|commit)|"
-        rf"(?:[a-z0-9_-]+\s+){{0,3}}(?:patch|fix|code|commit|mr|merge\s+request)\s+(?:that\s+was\s+|which\s+was\s+)?(?:committed|merged)))"
-        rf"\s+(?:merged\s+)?(?:into|to|in)\s+{ctor_repo}\b"
-        rf"|{id_pat}\s+(?:is|was)\s+(?:the\s+)?author\s+of\s+(?:the\s+)?committed\s+(?:[a-z0-9_-]+\s+){{0,4}}code\s+"
-        rf"(?:merged\s+)?(?:into|to|in)\s+{ctor_repo}\b"
-        rf")",
-        re.IGNORECASE,
-    )
-    for sent in re.split(r"(?<=[.!?])\s+|\n+", stripped):
-        s = sent.strip()
-        if not s:
-            continue
-        if _COMMIT_PROOF_DISQUALIFIER_RE.search(s):
-            continue
-        if _COMMIT_PROOF_RE.search(s) and _TOR_REPO_CONTEXT_RE.search(s) and authored_ctor_re.search(s):
-            return True
-    return False
-
-
-def has_unsubstantiated_developer_role(
-    candidate: dict,
-    packet: dict | None,
-    *,
-    update: bool | None = None,
-) -> str | None:
-    """Return the offending personal developer-role phrase if attached to a named person without committed code evidence."""
-    if not isinstance(candidate, dict):
-        return None
-    use_update = bool(candidate.get("updates")) if update is None else update
-    if use_update:
-        updates = candidate.get("updates") or ()
-        if not isinstance(updates, list) or not updates or not isinstance(updates[-1], dict):
-            return None
-        fields = [str(updates[-1].get("text") or "")]
-    else:
-        fields = [str(candidate.get(k) or "") for k in ("title", "summary", "why_it_matters")]
-
-    for text in fields:
-        if not text:
-            continue
-        for match in _PERSONAL_DEV_PREFIX_RE.finditer(text):
-            parsed = _normalize_matched_dev_person(match.group("role"), match.group("name"))
-            if parsed is None:
-                continue
-            person_name, phrase = parsed
-            if not _person_substantiated_as_developer(person_name, packet):
-                return phrase
-        for pattern in (_PERSONAL_DEV_APPOSITIVE_RE, _PERSONAL_DEV_BARE_INST_APPOSITIVE_RE):
-            for match in pattern.finditer(text):
-                person_name = match.group("name").strip()
-                if _is_non_person_name(person_name):
-                    continue
-                if not _person_substantiated_as_developer(person_name, packet):
-                    return match.group(0).strip()
-    return None
 
 
 def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool = False,
@@ -1356,7 +948,15 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
             )
             repair["why_it_matters"] = impact
             if impact and packet is not None:
-                impact_ctx, community_list, pkt_products = _packet_impact_context(packet)
+                impact_ctx = _source_impact_text(packet)
+                sources = packet.get("sources") or ()
+                community_list = bool(sources) and all(
+                    isinstance(s, dict) and s.get("authority") == "community" and LIST_ARCHIVE_HOST in str(s.get("url") or "")
+                    for s in sources
+                )
+                pkt_products = list(dict.fromkeys(
+                    s["product"] for s in sources if isinstance(s, dict) and isinstance(s.get("product"), str) and s["product"]
+                ))
                 products = repair.get("products") or pkt_products
                 if (
                     community_list
@@ -1381,395 +981,6 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
 def validate_review(result: dict, packet: dict, *, update: bool = False, coverage: dict | None = None) -> dict:
     """Validate saved/API responses with the same rubric and source-reference rules."""
     return _validate(result, _packet_refs(packet), update=update, coverage=coverage, packet=packet)
-
-
-def release_labels_match_state(candidate: dict) -> bool:
-    """Release labels require a tagged or released state for automatic publication."""
-    return (candidate["state"] in {"released", "tagged"}
-            or (candidate["category"] != "release" and "release" not in candidate["tags"]))
-
-
-# Final checks (docs/FINAL_REVIEW.md#final-checks). Each completed-action word, with the
-# imperative that states the same change in a merged merge request's title.
-DONE = {"removed": "remove", "removes": "remove", "fixed": "fix", "patched": "patch", "resolved": "resolve",
-        "deployed": "deploy", "deploys": "deploy", "disabled": "disable", "disables": "disable",
-        "revoked": "revoke", "revokes": "revoke", "rotated": "rotate", "rotates": "rotate",
-        "shipped": "ship", "ships": "ship"}
-_DONE_WORD = re.compile(r"\b(" + "|".join(DONE) + r")\b(?!-)")
-_HEDGED = re.compile(r"(?:plausib|suspect|possib|potential|alleg|unconfirmed|likely|(?:may|might|could)\s+(?:have\s+)?be(?:en)?)"
-                     r"\w*\s+(?:\w+\s+){0,2}(?:compromis|hack|breach)")
-_NEG_CLAUSE_CHAR = r"(?:(?!\b(?:but|however|although|though|yet|while|whereas)\b)[^.!?\n,;:])"
-_NEGATED_COMPROMISE_RE = re.compile(
-    rf"(?:\b(?:does\s+not|do\s+not|did\s+not|cannot|can\s+not|not|no|never|neither|nor|without)\b"
-    rf"{_NEG_CLAUSE_CHAR}{{0,55}}(?:\b(?:establish|prove|confirm|mean|indicate|show|suggest|evidence\s+of)\b{_NEG_CLAUSE_CHAR}{{0,40}})?"
-    rf"\b(?:malicious\s+control|compromis\w*|hack\w*|breach\w*)"
-    rf"|\b(?:rather\s+than|instead\s+of|not\s+evidence\s+of)\b{_NEG_CLAUSE_CHAR}{{0,30}}\b(?:malicious\s+control|compromis\w*|hack\w*|breach\w*))",
-    re.IGNORECASE,
-)
-_COMPROMISE = re.compile(r"compromis|hack|breach")
-_QUALIFIED = re.compile(r"suspect|report|plausib|possib|potential|alleg|concern|unconfirmed|likely|\b(?:may|might|could)\b")
-_UNGROUNDED_RELEASED_RE = re.compile(r"\breleased\b(?!-)")
-_UNGROUNDED_RELEASED_EXCUSE_RE = re.compile(
-    r"\b(?:not|never|yet|unreleased|will\s+be|would\s+be|may\s+be|could\s+be|might\s+be|should\s+be|"
-    r"to\s+be|until|before|once|when|if)\b(?:\s+(?:been|be|yet|officially|publicly|formally)){0,3}\s*$"
-)
-_SCALE_ENTITY_NOUNS = (
-    r"relays?|exits?|guards?|bridges?|clients?|users?|operators?|nodes?|"
-    r"servers?|hosts?|connections?|circuits?|instances?|authorities"
-)
-_SCALE_PLURAL_NOUNS = (
-    r"relays|exits|guards|bridges|clients|users|operators|nodes|"
-    r"servers|hosts|connections|circuits|instances|authorities"
-)
-_INVENTED_SCALE_WORD_RE = re.compile(
-    rf"\b(?P<scale>(?:several\s+(?:hundred|thousand)|tens\s+of\s+thousands|hundreds\s+of\s+thousands|"
-    rf"hundreds|thousands|millions|dozens))\s+(?:of\s+)?(?:[a-z]+\s+){{0,2}}?(?P<noun>{_SCALE_ENTITY_NOUNS})\b",
-    re.IGNORECASE,
-)
-_INVENTED_LARGE_NUM_RE = re.compile(
-    rf"\b(?P<num>\d{{1,3}}(?:,\d{{3}})+|\d{{3,}})\s+(?:(?:affected|active|honest|distinct|tor)\s+)?(?P<noun>{_SCALE_PLURAL_NOUNS})\b",
-    re.IGNORECASE,
-)
-_SCALE_ID_PREFIX_RE = re.compile(
-    r"(?:\b(?:proposal|trove|cve|issue|ticket|mr|pr|rfc|port|version|no|v)\.?\s*[-#:]?\s*$|[#\-]\s*$|\d\.$)",
-    re.IGNORECASE,
-)
-_PROOF_ENTITY_NUM_RE = re.compile(
-    rf"\b(?P<num>\d+)\s+(?:[a-z]+\s+){{0,2}}?(?P<noun>{_SCALE_ENTITY_NOUNS})\b",
-    re.IGNORECASE,
-)
-_BROWSER_DELIVERY_RE = re.compile(
-    r"(?:"
-    r"\btor\s+browser(?:\s+users?)?(?:\s+and\s+[^.!?\n]{0,40})?\s+"
-    r"(?:will\s+(?:receive|get|ship|include|bundle|deliver)|(?:receives?|gets?|ships?|includes?|bundles?|delivers?)\s+"
-    r"(?:the\s+|this\s+|a\s+)?(?:fix|patch|update|release))\b"
-    r"|\b(?:fix|patch|update)\b[^.!?\n]{0,60}\b(?:will\s+be\s+|is\s+)?(?:shipped|delivered|included|bundled)\s+"
-    r"(?:in|with|to)\s+tor\s+browser\b"
-    r")",
-    re.IGNORECASE,
-)
-_BROWSER_SOURCE_DELIVERY_RE = re.compile(
-    r"(?:"
-    r"\btor\s+browser(?:\s+users?)?[^.!?\n]{0,80}\b(?:will\s+(?:receive|get|ship|include|bundle|deliver)|"
-    r"(?:receives?|gets?|ships?|shipped|includes?|included|bundles?|bundled|delivers?|delivered)\s+"
-    r"(?:the\s+|this\s+|a\s+)?(?:fix|patch|update|release))\b"
-    r"|\b(?:fix|patch|update)\b[^.!?\n]{0,60}\b(?:shipped|delivered|included|bundled)\s+(?:in|with|to)\s+tor\s+browser\b"
-    r")",
-    re.IGNORECASE,
-)
-_UNTRUSTED_INCIDENT_RE = re.compile(
-    r"\b(?:attack\w*|compromis\w*|deanonymiz\w*|exploit\w*|vulnerabilit\w*|bypass\w*|flood\w*|ddos|dos)\b"
-)
-_TOR_DEV_SPEC_RE = re.compile(
-    r"\[rfc\]|\bproposal[\s#-]+\d+\b|\bproposals/\d+\b|\binternet-draft\b|\bdraft-[a-z0-9]+-[a-z0-9-]+\b|\bietf\s+rfc\b"
-)
-_SPEC_CANDIDATE_RE = re.compile(r"\b(?:propos\w*|rfc\b|internet-draft|draft\b|specif\w*|design\w*)\b")
-_LIVE_INCIDENT_CLAIM_RE = re.compile(
-    r"\b(?:was|were|is|are|been|being|ongoing|active|actively|observed|experienc\w*|suffer\w*|hit|hitting|under)\s+"
-    r"(?:(?:\w+|[-/])\s+){0,3}(?:compromis\w*|hack\w*|breach\w*|tamper\w*|attack\w*|ddos|dos|flood\w*|exploit\w*|overload\w*)"
-    r"|\b(?:operators?|relay\s+operators?|sender|author|post|message|thread)\s+"
-    r"(?:reports?|reported|alleges?|alleged|claims?|claimed|describes?|described|suspects?|suspected)\s+"
-    r"(?:[^.;!?\n]{0,60}\b)?(?:compromis\w*|hack\w*|breach\w*|tamper\w*|attack\w*|ddos|dos|flood\w*|overload\w*|bypass\w*|exploit\w*)"
-    r"|\b(?:attackers?|adversar\w+|botnets?)\s+(?:(?:have|had|has|are|were|recently)\s+)?"
-    r"(?:flooded|attacked|compromised|exploited|bypassed|tampered|breached|overloaded|disrupted|targeted|hit|hitting)\b"
-)
-_ASSERTED_EVENT_RE = re.compile(
-    r"\b(?:(?:attackers?|adversar\w+|botnets?)\s+"
-    r"(?:floods?|attacks?|compromises?|exploits?|bypasses?|tampers?|breaches?|overloads?|disrupts?|targets?|hits?)"
-    r"|(?:attack\w*|flood\w*|ddos|dos|exploit\w*|compromis\w*|breach\w*|tamper\w*)\s+(?:(?:have|had|has)\s+)?"
-    r"(?:disrupt(?:ed|s)|target(?:ed|s)|overload(?:ed|s)|saturat(?:ed|es)|degrad(?:ed|es)|crash(?:ed|es)|"
-    r"struck|began|started|occurred|happened|hit|hits))\b"
-)
-_CONDITIONAL_PREFIX_RE = re.compile(r"\b(?:if|when|whenever|whether)\s+(?:(?:a|an|the)\s+)?$")
-_CLAUSE_SPLIT_RE = re.compile(
-    r"[.;!?]|\b(?:after|following|amid|during|because|since|while|whereas|although|though|but|yet)\b"
-)
-_DEFENSE_FRAMING_RE = re.compile(
-    r"\b(?:propos\w*|rfc\b|internet-draft|draft\b|specif\w*|defen[cs]\w*|mitigat\w*|prevent\w*|"
-    r"protect\w*|counter\w*|resistan\w*|harden\w*|rate[- ]limit\w*)\b"
-)
-_BYPASS_FRAMING_RE = re.compile(r"\b(?:propos\w*|rfc\b|internet-draft|draft\b|specif\w*|prevent\w*|close\w*|fix\w*)\b")
-
-
-def _plain(text: str) -> str:
-    """Text as the final checks match it: normalized as evidence is, with n't as " not"."""
-    return normalize_evidence(text).replace("n't", " not")
-
-
-def _has_live_incident_claim(text: str) -> bool:
-    if _LIVE_INCIDENT_CLAIM_RE.search(text):
-        return True
-    return any(
-        not _CONDITIONAL_PREFIX_RE.search(text[max(0, match.start() - 25) : match.start()])
-        for match in _ASSERTED_EVENT_RE.finditer(text)
-    )
-
-
-def _is_tor_dev_spec(sources: list[dict], candidate_text: str) -> bool:
-    norm_cand = _plain(candidate_text)
-    if not _SPEC_CANDIDATE_RE.search(norm_cand):
-        return False
-    for source in sources:
-        url = str(source.get("url") or "").lower()
-        if "tor-dev@lists.torproject.org" not in url:
-            continue
-        source_text = _plain(
-            (source.get("title") or "") + "\n" + "\n".join(p["text"] for p in source.get("passages") or ())
-        )
-        if _TOR_DEV_SPEC_RE.search(source_text) or _TOR_DEV_SPEC_RE.search(norm_cand):
-            return True
-    return False
-
-
-def _untrusted_incident_mention(raw_text: str) -> bool:
-    if _has_live_incident_claim(_plain(raw_text)):
-        return True
-    for line in raw_text.split("\n"):
-        field = _plain(line)
-        if _has_live_incident_claim(field):
-            return True
-        for match in _UNTRUSTED_INCIDENT_RE.finditer(field):
-            clause = _CLAUSE_SPLIT_RE.split(field[max(0, match.start() - 65) : match.start()])[-1]
-            framing = _BYPASS_FRAMING_RE if match.group(0).startswith("bypass") else _DEFENSE_FRAMING_RE
-            if not framing.search(clause):
-                return True
-    return False
-
-
-def _stated(text: str, word: str) -> bool:
-    return is_action_stated_in_source(text, word, base_forms=DONE)
-
-
-def _claimed_done(*texts: str) -> list[str]:
-    claimed = []
-    for raw in texts:
-        text = _plain(raw)
-        claimed += [
-            match[1]
-            for match in _DONE_WORD.finditer(text)
-            if not is_excused_done_verb(text, match.start(), match.end(), match[1])
-        ]
-    return claimed
-
-
-def _has_ungrounded_merged_release_claim(texts: tuple[str, ...], all_proof: str) -> bool:
-    """Return whether merged-only prose calls an unreleased change `released` without source proof."""
-    if is_action_stated_in_source(all_proof, "released", base_forms={"released": "release"}):
-        return False
-    for raw in texts:
-        text = _plain(raw)
-        for match in _UNGROUNDED_RELEASED_RE.finditer(text):
-            clause_before = re.split(
-                r"[.!?;,]|\b(?:and|but|while|whereas|although|though)\b",
-                text[max(0, match.start() - 80) : match.start()],
-            )[-1]
-            if not _UNGROUNDED_RELEASED_EXCUSE_RE.search(clause_before):
-                return True
-    return False
-
-
-def _norm_scale_noun(noun: str) -> str:
-    low = noun.lower()
-    if low == "authorities":
-        return "authority"
-    return low[:-1] if low.endswith("s") else low
-
-
-_SCALE_RANKS = (
-    "dozen",
-    "hundred",
-    "several_hundred",
-    "thousand",
-    "several_thousand",
-    "ten_thousand",
-    "hundred_thousand",
-    "million",
-)
-_SCALE_RANK_IDX = {kind: idx for idx, kind in enumerate(_SCALE_RANKS)}
-_SCALE_THRESHOLDS = {
-    "dozen": 24,
-    "hundred": 200,
-    "several_hundred": 300,
-    "thousand": 1000,
-    "several_thousand": 3000,
-    "ten_thousand": 20_000,
-    "hundred_thousand": 200_000,
-    "million": 1_000_000,
-}
-
-
-def _scale_word_kind(raw_scale: str) -> str:
-    tokens = raw_scale.lower().split()
-    joined = " ".join(tokens)
-    for phrase, kind in (
-        ("hundreds of thousands", "hundred_thousand"),
-        ("tens of thousands", "ten_thousand"),
-        ("several thousand", "several_thousand"),
-        ("several hundred", "several_hundred"),
-    ):
-        if phrase in joined:
-            return kind
-    for kind in ("million", "thousand", "hundred", "dozen"):
-        if kind in joined:
-            return kind
-    return joined
-
-
-def _has_invented_scale_count(texts: tuple[str, ...], all_proof: str) -> bool:
-    """Return whether candidate text asserts large entity counts absent from packet passages."""
-    norm_proof = re.sub(r"(?<=\d),(?=\d{3}\b)", "", all_proof)
-    proof_entity_pairs = {
-        (int(m.group("num")), _norm_scale_noun(m.group("noun")))
-        for m in _PROOF_ENTITY_NUM_RE.finditer(norm_proof)
-        if not _SCALE_ID_PREFIX_RE.search(norm_proof[max(0, m.start() - 24) : m.start()])
-    }
-    proof_scale_pairs = {
-        (_scale_word_kind(m.group("scale")), _norm_scale_noun(m.group("noun")))
-        for m in _INVENTED_SCALE_WORD_RE.finditer(norm_proof)
-    }
-    for raw in texts:
-        text = _plain(raw)
-        for match in _INVENTED_SCALE_WORD_RE.finditer(text):
-            kind = _scale_word_kind(match.group("scale"))
-            cand_noun = _norm_scale_noun(match.group("noun"))
-            threshold = _SCALE_THRESHOLDS.get(kind)
-            cand_rank = _SCALE_RANK_IDX.get(kind)
-            if threshold is not None and cand_rank is not None:
-                grounded_scale = any(
-                    pnoun == cand_noun and _SCALE_RANK_IDX.get(pkind, -1) >= cand_rank
-                    for pkind, pnoun in proof_scale_pairs
-                )
-                grounded_num = any(n >= threshold and pnoun == cand_noun for n, pnoun in proof_entity_pairs)
-                if not (grounded_scale or grounded_num):
-                    return True
-        for match in _INVENTED_LARGE_NUM_RE.finditer(text):
-            if _SCALE_ID_PREFIX_RE.search(text[max(0, match.start() - 24) : match.start()]):
-                continue
-            num_val = int(match.group("num").replace(",", ""))
-            cand_noun = _norm_scale_noun(match.group("noun"))
-            if num_val >= 100 and (num_val, cand_noun) not in proof_entity_pairs:
-                return True
-    return False
-
-
-def _has_ungrounded_browser_delivery(texts: tuple[str, ...], sources: list[dict], all_proof: str) -> bool:
-    """Return whether candidate claims Tor Browser users will receive a fix unsupported by daemon-only sources."""
-    if any(
-        isinstance(s, dict)
-        and (s.get("product") == "tor-browser" or "tor-browser" in str(s.get("url") or "").lower())
-        for s in sources
-    ):
-        return False
-    if _BROWSER_SOURCE_DELIVERY_RE.search(all_proof):
-        return False
-    return any(_BROWSER_DELIVERY_RE.search(raw) for raw in texts if isinstance(raw, str) and raw)
-
-
-def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> list[str]:
-    """Why a verified approval may not publish, as review_gate.HOLDS reasons; empty when it may.
-
-    The checks read only the candidate, its packet and the kind of source that wrote its
-    text, so every caller reaches the same answer, and none needs a model call."""
-    pkt = packet if packet is not None else prepared["packet"]
-    sources = pkt["sources"]
-    prior = (prepared.get("coverage") or {}).get("prior_story") or {} if prepared.get("mode") == "update" else None
-    limits = _allow_enriched_tag_confirmed(label_limits(sources), sources, prepared)
-    limits = _restrict_tag_only_release_state(limits, sources, prior=prior)
-    trove_item = any(is_trove_item(source) or source.get("mandatory_news_rule") == "trove" for source in sources)
-    official_release = any(
-        is_official_release_announcement(source)
-        or (source.get("authority") == "official" and source.get("kind") == "tag")
-        for source in sources
-    )
-    merged = _plain("\n".join(source["title"] for source in sources
-                              if source.get("kind") == "gitlab_mr" and source.get("upstream_state") == "merged"))
-    all_proof = _plain("\n".join(passage["text"] for source in sources for passage in source["passages"]))
-    if prepared.get("mode") == "update":
-        if prior.get("confidence") == "confirmed" and "confirmed" not in limits["confidence"]:
-            limits = {**limits, "confidence": [*limits["confidence"], "confirmed"]}
-        entry = candidate["updates"][-1]
-        exact_urls = {canonical_url(source["url"]) for source in entry["sources"]}
-        cited_urls = {url.split("#", 1)[0] for url in exact_urls}
-        cited_sources = [(source, source_url) for source in sources
-                         if (source_url := canonical_url(source["url"])).split("#", 1)[0] in cited_urls]
-        cited_units = [source for source, _ in cited_sources]
-        if cited_units:
-            limits = {**limits, "state": label_limits(cited_units)["state"]}
-            limits = _restrict_tag_only_release_state(limits, cited_units, prior=prior)
-        _widen_update_state(limits, cited_units or sources, prior, candidate.get("sources"))
-        claimed = (_claimed_done(entry["text"])
-                   if any(source.get("kind") == "gitlab_issue" for source, _ in cited_sources) else [])
-        proof = _plain("\n".join(
-            passage["text"] for source, source_url in cited_sources for passage in source["passages"]
-            if (canonical_url(passage["url"]) if "url" in passage else source_url) in exact_urls))
-        lead = _plain(entry["text"])
-        texts = (entry["text"],)
-        untrusted_claim = False
-    else:
-        proof = all_proof
-        texts = (candidate["title"], candidate["summary"], candidate["why_it_matters"])
-        payload_meta = prepared.get("payload")
-        if isinstance(payload_meta, dict) and "editorial_kind" in payload_meta:
-            is_issue_editorial = payload_meta["editorial_kind"] == "gitlab_issue"
-        else:
-            is_issue_editorial = bool(sources) and all(s.get("kind") == "gitlab_issue" for s in sources)
-        claimed = _claimed_done(*texts) if is_issue_editorial else []
-        prior_state = prepared.get("prior_state")
-        if prior_state in {"resolved", "fixed"} and any(
-            s.get("upstream_state") in {"closed", "merged"} for s in sources
-        ):
-            excused_words = {"resolved"} | ({"fixed"} if prior_state == "fixed" else set())
-            claimed = [word for word in claimed if word not in excused_words]
-        lead = _plain(candidate["title"])
-        community_list = bool(sources) and all(
-            source.get("authority") == "community" and LIST_ARCHIVE_HOST in str(source.get("url") or "")
-            for source in sources
-        )
-        cand_full = "\n".join(texts)
-        has_incident = community_list and _untrusted_incident_mention(cand_full)
-        untrusted_claim = has_incident or (
-            community_list
-            and bool({"security", "dos"} & {candidate["category"], *(candidate.get("tags") or ())})
-            and not _is_tor_dev_spec(sources, cand_full)
-        )
-    has_compromise_doubt = bool(_HEDGED.search(all_proof) or _NEGATED_COMPROMISE_RE.search(all_proof))
-    unhedged_badexit_compromise = (
-        "badexit" in all_proof
-        and has_compromise_doubt
-        and any(
-            _COMPROMISE.search(cleaned := _NEGATED_COMPROMISE_RE.sub(" ", _plain(t)))
-            and not _QUALIFIED.search(cleaned)
-            for t in texts
-        )
-    )
-    cleaned_lead = _NEGATED_COMPROMISE_RE.sub(" ", lead)
-    compromise_headline = bool(
-        (has_compromise_doubt and _COMPROMISE.search(cleaned_lead) and not _QUALIFIED.search(cleaned_lead))
-        or unhedged_badexit_compromise
-    )
-    is_alert = candidate.get("origin") == "network-health"
-    is_update = prepared.get("mode") == "update"
-    products = candidate.get("products", ())
-    merged_prose_release = (
-        not is_alert
-        and not is_update
-        and limits["state"] == ["merged"]
-        and _has_ungrounded_merged_release_claim(texts, all_proof)
-    )
-    return [reason for reason, held in (
-        ("completed_action", any(not (_stated(proof, word) or _stated(merged, DONE[word]) or _stated(merged, word)) for word in claimed)),
-        ("compromise_headline", compromise_headline),
-        ("confirmed_source", not is_alert and candidate["confidence"] not in limits["confidence"]),
-        ("merge_state", not is_alert and limits["state"] == ["merged"] and candidate["state"] != "merged"),
-        ("release_state", (not is_alert and limits["state"] != ["merged"] and candidate["state"] == "released" and "released" not in limits["state"]) or merged_prose_release),
-        ("shouting_caps", not is_alert and any(has_shouting_caps(text) for text in texts)),
-        ("malformed_version", not is_alert and any(has_malformed_tor_version(text, products) for text in texts)),
-        ("untrusted_operator_claim", not is_alert and untrusted_claim),
-        ("trove_category", not is_alert and not is_update and trove_item and candidate.get("category") not in ({"security", "release"} if official_release else {"security"})),
-        ("unsubstantiated_developer_role", not is_alert and has_unsubstantiated_developer_role(candidate, pkt, update=is_update) is not None),
-        ("invented_count", not is_alert and _has_invented_scale_count(texts, all_proof)),
-        ("ungrounded_delivery", not is_alert and _has_ungrounded_browser_delivery(texts, sources, all_proof)),
-    ) if held]
 
 
 _UNRELATED_EVENT_RE = re.compile(

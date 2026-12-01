@@ -278,6 +278,13 @@ website/RSS release.
 
 See [source coverage and remaining features](docs/SOURCE_COVERAGE.md).
 
+## Quality Architecture (Two Paths)
+
+Content quality is organized around two explicit, composable paths bridged by [`src/onionflash/pipeline.py`](src/onionflash/pipeline.py):
+
+- **Deterministic path (`src/onionflash/deterministic/`):** No-LLM source normalization and classification (`sources.py`), pre-draft triage, cooldowns, duplicate/stale/low-signal skips (`triage.py`), prose validators and normalizers (`prose.py`), strict source-bounded label/priority/state limits and closed-issue reconciliation (`labels.py`), and fail-closed `final_holds` verification guards (`guards.py`).
+- **Non-deterministic path (`src/onionflash/nondeterministic/`):** Shared prompt builders (`prompts.py`, used by [`analyze.py`](src/onionflash/analyze.py) and [`refresh.py`](src/onionflash/refresh.py)) and bounded, quote-verified single-request comment-batch digests with deterministic fallback (`digest.py`, used by [`analyze.py`](src/onionflash/analyze.py)); [`review.py`](src/onionflash/review.py) keeps independent prompt strings and verification contracts.
+
 ## Development
 
 ```sh
