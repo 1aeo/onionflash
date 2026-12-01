@@ -33,6 +33,9 @@ from .transport import HttpClient
 from .util import after, digest, now_iso
 
 MAX_CONCURRENT_LLM_ITEMS = 4
+REFRESH_RESERVE_MIN_BUDGET_SECONDS = 120
+REFRESH_RESERVE_MAX_SECONDS = 45.0
+REFRESH_RESERVE_FRACTION = 0.2
 _ORIG_ANALYZER = Analyzer
 _ORIG_REVIEWER = Reviewer
 _ORIG_PROCESS_ITEM = process_item
@@ -936,10 +939,11 @@ def run(config: dict, store: Store) -> dict:
         prefetched_calls = 0
         review_workers: list[Reviewer] = []
         review_workers_lock = threading.Lock()
+        active_deadline = [run_deadline]
 
         def _reviewer_factory():
             """Construct an isolated `Reviewer` for concurrent verification calls."""
-            worker = Reviewer(run_config, deadline=run_deadline)
+            worker = Reviewer(run_config, deadline=active_deadline[0])
             with review_workers_lock:
                 review_workers.append(worker)
             return worker
@@ -968,13 +972,35 @@ def run(config: dict, store: Store) -> dict:
                             "error": _unexpected_error(exc),
                         }
                 pending_rows = store.pending(run_config["llm"]["max_items_per_run"], now_iso())
+                refresh_enabled = (
+                    bool(run_config["llm"]["base_url"] or run_config["llm"].get("pool_base_urls"))
+                    or refresh.StoryRefresher is not _ORIG_REFRESHER
+                    or refresh.refresh_due_stories is not _ORIG_REFRESH_DUE_STORIES
+                )
+                refresh_policy_hash = review.policy_hash(run_config) if refresh_enabled else ""
+                refresh_reserved = (
+                    min(REFRESH_RESERVE_MAX_SECONDS, max(0.0, budget * REFRESH_RESERVE_FRACTION))
+                    if (
+                        refresh_enabled
+                        and endpoint_failures < 2
+                        and budget >= REFRESH_RESERVE_MIN_BUDGET_SECONDS
+                        and store.refresh_candidates(limit=1, policy_hash=refresh_policy_hash)
+                    )
+                    else 0.0
+                )
+                item_deadline = max(time.monotonic(), run_deadline - refresh_reserved) if refresh_reserved > 0 else run_deadline
+                active_deadline[0] = item_deadline
+                if hasattr(analyzer, "deadline"):
+                    analyzer.deadline = item_deadline
+                if hasattr(reviewer, "deadline"):
+                    reviewer.deadline = item_deadline
                 use_parallel = (
                     Analyzer is _ORIG_ANALYZER
                     and Reviewer is _ORIG_REVIEWER
                     and process_item is _ORIG_PROCESS_ITEM
                     and len(pending_rows) > 1
                     and endpoint_failures < 2
-                    and time.monotonic() < run_deadline
+                    and time.monotonic() < item_deadline
                 )
                 process_kwargs = _parallel_verify_kwargs(use_parallel, _reviewer_factory)
                 if use_parallel:
@@ -985,13 +1011,13 @@ def run(config: dict, store: Store) -> dict:
                         analyzer,
                         reviewer,
                         report,
-                        run_deadline=run_deadline,
+                        run_deadline=item_deadline,
                         endpoint_failures=endpoint_failures,
                         process_kwargs=process_kwargs,
                     )
                 else:
                     for row in pending_rows:
-                        if time.monotonic() >= run_deadline:
+                        if time.monotonic() >= item_deadline:
                             report["budget_reached"] = True
                             break
                         endpoint_failures, hit_budget = _run_process_item(
@@ -1008,16 +1034,16 @@ def run(config: dict, store: Store) -> dict:
                         if hit_budget:
                             break
                 reconcile_story_states(store.db, observed)
+                active_deadline[0] = run_deadline
+                if hasattr(analyzer, "deadline"):
+                    analyzer.deadline = run_deadline
+                if hasattr(reviewer, "deadline"):
+                    reviewer.deadline = run_deadline
                 refresh_calls = 0
                 if (
-                    not report["budget_reached"]
-                    and endpoint_failures < 2
+                    endpoint_failures < 2
                     and time.monotonic() < run_deadline
-                    and (
-                        bool(run_config["llm"]["base_url"] or run_config["llm"].get("pool_base_urls"))
-                        or refresh.StoryRefresher is not _ORIG_REFRESHER
-                        or refresh.refresh_due_stories is not _ORIG_REFRESH_DUE_STORIES
-                    )
+                    and refresh_enabled
                 ):
                     try:
                         review_params = (

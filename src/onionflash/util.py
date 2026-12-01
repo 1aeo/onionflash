@@ -1650,9 +1650,9 @@ _HOUSEKEEPING_SECURITY_SIGNAL_RE = re.compile(
     r"\[security\]"
     r"|\b(?:RUSTSEC-\d{4}-\d{4,}|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|CVE-\d{4}-\d{4,7}|TROVE-\d{4}-\d{3,5})\b"
     r"|\bsecurity\s+(?:fix(?:es)?|patch(?:es)?|updat(?:e|es|ing)|bump|releas(?:e|es)|advisor(?:y|ies)|issue|vulnerabilit\w*)\b"
-    r"|\b(?:vulnerabilit\w*|exploit\w*|deanonymiz\w*|out[- ]of[- ]bounds|use[- ]after[- ]free|buffer\s+overflow|remote\s+code(?:\s+execution)?)\b"
-    r"|\b(?:auth(?:entication|orization)?[- ]bypass\w*|access[- ]control[- ]bypass\w*|privilege\s+escalation)\b"
-    r"|\bbypass(?:es|ed|ing)?\s+(?:[a-z0-9_-]+\s+){0,2}(?:auth(?:entication|orization)?|access[- ]control)\b"
+    r"|\b(?:vulnerabilit\w*|exploit\w*|deanonymiz\w*|uaf|out[- ]of[- ]bounds|use[- ]after[- ]free|(?:(?:heap|stack|integer)[- ]+)?buffer[- ]+overflow\w*|(?:heap|stack|integer)[- ]+overflow\w*|remote\s+code(?:\s+execution)?)\b"
+    r"|\bbypass(?:es|ed|ing)?\b"
+    r"|\bprivilege\s+escalation\b"
     r"|\bunauthenticated\s+(?:clients?|users?|requests?)?\s*access\b"
     r")",
     re.I,
@@ -1667,11 +1667,39 @@ _HOUSEKEEPING_RUNTIME_GUARD_RE = re.compile(
 )
 _HOUSEKEEPING_TITLE_PAT_RE = re.compile(
     r"(?:"
-    r"\brelease\s+checklist\b|\bversion\s+bump\b|\bbump(?:ing)?\s+(?:version|deps|dependencies)\b"
+    r"\brelease[- ]checklist\b|\bversion\s+bumps?\b|\bbump(?:s|ed|ing)?\s+(?:(?:[a-z0-9_.-]+\s+){0,2}versions?|deps|dependencies)\b"
     r"|^fix\s+(?:whitespace|formatting|lint(?:ing)?|clippy)\b|^bump\s+(?:cargo\.lock|lockfile)\b"
     r"|\b(?:cargo|package|yarn|poetry|uv)\.lock\b|\blockfile\b"
     r"|\b(?:dependabot|renovate)\b|^(?:chore|ci|typo|housekeeping|l10n|i18n|translations?)\s*:"
     r")|\bminor\s+typo\b|\bfix(?:es|ing)?\s+(?:a\s+)?typo\b",
+    re.I,
+)
+_PRIVATE_SECURITY_TRACKING_TITLE_RE = re.compile(
+    r"\bprivate\s+security\s+patch[- ]tracking\s+for\b.*\brelease\b",
+    re.I,
+)
+_PRIVATE_TRACKING_META_SENTENCE_RE = re.compile(
+    r"^(?:"
+    r"(?:empty|meta|placeholder)?\s*(?:tracking\s+)?(?:issue\s+)?(?:for\s+)?private\s+security\s+patch(?:es|[- ]tracking)?(?:\s+for\b.*)?|"
+    r"(?:no|none)\s+(?:private\s+)?security\s+patches?(?:\s+(?:yet|needed|scheduled|currently|so\s+far))?|"
+    r"placeholder(?:\s+issue)?|"
+    r"none(?:\s+yet)?|n/?a|tbd|nothing\s+to\s+track|"
+    r"see\s+(?:the\s+)?release\s+checklist"
+    r")[.!\s]*$",
+    re.I,
+)
+_PRIVATE_TRACKING_DISALLOWED_RE = re.compile(
+    r"(?:"
+    r"\b(?:TROVE-\d{4}-\d{3,5}|CVE-\d{4}-\d{4,7}|RUSTSEC-\d{4}-\d{4,}|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})\b"
+    r"|\b(?:vulnerabilit\w*|exploit\w*|deanonymiz\w*|uaf|use[- ]after[- ]free|"
+    r"(?:(?:heap|stack|integer)[- ]+)?buffer[- ]+overflow\w*|(?:heap|stack|integer)[- ]+overflow\w*|out[- ]of[- ]bounds|null[- ]?(?:pointer|ptr)[- ]?deref\w*|"
+    r"remote\s+code|rce|bypass(?:es|ed|ing)?|privilege\s+escalation|race\s+condition|"
+    r"memory\s+(?:corruption|leak)|uninitialized|type\s+confusion|injection|traversal|"
+    r"arbitrary\s+(?:read|write|code)|advisory|embargo\w*|cvss|severity|"
+    r"security\s+(?:fix\w*|issue|bug|flaw|report|hole|advisor\w*)|"
+    r"affected\s+versions?|fixed\s+in|backport\w*|hotfix)\b"
+    r"|(?<!\w)!\d+\b|https?://|\bcommit\s+[0-9a-f]{7,}\b"
+    r")",
     re.I,
 )
 _COMMENT_OR_CHANGELOG_CHORE_RE = re.compile(
@@ -1741,11 +1769,39 @@ _METRICS_GUARD_PROTECTED_RE = re.compile(
 _CI_PIPELINE_CHORE_RE = re.compile(
     r"(?:"
     r"\bgoreleaser\s+job\b"
-    r"|\b(?:broken|fix(?:es|ing)?|update|skip|disable|repair)\s+(?:the\s+)?(?:ci(?:/cd)?|gitlab[- ]ci|github\s+actions?|pipeline)\s+"
-    r"(?:job|runner|stage|step|script|config|action)\b"
-    r"|\b(?:ci(?:/cd)?|gitlab[- ]ci|pipeline)\s+job\s+(?:fails?|failing|broken)\b"
+    r"|\b(?:broken|fix(?:es|ing)?|update|skip|disable|repair|run)\s+(?:the\s+)?(?:ci(?:/cd)?|gitlab[- ]ci|github\s+actions?|pipeline)\s+"
+    r"(?:job|jobs|runner|stage|step|script|config|action)\b"
+    r"|\b(?:ci(?:/cd)?|gitlab[- ]ci|pipeline)\s+jobs?\s+(?:fails?|failing|broken|run\s+only\s+on\s+nightly|only\s+on\s+nightly|on\s+nightly)\b"
+    r"|\b(?:nightly|scheduled)\s+ci(?:/cd)?\b"
+    r"|\bcargo-semver-checks\b"
     r"|^ci(?:\([^)]+\))?\s*:"
     r")",
+    re.I,
+)
+_BUILD_FIXUP_CHORE_RE = re.compile(
+    r"(?:"
+    r"\bfix\s*up\s+(?:[a-z0-9_./-]+\s+){0,2}cargo\s+features?\b"
+    r"|\bcargo\s+features?\s+(?:fix\s*up|cleanup)\b"
+    r"|\binvalid\s+submodule\b"
+    r"|\bsubmodule\b[^.!?\n]{0,60}\bref\b"
+    r")",
+    re.I,
+)
+_SEMVER_POLICY_CHORE_RE = re.compile(r"\bsemver\s+policy\b", re.I)
+_SEMVER_SUBSTANTIVE_GUARD_RE = re.compile(
+    r"\b(?:"
+    r"breaking\s+(?:release|change|api|bump)|api\s+break(?:age|ing)?|"
+    r"spec(?:ification)?\s+change|torspec|tor[- ]spec|"
+    r"new\s+release|security\s+release|released\s+v?\d+\.\d+"
+    r")\b",
+    re.I,
+)
+_NETDOC_CLEANUP_CHORE_RE = re.compile(
+    r"(?:\bparse2\b[^.!?\n]{0,40}\bnetdoc\s+elements?\b|\bnetdoc\s+elements?\b[^.!?\n]{0,40}\bparse2\b)",
+    re.I,
+)
+_NETDOC_CLEANUP_INTENT_RE = re.compile(
+    r"\b(?:clean\s*up|cleanup|refactor\w*|reorganiz\w*|convert\w*|migrat\w*|track(?:ing)?|meta[- ]?issue|umbrella|todos?|remaining)\b",
     re.I,
 )
 _FUZZ_OR_CI_SCAN_CHORE_RE = re.compile(
@@ -1966,6 +2022,19 @@ def item_pt_family(item: dict) -> str | None:
     return None
 
 
+def _is_empty_private_security_tracking(item: dict, cleaned_title: str, full_text: str) -> bool:
+    """Return True for empty/meta private security patch-tracking issues lacking concrete advisory details."""
+    if not _PRIVATE_SECURITY_TRACKING_TITLE_RE.search(cleaned_title):
+        return False
+    if _HOUSEKEEPING_RUNTIME_GUARD_RE.search(full_text) or _PRIVATE_TRACKING_DISALLOWED_RE.search(full_text):
+        return False
+    body = _source_body_text(item).strip()
+    if not body:
+        return True
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", body) if s.strip()]
+    return bool(sentences) and all(_PRIVATE_TRACKING_META_SENTENCE_RE.match(s) for s in sentences)
+
+
 def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
     """Return a deterministic housekeeping skip `(code, reason)` when safe, else None."""
     if not isinstance(item, dict) or item.get("kind") == "tag" or item.get("origin") == "network-health":
@@ -1985,13 +2054,23 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         return None
     full_text = _source_full_text(item)
     if (
+        is_dirauth_item(item)
+        and (
+            (labels & (_DIRAUTH_LABELS | {"directory authority"}))
+            or (_DIRAUTH_OPERATIONAL_TOPIC_RE.search(full_text) and not _DIRAUTH_CHORE_RE.search(full_text))
+        )
+    ):
+        return None
+    if item.get("authority") == "official" and item.get("kind") == "feed" and re.search(r"\brelease\s+notes\b", full_text, re.I):
+        return None
+    cleaned_title, _ = _strip_subject_prefixes(item.get("title"))
+    if _is_empty_private_security_tracking(item, cleaned_title, full_text):
+        return "skipped.gate.housekeeping", "Routine checklist or housekeeping item"
+    if (
         _HOUSEKEEPING_SECURITY_SIGNAL_RE.search(full_text)
         or (item_pt_family(item) is not None and _PT_HIGH_IMPACT_RE.search(full_text))
     ):
         return None
-    if is_dirauth_item(item) and _DIRAUTH_OPERATIONAL_TOPIC_RE.search(full_text) and not _DIRAUTH_CHORE_RE.search(full_text):
-        return None
-    cleaned_title, _ = _strip_subject_prefixes(item.get("title"))
     has_behavior_change = bool(
         _HOUSEKEEPING_BEHAVIOR_CHANGE_RE.search(full_text) or _TITLE_COMPOUND_CHANGE_RE.search(cleaned_title)
     )
@@ -2013,7 +2092,15 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
     author = str(item.get("author") or "").strip().lower()
     if _DEPENDENCY_CHORE_RE.search(cleaned_title) or author in _BOT_DEP_AUTHORS:
         return "skipped.gate.housekeeping", "Routine non-security dependency update"
-    if not has_fuzz_vuln and _CI_PIPELINE_CHORE_RE.search(cleaned_title):
+    if not has_fuzz_vuln and not has_behavior_change and not has_material_signal and _CI_PIPELINE_CHORE_RE.search(cleaned_title):
+        return "skipped.gate.housekeeping", "Routine CI or build pipeline housekeeping item"
+    if (
+        not has_fuzz_vuln
+        and not has_behavior_change
+        and not has_material_signal
+        and not has_runtime_fix
+        and _BUILD_FIXUP_CHORE_RE.search(cleaned_title)
+    ):
         return "skipped.gate.housekeeping", "Routine CI or build pipeline housekeeping item"
     if (
         not has_behavior_change
@@ -2024,8 +2111,26 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         and _fuzz_or_ci_scan_body_plumbing_only(item, cleaned_title)
     ):
         return "skipped.gate.housekeeping", "Routine CI or build pipeline housekeeping item"
-    if not has_fuzz_vuln and _HOUSEKEEPING_TITLE_PAT_RE.search(cleaned_title):
+    if not has_fuzz_vuln and not has_behavior_change and not has_material_signal and _HOUSEKEEPING_TITLE_PAT_RE.search(cleaned_title):
         return "skipped.gate.housekeeping", "Routine checklist or housekeeping item"
+    if (
+        not has_behavior_change
+        and not has_material_signal
+        and not has_runtime_fix
+        and not has_fuzz_vuln
+        and not _SEMVER_SUBSTANTIVE_GUARD_RE.search(full_text)
+        and _SEMVER_POLICY_CHORE_RE.search(cleaned_title)
+    ):
+        return "skipped.gate.housekeeping", "Routine documentation or policy housekeeping item"
+    if (
+        not has_behavior_change
+        and not has_material_signal
+        and not has_runtime_fix
+        and not has_fuzz_vuln
+        and _NETDOC_CLEANUP_CHORE_RE.search(cleaned_title)
+        and _NETDOC_CLEANUP_INTENT_RE.search(full_text)
+    ):
+        return "skipped.gate.housekeeping", "Routine internal refactor or TODO cleanup item"
     if (
         not has_behavior_change
         and not has_material_signal
@@ -2086,6 +2191,107 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
 
 
 TAG_ENRICHMENT_KINDS = frozenset({"release_notes", "compare"})
+REQUEUE_SKIPPED_COOLDOWN_SECONDS = 7 * 86400
+SKIPPED_COOLDOWN_CODES = frozenset({
+    "skipped.review.news_value",
+    "skipped.verification.news_value",
+    "skipped.gate.housekeeping",
+})
+_ESCALATION_LABELS = frozenset({"severity::high", "severity::critical", "security"})
+_ESCALATED_AUTHORITIES = frozenset({"official", "hackerone", "dirauth-operator", "tor-core"})
+_AUTHORITY_RANK = {
+    "community": 0,
+    "development": 1,
+    "telemetry": 1,
+    "trusted-operator": 2,
+    "tor-core": 3,
+    "project-sender": 3,
+    "dirauth-operator": 4,
+    "hackerone": 5,
+    "official": 6,
+}
+_REQUEUE_MR_REF_RE = re.compile(r"(?<!\w)!(\d+)\b|/merge_requests/(\d+)\b", re.I)
+_REQUEUE_COMMIT_SHA_RE = re.compile(
+    r"(?:/-/commit/|\bcommit\s+)([0-9a-f]{7,40})\b"
+    r"|(?<![0-9a-f-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)([0-9a-f]{7,40})\b(?![0-9a-f-])",
+    re.I,
+)
+_REQUEUE_RELEASE_VER_RE = re.compile(
+    r"\b(?:release|released|version|fixed\s+in|shipped\s+in)\s+v?(\d+\.\d+(?:\.\d+){0,2}(?:[-.]?(?:alpha|beta|rc|a)\.?\d*)?)\b",
+    re.I,
+)
+
+
+def _requeue_transition_evidence(item: dict) -> tuple[set[str], set[str], set[str]]:
+    """Extract MR references, commit SHAs, and release version mentions from `item`."""
+    _, full_text = _item_texts(item)
+    mrs = {m.group(1) or m.group(2) for m in _REQUEUE_MR_REF_RE.finditer(full_text)}
+    shas = {(m.group(1) or m.group(2)).lower() for m in _REQUEUE_COMMIT_SHA_RE.finditer(full_text)}
+    releases = set(release_mentions(item)) | {
+        m.group(1).lower() for m in _REQUEUE_RELEASE_VER_RE.finditer(full_text)
+    }
+    return mrs, shas, releases
+
+
+def is_within_skipped_cooldown(decided_at: str | None, last_seen: str | None, observed: str) -> bool:
+    """Return whether `observed` falls within the 7-day cooldown window anchored by `decided_at` (or `last_seen`)."""
+    anchor = decided_at if (isinstance(decided_at, str) and decided_at) else (
+        last_seen if (isinstance(last_seen, str) and last_seen) else None
+    )
+    if anchor is None:
+        return False
+    try:
+        return observed < after(REQUEUE_SKIPPED_COOLDOWN_SECONDS, anchor)
+    except ValueError:
+        return False
+
+
+def has_material_requeue_escalation(
+    old: dict,
+    item: dict,
+    *,
+    check_requested: bool = False,
+    dirauth_users: Iterable[str] | None = None,
+    tor_core_users: Iterable[str] | None = None,
+) -> bool:
+    """Return whether `item` carries a material escalation over `old` justifying skipped-item re-queue."""
+    if check_requested:
+        return True
+    if not isinstance(old, dict) or not isinstance(item, dict):
+        return False
+    if set(trove_ids(item)) - set(trove_ids(old)):
+        return True
+    if set(cve_ids(item)) - set(cve_ids(old)):
+        return True
+    if (folded_labels(item) - folded_labels(old)) & _ESCALATION_LABELS:
+        return True
+    old_dirauth = {
+        n.get("id")
+        for n in (old.get("dirauth_notes") or ())
+        if isinstance(n, dict) and isinstance(n.get("id"), str)
+    }
+    new_dirauth = {
+        n.get("id")
+        for n in (item.get("dirauth_notes") or ())
+        if isinstance(n, dict) and isinstance(n.get("id"), str)
+    }
+    if new_dirauth - old_dirauth:
+        return True
+    old_auth = effective_authority(old, dirauth_users, tor_core_users)
+    new_auth = effective_authority(item, dirauth_users, tor_core_users)
+    if (
+        new_auth in _ESCALATED_AUTHORITIES
+        and _AUTHORITY_RANK.get(new_auth or "", 0) > _AUTHORITY_RANK.get(old_auth or "", 0)
+    ):
+        return True
+    old_state = old.get("upstream_state") if isinstance(old.get("upstream_state"), str) else ""
+    new_state = item.get("upstream_state") if isinstance(item.get("upstream_state"), str) else ""
+    if new_state and old_state != new_state:
+        old_mrs, old_shas, old_releases = _requeue_transition_evidence(old)
+        new_mrs, new_shas, new_releases = _requeue_transition_evidence(item)
+        if (new_mrs - old_mrs) or (new_shas - old_shas) or (new_releases - old_releases):
+            return True
+    return False
 
 
 def tag_enrichment_kind(item: dict) -> str | None:

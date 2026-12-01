@@ -18,9 +18,11 @@ from urllib.parse import unquote, urlsplit
 
 from .transport import DeadlineReached, FetchError, HttpClient
 from .util import (
-    GITLAB_PROJECT_PATH, after, backoff_until, canonical_url, digest, dirauth_user_set,
-    effective_authority, has_invalid_text_chars, is_valid_gitlab_user, normalize_evidence,
-    now_iso, plain_text, safe_canonical_url, saved_object, timestamp, valid_note_list,
+    GITLAB_PROJECT_PATH, SKIPPED_COOLDOWN_CODES, after, backoff_until, canonical_url, digest,
+    dirauth_user_set, effective_authority, gitlab_url_variants, has_invalid_text_chars,
+    has_material_requeue_escalation, is_housekeeping_item, is_valid_gitlab_user,
+    is_within_skipped_cooldown, normalize_evidence, now_iso, plain_text, safe_canonical_url,
+    saved_object, timestamp, valid_note_list,
 )
 
 
@@ -1088,6 +1090,114 @@ def _compose(
     return result
 
 
+def _story_refs(story: dict) -> tuple[list[str], list[str]]:
+    """Return `(item_ids, normalized_urls)` cited by one saved story dictionary."""
+    ids: list[str] = []
+    urls: list[str] = []
+
+    def _collect_url(raw_url: object) -> None:
+        if not isinstance(raw_url, str) or not raw_url:
+            return
+        clean = (safe_canonical_url(raw_url) or raw_url).split("#", 1)[0]
+        if clean:
+            urls.append(clean)
+
+    for entry in story.get("sources") or ():
+        if not isinstance(entry, dict):
+            continue
+        for key in ("id", "source_item_id"):
+            val = entry.get(key)
+            if isinstance(val, str) and val:
+                ids.append(val)
+        _collect_url(entry.get("url"))
+    for upd in story.get("updates") or ():
+        if not isinstance(upd, dict):
+            continue
+        for cs in upd.get("sources") or ():
+            if isinstance(cs, dict):
+                _collect_url(cs.get("url"))
+    return ids, urls
+
+
+def _story_citation_index(db) -> tuple[set[str], set[str]]:
+    """Build `(cited_ids, cited_urls)` across all saved stories once per candidate pass."""
+    cited_ids: set[str] = set()
+    cited_urls: set[str] = set()
+    for (blob,) in db.execute("SELECT CAST(payload AS BLOB) FROM stories WHERE typeof(payload)='text'"):
+        story = saved_object(blob)
+        if not isinstance(story, dict):
+            continue
+        ids, urls = _story_refs(story)
+        cited_ids.update(ids)
+        for url in urls:
+            cited_urls.add(url)
+            cited_urls.update(gitlab_url_variants(url))
+    return cited_ids, cited_urls
+
+
+def _item_matches_story_citations(cited_ids: set[str], cited_urls: set[str], item_id: str, item_url: str | None) -> bool:
+    """Return whether `item_id` or `item_url` matches the precomputed story citation sets."""
+    if item_id in cited_ids:
+        return True
+    if not isinstance(item_url, str) or not item_url:
+        return False
+    clean = (safe_canonical_url(item_url) or item_url).split("#", 1)[0]
+    if clean in cited_urls:
+        return True
+    return any(variant in cited_urls for variant in gitlab_url_variants(item_url))
+
+
+def _is_cited_by_any_story(db, item_id: str, item_url: str | None = None) -> bool:
+    """Return whether any row in `stories` cites `item_id` or `item_url`."""
+    bases = gitlab_url_variants(item_url) if item_url else set()
+    if not bases and isinstance(item_url, str) and item_url:
+        bases = {(safe_canonical_url(item_url) or item_url).split("#", 1)[0]}
+    for (blob,) in db.execute("SELECT CAST(payload AS BLOB) FROM stories WHERE typeof(payload)='text'"):
+        story = saved_object(blob)
+        if not isinstance(story, dict):
+            continue
+        ids, urls = _story_refs(story)
+        if item_id in ids or (bases and any(url in bases for url in urls)):
+            return True
+    return False
+
+
+def _is_suppressed_dead_item(
+    db,
+    item_id: str,
+    status_val: str | None,
+    last_seen: str | None,
+    old: dict | None,
+    item: dict,
+    observed: str,
+    *,
+    dirauth_users=None,
+    tor_core_users=None,
+) -> bool:
+    """Return True when a standalone skipped/ignored/rejected item should not schedule a fresh comment check."""
+    if isinstance(old, dict) and has_material_requeue_escalation(
+        old,
+        item,
+        dirauth_users=dirauth_users,
+        tor_core_users=tor_core_users,
+    ):
+        return False
+    if is_housekeeping_item(item) is not None:
+        return True
+    latest = db.execute(
+        "SELECT code, decided_at FROM decision_log WHERE item_id=? ORDER BY id DESC LIMIT 1",
+        (item_id,),
+    ).fetchone()
+    if latest is None:
+        return False
+    code = latest["code"]
+    if status_val == "rejected":
+        return True
+    if isinstance(code, str) and code in SKIPPED_COOLDOWN_CODES:
+        return is_within_skipped_cooldown(latest["decided_at"], last_seen, observed)
+    return False
+
+
 def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=None, tor_core_users=None):
     """Keep the verified snapshot on a REST refresh; Store.ingest rejects stale revisions.
 
@@ -1096,7 +1206,7 @@ def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=N
     if item.get("kind") != "gitlab_issue" or not source.get("gitlab_project"):
         return item
     row = store.db.execute(
-        "SELECT id,CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload FROM items WHERE url=?",
+        "SELECT id,status,story_id,last_seen,CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload FROM items WHERE url=?",
         (item["url"],),
     ).fetchone()
     if row is None:
@@ -1111,10 +1221,27 @@ def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=N
     )
     current = valid_notes and old.get("comments_source_key") == key
     if observed and (not current or item["updated_at"] > old["comments_checked_at"]):
-        with store.db:
-            _request(store.db, row["id"], key, observed)
-        if not current:
-            store._comment_requests[row["id"]] = observed
+        suppress_request = (
+            row["story_id"] is None
+            and row["status"] in {"skipped", "ignored", "rejected"}
+            and not _is_cited_by_any_story(store.db, row["id"], item.get("url"))
+            and _is_suppressed_dead_item(
+                store.db,
+                row["id"],
+                row["status"],
+                row["last_seen"],
+                old if old else None,
+                item,
+                observed,
+                dirauth_users=dirauth_users,
+                tor_core_users=tor_core_users,
+            )
+        )
+        if not suppress_request:
+            with store.db:
+                _request(store.db, row["id"], key, observed)
+            if not current:
+                store._comment_requests[row["id"]] = observed
     if not current:
         return item
     seeded_item = {**item, **({"dirauth_notes": old["dirauth_notes"]} if "dirauth_notes" in old else {})}
@@ -1167,10 +1294,64 @@ def _candidates(store, source, observed, key):
     select = f"SELECT {columns} FROM items i LEFT JOIN comment_cache c ON c.item_id=i.id WHERE i.source_id=? AND " + due + unlocked
     args = (source["id"], key, observed)
     # Serve explicit requests and unpublished retry backoffs; CROSS JOIN keeps comment_cache outer.
-    requested = store.db.execute(
-        f"SELECT {columns} FROM comment_cache c CROSS JOIN items i ON i.id=c.item_id WHERE c.next_fetch_at<=? AND i.source_id=?"
-        " AND (c.next_fetch_at<=c.checked_at OR (c.failures>0 AND i.story_id IS NULL))" + unlocked +
-        " ORDER BY i.status<>'pending',c.next_fetch_at,i.id LIMIT ?", (observed, source["id"], limit)).fetchall()
+    cited_by_story = (
+        "EXISTS("
+        "  SELECT 1 FROM stories s WHERE typeof(s.payload)='text' AND ("
+        "    instr(s.payload, i.id) > 0 OR instr(s.payload, i.url) > 0 "
+        "    OR instr(s.payload, replace(i.url, '/-/work_items/', '/-/issues/')) > 0 "
+        "    OR instr(s.payload, replace(i.url, '/-/issues/', '/-/work_items/')) > 0"
+        "  )"
+        ")"
+    )
+    dead_standalone = (
+        "i.story_id IS NULL AND i.status IN ('skipped','ignored','rejected') "
+        f"AND EXISTS(SELECT 1 FROM decision_log d WHERE d.item_id=i.id) AND NOT {cited_by_story}"
+    )
+    rejected_standalone = (
+        "i.story_id IS NULL AND i.status='rejected' "
+        f"AND EXISTS(SELECT 1 FROM decision_log d WHERE d.item_id=i.id) AND NOT {cited_by_story}"
+    )
+    requested = []
+    batch_size = max(limit * 4, 100)
+    offset = 0
+    story_citations: tuple[set[str], set[str]] | None = None
+    while len(requested) < limit:
+        raw_requested = store.db.execute(
+            f"SELECT {columns},i.status AS _status,i.story_id AS _story_id,i.url AS _url,i.last_seen AS _last_seen "
+            f"FROM comment_cache c CROSS JOIN items i ON i.id=c.item_id WHERE c.next_fetch_at<=? AND i.source_id=?"
+            f" AND (c.next_fetch_at<=c.checked_at OR (c.failures>0 AND i.story_id IS NULL AND NOT ({dead_standalone})))"
+            f" AND NOT ({rejected_standalone})"
+            + unlocked +
+            " ORDER BY i.status<>'pending',c.next_fetch_at,i.id LIMIT ? OFFSET ?",
+            (observed, source["id"], batch_size, offset),
+        ).fetchall()
+        if not raw_requested:
+            break
+        for req_row in raw_requested:
+            entry = {k: req_row[k] for k in ("id", "content_hash", "payload")}
+            if req_row["_story_id"] is None and req_row["_status"] in {"skipped", "ignored", "rejected"}:
+                if story_citations is None:
+                    story_citations = _story_citation_index(store.db)
+                if (
+                    not _item_matches_story_citations(*story_citations, req_row["id"], req_row["_url"])
+                    and (parsed_req := saved_object(req_row["payload"])) is not None
+                    and _is_suppressed_dead_item(
+                        store.db,
+                        req_row["id"],
+                        req_row["_status"],
+                        req_row["_last_seen"],
+                        parsed_req,
+                        parsed_req,
+                        observed,
+                    )
+                ):
+                    continue
+            requested.append(entry)
+            if len(requested) >= limit:
+                break
+        if len(raw_requested) < batch_size:
+            break
+        offset += len(raw_requested)
     recent = store.db.execute(select + " AND i.status='pending' AND i.last_seen>=? ORDER BY i.priority_score DESC,i.last_seen DESC,i.id LIMIT ?",
                              (*args, after(-CANDIDATE_DAYS * 86400, observed), limit)).fetchall()
     developing_expr = (

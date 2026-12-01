@@ -18,9 +18,11 @@ from .candidate import ReviewRequired, item_source
 from .comments import analysis_context
 from .schema import SHA256_RE, STORY_ID_RE
 from .util import (
-    after, backoff_until, canonical_json, digest, is_dirauth_item, is_hackerone_item,
-    is_pt_high_impact, is_tor_core_item, is_trove_item, item_cluster, item_identity,
-    now_iso, safe_canonical_url, saved_object, strict_json, tag_enrichment_kind, timestamp, valid_note_list,
+    REQUEUE_SKIPPED_COOLDOWN_SECONDS, SKIPPED_COOLDOWN_CODES, after, backoff_until, canonical_json,
+    digest, has_material_requeue_escalation, is_dirauth_item, is_hackerone_item,
+    is_housekeeping_item, is_pt_high_impact, is_tor_core_item, is_trove_item,
+    is_within_skipped_cooldown, item_cluster, item_identity, now_iso, safe_canonical_url,
+    saved_object, strict_json, tag_enrichment_kind, timestamp, valid_note_list,
 )
 
 TAG_PRIORITY = 5  # queue floor for deterministic tag notices
@@ -328,7 +330,19 @@ _CONFIRMED_FIX_RE = re.compile(
     r"|\b(?:fixed|resolved|closed)\s+(?:by|in|via)\s+(?:https://\S+/-/merge_requests/\d+|!\d+|[0-9a-f]{7,40}\b)"
     r"|\b(?:https://\S+/-/merge_requests/\d+|fix\s+(?:mr|merge\s+request|patch))\s+(?:was|has\s+been)?\s*merged\b"
     r"|\bmerged\s+(?:the\s+)?fix\b"
+    r"|\bclos(?:ed|ing)\b[^.!?\n]{0,60}\bas\s+fixed\b"
+    r"|\b(?:addressed|fixed|resolved|closed|merged|landed|applied)\s+(?:via|in|with|through|by)\s+(?:a\s+|the\s+)?private\s+fix\s+(?:mr|merge\s+request|patch)\b"
+    r"|\bprivate\s+fix\s+(?:mr|merge\s+request|patch)\s+(?:was|has\s+been|is\s+now)?\s*(?:merged|landed|applied)\b"
+    r"|\b(?:fixed|merged)\s+in\s+(?:a\s+)?private\b"
     r")",
+    re.IGNORECASE,
+)
+_MERGED_TO_FIXED_CUE_RE = re.compile(
+    r"\b(?:fixed\s+in|fix\s+reported\s+in|patched\s+in|resolved\s+in)\b",
+    re.IGNORECASE,
+)
+_MR_REF_OR_PATH_RE = re.compile(
+    r"(?<!\w)!\d+\b|/merge_requests/",
     re.IGNORECASE,
 )
 _NEGATED_OR_PROSPECTIVE_FIX_RE = re.compile(
@@ -458,7 +472,7 @@ def _collect_reconcile_texts(payload: dict, gitlab_items: list[dict]) -> tuple[s
 def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
     """Return the deterministic reconciled state for `payload`, or None when unchanged."""
     old_state = payload.get("state")
-    if not isinstance(old_state, str) or old_state not in {"developing", "fixed"}:
+    if not isinstance(old_state, str) or old_state not in {"developing", "fixed", "merged"}:
         return None
     linked_payloads: list[tuple[str, dict]] = []
     for item_row in linked_rows:
@@ -466,6 +480,34 @@ def _reconcile_target_state(payload: dict, linked_rows: list) -> str | None:
         if item_payload is None:
             return None
         linked_payloads.append((item_row["status"], item_payload))
+
+    if old_state == "merged":
+        if any(p.get("kind") == "gitlab_mr" for _, p in linked_payloads):
+            return None
+        raw_sources = payload.get("sources")
+        sources_list = raw_sources if isinstance(raw_sources, list) else ()
+        source_texts: list[str] = []
+        for src in sources_list:
+            if not isinstance(src, dict):
+                continue
+            if src.get("kind") == "gitlab_mr":
+                return None
+            for key in ("url", "title"):
+                if isinstance(val := src.get(key), str) and val:
+                    source_texts.append(val)
+        for _, p in linked_payloads:
+            if isinstance(url := p.get("url"), str) and url:
+                source_texts.append(url)
+        combined, _ = _collect_reconcile_texts(payload, [p for _, p in linked_payloads])
+        all_mr_probe = "\n".join((*source_texts, combined))
+        if _MR_REF_OR_PATH_RE.search(all_mr_probe):
+            return None
+        prose = "\n".join(
+            part for part in (payload.get("title"), payload.get("summary")) if isinstance(part, str) and part
+        )
+        if not _has_non_fix_closure(prose) and _has_asserted_match(_MERGED_TO_FIXED_CUE_RE, combined):
+            return "fixed"
+        return None
 
     if old_state == "fixed":
         prose = "\n".join(
@@ -539,7 +581,7 @@ def reconcile_story_states(db, observed: str, *, _complete=None) -> dict:
         if payload is None or payload.get("origin") == "network-health":
             continue
         state = payload.get("state")
-        if not isinstance(state, str) or state not in {"developing", "fixed"}:
+        if not isinstance(state, str) or state not in {"developing", "fixed", "merged"}:
             continue
         checked += 1
         linked_rows = db.execute(
@@ -1071,10 +1113,12 @@ class Store:
         check_requested = (item.get("kind") == "gitlab_issue" and "comments_source_key" not in item
                            and self._comment_requests.pop(item_id, None) == observed)
         row = self.db.execute(
-            """SELECT content_hash,status,story_id,cluster_key,
+            """SELECT content_hash,status,story_id,cluster_key,last_seen,
                CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload FROM items WHERE id=?""",
             (item_id,),
         ).fetchone()
+        old = None
+        valid_old = False
         if row is not None:
             old = saved_object(row["payload"])
             if (
@@ -1086,7 +1130,9 @@ class Store:
             ):
                 return False
             requested = "SELECT 1 FROM comment_cache WHERE item_id=? AND (failures>0 OR next_fetch_at<=checked_at)"
-            if _is_compacted_saved_item(self.db, item_id, row, old):
+            is_compacted = _is_compacted_saved_item(self.db, item_id, row, old)
+            valid_old = not is_compacted and _valid_saved_item(old)
+            if is_compacted:
                 body = item.get("source_content", item.get("content"))
                 rehydrated = {**old, "content": body} if isinstance(body, str) else None
                 same_body = rehydrated is not None and item_hash(rehydrated) == row["content_hash"]
@@ -1116,7 +1162,7 @@ class Store:
                                 (json.dumps({**old, "closed_at": closed_at, "updated_at": item["updated_at"]}, ensure_ascii=False), item_id),
                             )
                     return False
-            elif not _valid_saved_item(old):
+            elif not valid_old:
                 logging.getLogger(__name__).warning("Replacing damaged saved item %s", item_id)
                 if row["content_hash"] == content_hash or (row["status"] != "pending" and check_requested
                                                            and self.db.execute(requested, (item_id,)).fetchone()):
@@ -1141,6 +1187,57 @@ class Store:
         effective_users = self.dirauth_users if dirauth_users is None else dirauth_users
         effective_tor_core = self.tor_core_users if tor_core_users is None else tor_core_users
         score = item_priority(item, effective_users, effective_tor_core)
+        if (
+            row is not None
+            and valid_old
+            and row["story_id"] is None
+            and row["status"] in {"skipped", "ignored"}
+        ):
+            escalated = has_material_requeue_escalation(
+                old,
+                item,
+                check_requested=check_requested,
+                dirauth_users=effective_users,
+                tor_core_users=effective_tor_core,
+            )
+            suppress_requeue = False
+            if not escalated:
+                if is_housekeeping_item(item) is not None:
+                    suppress_requeue = True
+                else:
+                    latest_decision = self.db.execute(
+                        "SELECT code, decided_at FROM decision_log WHERE item_id=? ORDER BY id DESC LIMIT 1",
+                        (item_id,),
+                    ).fetchone()
+                    latest_code = latest_decision["code"] if latest_decision is not None else None
+                    if (
+                        isinstance(latest_code, str)
+                        and latest_code in SKIPPED_COOLDOWN_CODES
+                        and self.db.execute("SELECT 1 FROM stories WHERE cluster_key=?", (cluster,)).fetchone() is None
+                        and is_within_skipped_cooldown(latest_decision["decided_at"], row["last_seen"], observed)
+                    ):
+                        suppress_requeue = True
+            if suppress_requeue:
+                try:
+                    with self.db:
+                        self.db.execute(
+                            """UPDATE items
+                               SET url=?,source_id=?,payload=?,content_hash=?,cluster_key=?,last_seen=?,priority_score=?
+                               WHERE id=?""",
+                            (
+                                item["url"],
+                                item["source_id"],
+                                json.dumps(item, ensure_ascii=False),
+                                content_hash,
+                                cluster,
+                                observed,
+                                score,
+                                item_id,
+                            ),
+                        )
+                except sqlite3.IntegrityError:
+                    logging.getLogger(__name__).warning("Skipping item %s with duplicate URL", item_id)
+                return False
         try:
             with self.db:
                 self.db.execute(

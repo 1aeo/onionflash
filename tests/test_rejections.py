@@ -16,7 +16,7 @@ from onionflash import cli, editorial, rejection, review, review_gate
 from onionflash.analyze import AnalysisError, cache_key
 from onionflash.config import DEFAULTS
 from onionflash.store import Store
-from onionflash.util import after
+from onionflash.util import after, now_iso
 
 
 def _failed_pending(store, *, terminal=False):
@@ -744,7 +744,7 @@ def test_operator_retry_exemption_clears_after_terminal_decision_and_skips_stale
         assert same_skip["status"] == "ignored"
         assert review_gate._has_operator_retry(store.db, item_row(store, same_row["id"])) is False
 
-        later_ts = after(120, retry_at)
+        later_ts = after(8 * 86400, max(retry_at, now_iso()))
         edited_src = {**src, "content": "Minor upstream wording fix after terminal skip.", "updated_at": after(120, old_ts)}
         merged = comments.merge_cached_comments(store, edited_src, gitlab_source(), later_ts)
         assert store.ingest(merged, later_ts)
