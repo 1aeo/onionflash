@@ -1194,6 +1194,16 @@ _INCOMPLETE_PRIVATE_MR_RE = re.compile(
 )
 
 
+_NEXT_CLAUSE_SAME_MR_RE = re.compile(
+    r"^\s*(?:it|this|that|which|the\s+(?:private\s+)?(?:fix\s+)?mr)\b|\bprivate\s+(?:fix\s+)?mr\b",
+    re.IGNORECASE,
+)
+_SEPARATE_FOLLOWUP_RE = re.compile(
+    r"\b(?:follow[- ]?up|separate(?:ly)?|other|second|next|another|subsequent)\b",
+    re.IGNORECASE,
+)
+
+
 def _has_affirmative_fixed_version_cite(text: str) -> bool:
     for match in _FIXED_VERSION_CITE_RE.finditer(text):
         prefix = text[max(0, match.start() - 40) : match.start()]
@@ -1215,6 +1225,18 @@ def _has_closed_as_fixed(text: str) -> bool:
             sent_end = min(sent_end_candidates) if sent_end_candidates else len(text)
             if _INCOMPLETE_PRIVATE_MR_RE.search(text[sent_start:sent_end]):
                 continue
+            if sent_end < len(text) and text[sent_end] == ";":
+                next_end_candidates = [
+                    pos for sep in (".", "!", "?", ";", "\n") if (pos := text.find(sep, sent_end + 1)) != -1
+                ]
+                next_end = min(next_end_candidates) if next_end_candidates else len(text)
+                next_clause = text[sent_end + 1 : next_end]
+                if (
+                    _INCOMPLETE_PRIVATE_MR_RE.search(next_clause)
+                    and _NEXT_CLAUSE_SAME_MR_RE.search(next_clause)
+                    and not _SEPARATE_FOLLOWUP_RE.search(next_clause)
+                ):
+                    continue
         return True
     return False
 
