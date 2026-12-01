@@ -2059,8 +2059,12 @@ def repeats_covered_update(
     if prior_latest_neg - (probe_polarity & _UPDATE_NEG_MARKERS):
         return None
     if prior_neg_preds:
-        probe_neg_preds = {m.group("pred").casefold() for m in _UPDATE_NEGATED_PRED_RE.finditer(probe_text)}
-        probe_pos_preds = {m.group("pred").casefold() for m in _UPDATE_PRED_RE.finditer(probe_text)} - probe_neg_preds
+        neg_spans = {(nm.start("pred"), nm.end("pred")) for nm in _UPDATE_NEGATED_PRED_RE.finditer(probe_text)}
+        probe_pos_preds = {
+            m.group("pred").casefold()
+            for m in _UPDATE_PRED_RE.finditer(probe_text)
+            if (m.start("pred"), m.end("pred")) not in neg_spans
+        }
         if prior_neg_preds & probe_pos_preds:
             return None
     title_toks = _norm_update_tokens(raw_title)

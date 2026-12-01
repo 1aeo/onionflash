@@ -706,6 +706,15 @@ def test_repeats_covered_update_preserves_negations_and_reopenings():
     )
     assert review_gate.repeats_covered_update(bridge_reversal, prior_bridge_neg) is None
 
+    neg_body_pos_comment = item(
+        kind="gitlab_issue",
+        url="https://example.org/x",
+        title="Component X vulnerability reported",
+        content="Maintainer clarified component X is not vulnerable to malformed input.",
+        public_comments=[{"author": "maintainer", "body": "Correction: testing shows component X is vulnerable."}],
+    )
+    assert review_gate.repeats_covered_update(neg_body_pos_comment, prior_neg) is None
+
     new_title_update = item(
         url="https://example.org/x",
         title="Guard selection failures now affect 500 relays",
