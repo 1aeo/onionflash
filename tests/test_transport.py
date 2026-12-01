@@ -1115,7 +1115,7 @@ def test_sse_truncated_length_is_non_retryable_and_limits_fail_closed(completion
 
 def test_streaming_json_fallback_midstream_timeout_and_identity_parity(completion_client):
     """Support plain JSON fallback responses, mid-stream SSE ReadTimeouts, and preserve policy_hash/cache_key."""
-    baseline_policy = "57849ddb3fdc8534dfe77e4e02b6868b808f061357899206c6350408c6b14c68"
+    baseline_policy = "aba1945138ade0bca93bfd2667a47913a25670e7aa64d3ae88aabc515c4a5448"
     assert review.policy_hash(copy.deepcopy(DEFAULTS)) == baseline_policy
     cfg_pool_empty = copy.deepcopy(DEFAULTS)
     cfg_pool_empty["llm"]["pool_base_urls"] = []

@@ -16,7 +16,7 @@ from .sources import (
     is_trove_item,
     source_full_text,
 )
-from ..util import LIST_ARCHIVE_HOST, canonical_url, normalize_evidence
+from ..util import LIST_ARCHIVE_HOST, canonical_url, has_unnegated_match, normalize_evidence
 
 # ---------------------------------------------------------------------------
 # Completed-action (DONE) engine shared by analyze polish and final_holds
@@ -151,7 +151,7 @@ def _is_factual_sentence(text: str, sent_start: int, sent_end: int, start: int, 
 
 
 _PRENOMINAL_ADJ_DET_RE = re.compile(
-    r"\b(?:the|an?|this|that|these|those|each|every|any|some|no|such|its|their|our|my|your|per)\s+$",
+    r"\b(?:the|an?|each|every|any|some|no|such|its|their|our|my|your|per)\s+$",
     re.IGNORECASE,
 )
 _PASSIVE_OR_PERFECT_AUX_RE = re.compile(
@@ -575,8 +575,30 @@ def _has_invented_scale_count(texts: tuple[str, ...], all_proof: str) -> bool:
     return False
 
 
+_BROWSER_DELIVERY_NEG_RE = re.compile(
+    r"(?:\b(?:not|never|no|neither|nor|without|unless|will\s+not|won['’]?t|does\s+not|doesn['’]?t|"
+    r"did\s+not|didn['’]?t|is\s+not|isn['’]?t|are\s+not|aren['’]?t)\s*(?:be\s+|been\s+)?)$",
+    re.IGNORECASE,
+)
+_BROWSER_DELIVERY_INNER_NEG_RE = re.compile(
+    r"\b(?:not|never|neither|nor|won['’]?t|doesn['’]?t|didn['’]?t|isn['’]?t|aren['’]?t)\b",
+    re.IGNORECASE,
+)
+_BROWSER_DELIVERY_SENT_REJECT_RE = re.compile(
+    r"\bno\s+(?:fix|patch|update|release)\b[^.!?\n]{0,40}\b(?:ship|shipped|deliver|delivered|includ|included|receiv)\w*\b",
+    re.IGNORECASE,
+)
+
+
 def _has_ungrounded_browser_delivery(texts: tuple[str, ...], _sources: list[dict], all_proof: str) -> bool:
-    if _BROWSER_SOURCE_DELIVERY_RE.search(all_proof):
+    if has_unnegated_match(
+        all_proof,
+        _BROWSER_SOURCE_DELIVERY_RE,
+        neg_prefix_re=_BROWSER_DELIVERY_NEG_RE,
+        window_chars=48,
+        match_disqualifier_re=_BROWSER_DELIVERY_INNER_NEG_RE,
+        sentence_reject_re=_BROWSER_DELIVERY_SENT_REJECT_RE,
+    ):
         return False
     return any(_BROWSER_DELIVERY_RE.search(raw) for raw in texts if isinstance(raw, str) and raw)
 

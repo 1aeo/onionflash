@@ -320,8 +320,10 @@ approval is resumed. A failed check holds the item for the operator with its own
 - Confirmed needs an official announcement that is not a tag, or a merged merge
   request.
 - A story told only by merge requests is marked merged.
-- A story claiming `released` without an official release announcement, release tag, or
-  explicit closed-issue shipped release fix is held (`release_state`).
+- A story claiming `released` without a release-capable source (an official release
+  announcement, non-prerelease release tag, eligible feed/list source, or closed
+  GitLab issue explicitly stating the fix shipped in a named versioned release) is held
+  (`release_state`).
 - Calling a named person a developer without committed C-Tor code proof in the packet is
   held (`unsubstantiated_developer_role`).
 - Invented quantitative counts (`invented_count`) and ungrounded delivery-channel

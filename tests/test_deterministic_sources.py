@@ -1953,5 +1953,7 @@ def test_source_passage_dedup_proposals_refs_and_tails_speculative_guards():
         "content": "Tails 6.8 may fix the issue.",
     }
     assert tails_advisory_target_version(speculative_tails) is None
+    speculative_explicit_tails = {**speculative_tails, "content": "This issue may be fixed in Tails 6.8."}
+    assert tails_advisory_target_version(speculative_explicit_tails) is None
     affirmative_tails = {**speculative_tails, "content": "Fixed in Tails 6.8."}
     assert tails_advisory_target_version(affirmative_tails) == "6.8"

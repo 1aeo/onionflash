@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import re
+import socket
 import threading
 
 from . import comments as _comments, util as _util
@@ -770,7 +771,14 @@ class Analyzer(CompletionClient):
         return (
             type(self).complete is CompletionClient.complete
             and "complete" not in self.__dict__
-            and (self.client is None or isinstance(self.client, HttpClient))
+            and (
+                self.client is None
+                or (
+                    isinstance(self.client, HttpClient)
+                    and not self.client._injected_transport
+                    and self.client.policy.resolver is socket.getaddrinfo
+                )
+            )
         )
 
     def _non_thinking_llm(self, *, min_output_tokens: int = 0) -> dict:

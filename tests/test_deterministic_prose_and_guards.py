@@ -917,6 +917,7 @@ def test_edge_case_guards_labels_prose_repair_and_reconciliation():
     from onionflash.util import parse_point_version
 
     assert is_action_stated_in_source("the fixed buffer size is configurable.", "fixed") is False
+    assert is_action_stated_in_source("this fixed the crash in the parser.", "fixed") is True
     assert is_action_stated_in_source("the issue was fixed in the parser.", "fixed") is True
     assert _has_live_incident_claim("the proposal adds rate limits for when relays are under attack.") is False
     assert _has_live_incident_claim("relays are under attack.") is True
@@ -963,6 +964,14 @@ def test_edge_case_guards_labels_prose_repair_and_reconciliation():
     }
     assert "ungrounded_delivery" in final_holds(tb_delivery_cand, {"packet": tb_issue_pkt, "mode": "story"}, tb_issue_pkt)
 
+    tb_neg_pkt = {
+        "sources": [{
+            **tb_issue_pkt["sources"][0],
+            "passages": [{"id": "S1:P1", "text": "Tor Browser users will not receive the fix in this release."}],
+        }]
+    }
+    assert "ungrounded_delivery" in final_holds(tb_delivery_cand, {"packet": tb_neg_pkt, "mode": "story"}, tb_neg_pkt)
+
     question_issue = {
         "kind": "gitlab_issue",
         "upstream_state": "closed",
@@ -1007,7 +1016,7 @@ def test_edge_case_guards_labels_prose_repair_and_reconciliation():
             "published_at": "2026-11-01T00:00:00Z",
             "updated_at": "2026-11-01T00:00:00Z",
         },
-        {"title": "Tor relays see high CPU usage"},
+        {"title": "TROVE affects Tor relays"},
         packet=quoted_pkt,
     )
     assert "TROVE-2026-001" not in repaired["title"]

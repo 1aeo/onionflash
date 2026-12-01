@@ -857,3 +857,14 @@ def test_stale_release_issue_skip_ignores_other_product_versions_in_coverage():
         }]
     }
     assert review_gate.stale_release_issue_skip(None, tor_issue, coverage=mixed_cov) is None
+    empty_prod_cov = {
+        "recent": [{
+            "cluster_key": "release:other:1.0",
+            "products": [],
+            "state": "released",
+            "category": "release",
+            "title": "Orbot 0.4.9.16 released",
+            "summary": "Orbot 0.4.9.16 maintenance release.",
+        }]
+    }
+    assert review_gate.stale_release_issue_skip(None, tor_issue, coverage=empty_prod_cov) is None

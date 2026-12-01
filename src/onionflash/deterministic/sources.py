@@ -920,6 +920,8 @@ def tails_advisory_target_version(item: dict) -> str | None:
     clauses = [c.strip() for c in _TAILS_CLAUSE_SPLIT_RE.split(combined) if c.strip()]
     for clause in clauses:
         for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
+            if _TAILS_SPECULATIVE_FIX_RE.search(sub):
+                continue
             for pat in _TAILS_FIXED_EXPLICIT_PATTERNS:
                 for m in pat.finditer(sub):
                     if _VERSION.fullmatch(m.group(1)) and not _is_negated_tails_match(sub, m):
@@ -942,7 +944,7 @@ def tails_advisory_target_version(item: dict) -> str | None:
                 and not _TAILS_OTHER_PRODUCT_RE.search(sub)
             )
             prev_sub = sub
-            if not (has_tails or rel_to_tails):
+            if not (has_tails or rel_to_tails) or _TAILS_SPECULATIVE_FIX_RE.search(sub):
                 continue
             for pat in _TAILS_FIXED_GENERIC_PATTERNS:
                 for m in pat.finditer(sub):

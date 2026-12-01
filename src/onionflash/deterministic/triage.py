@@ -1001,7 +1001,7 @@ def _covered_release_versions(db, coverage: dict | None, product: str) -> set[tu
             and (parsed := parse_point_version(mention[len(prefix) :], product)) is not None
         }
         versions.update(product_versions)
-        if cluster_ver is None and not product_versions and (not prods or prods == {product}):
+        if cluster_ver is None and not product_versions and prods == {product}:
             for m in _ALL_POINT_VERSION_RE.finditer(blob):
                 if parsed := parse_point_version(m.group(1), product):
                     versions.add(parsed)
