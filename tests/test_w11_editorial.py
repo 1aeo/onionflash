@@ -443,6 +443,8 @@ def test_normalize_editorial_state_precision(monkeypatch):
         "Closed this issue in favor of a private fix MR; it is a WIP.",
         "The private fix MR was opened and will be merged.",
         "The private fix MR is expected to be merged in 0.4.9.17.",
+        "The private fix MR was a draft and has now been merged, but the merge was reverted and the bug remains unfixed.",
+        "The private fix MR was merged; however, the merge was rolled back and the bug remains unfixed.",
     ):
         closed_dup = item(
             kind="gitlab_issue",
