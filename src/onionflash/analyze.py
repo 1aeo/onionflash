@@ -1233,15 +1233,26 @@ _PRIOR_REVERT_PREFIX_RE = re.compile(
     r"\b(?:previously|formerly|earlier|initially|originally|once)\s+$",
     re.IGNORECASE,
 )
+_NEGATED_REVERT_PREFIX_RE = re.compile(
+    r"(?:\b(?:not(?:\s+yet)?|never|no)\s+(?:(?:be|been|got|gotten|is|was|were)\s+)?"
+    r"|\b(?:is|are|was|were|has|have|had|did|does|will|would|could|should|cannot)\s+(?:not|never)(?:\s+yet)?(?:\s+(?:be|been|got|gotten))?\s+"
+    r"|\bn['’]t\s+(?:(?:yet|be|been|got|gotten)\s+)*)$",
+    re.IGNORECASE,
+)
 
 
-def _has_reverted_or_unfixed(clause: str) -> bool:
+def _find_reverted_or_unfixed(clause: str) -> re.Match[str] | None:
     for m_rev in _REVERTED_OR_UNFIXED_RE.finditer(clause):
-        prefix = clause[max(0, m_rev.start() - 24) : m_rev.start()]
+        prefix = clause[max(0, m_rev.start() - 32) : m_rev.start()]
         if _PRIOR_REVERT_PREFIX_RE.search(prefix):
             continue
-        return True
-    return False
+        if (
+            re.match(r"^(?:reverted|rolled\s+back|backed\s+out)\b", m_rev.group(0), re.IGNORECASE)
+            and _NEGATED_REVERT_PREFIX_RE.search(prefix)
+        ):
+            continue
+        return m_rev
+    return None
 
 
 def _find_incomplete_private_mr(clause: str) -> re.Match[str] | None:
@@ -1252,7 +1263,7 @@ def _find_incomplete_private_mr(clause: str) -> re.Match[str] | None:
         )
         if is_past:
             m_comp = _LATER_COMPLETED_RE.match(clause, m_inc.end())
-            if m_comp and not _has_reverted_or_unfixed(clause[m_comp.end() :]):
+            if m_comp and not _find_reverted_or_unfixed(clause[m_comp.end() :]):
                 continue
         return m_inc
     return None
@@ -1276,7 +1287,7 @@ def _has_closed_as_fixed(text: str) -> bool:
         sent_start = max((text.rfind(sep, 0, match.start()) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
         sent_end_candidates = [pos for sep in (".", "!", "?", ";", "\n") if (pos := text.find(sep, match.end())) != -1]
         sent_end = min(sent_end_candidates) if sent_end_candidates else len(text)
-        if _has_reverted_or_unfixed(text[match.end() : sent_end]):
+        if _find_reverted_or_unfixed(text[match.end() : sent_end]):
             continue
         next_clause = ""
         if sent_end < len(text) and text[sent_end] == ";":
@@ -1285,12 +1296,11 @@ def _has_closed_as_fixed(text: str) -> bool:
             ]
             next_end = min(next_end_candidates) if next_end_candidates else len(text)
             next_clause = text[sent_end + 1 : next_end]
-            if _has_reverted_or_unfixed(next_clause) and not re.search(
-                r"\b(?:other|another|separate(?:ly)?|follow[- ]?up|second|next|subsequent)\b",
-                next_clause,
-                re.IGNORECASE,
-            ):
-                continue
+            m_rev = _find_reverted_or_unfixed(next_clause)
+            if m_rev:
+                m_sep = _SEPARATE_FOLLOWUP_RE.search(next_clause)
+                if not (m_sep and m_sep.start() < m_rev.start()):
+                    continue
         if "private" in match.group(0).lower():
             if _find_incomplete_private_mr(text[sent_start:sent_end]):
                 continue

@@ -405,6 +405,8 @@ def test_normalize_editorial_state_precision(monkeypatch):
     for completed_fix_content in (
         "The private fix MR was a draft and then merged.",
         "The private fix MR was a draft and has now been merged.",
+        "The private fix MR was merged and has not been reverted.",
+        "The private fix MR was merged; another MR was reverted.",
         "The private fix MR was merged; this other issue is still under review.",
     ):
         completed_fix_item = item(
@@ -445,6 +447,8 @@ def test_normalize_editorial_state_precision(monkeypatch):
         "The private fix MR is expected to be merged in 0.4.9.17.",
         "The private fix MR was a draft and has now been merged, but the merge was reverted and the bug remains unfixed.",
         "The private fix MR was merged; however, the merge was rolled back and the bug remains unfixed.",
+        "The private fix MR was merged; it was reverted by another maintainer.",
+        "The private fix MR was merged; it was reverted because of another MR.",
     ):
         closed_dup = item(
             kind="gitlab_issue",
