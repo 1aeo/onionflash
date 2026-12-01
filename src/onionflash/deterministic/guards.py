@@ -150,12 +150,40 @@ def _is_factual_sentence(text: str, sent_start: int, sent_end: int, start: int, 
     return re.search(r"(?<!-)\b(?:if|whether|unless)(?!-)\b", clause_after) is None
 
 
+_PRENOMINAL_ADJ_DET_RE = re.compile(
+    r"\b(?:the|an?|this|that|these|those|each|every|any|some|no|such|its|their|our|my|your|per)\s+$",
+    re.IGNORECASE,
+)
+_PASSIVE_OR_PERFECT_AUX_RE = re.compile(
+    r"\b(?:is|are|was|were|be|been|being|get|gets|got|have|has|had|remain|remains|remained|stay|stays|stayed)\s+"
+    r"(?:(?:already|now|also|newly|recently)\s+)?$",
+    re.IGNORECASE,
+)
+_POST_ADJECTIVE_NON_NOUN_RE = re.compile(
+    r"^(?:\s+(?:in|by|on|at|to|for|with|from|via|into|onto|upon|as|after|before|during|under|over|"
+    r"through|across|since|until|without|and|or|but|that|which|when|while|where|because|so|"
+    r"the|an?|this|that|upstream|privately|v?\d+(?:\.\d+)*\b|[#!]\d+\b)|[,.;:!?\n)\]]|\Z)",
+    re.IGNORECASE,
+)
+
+
+def _is_prenominal_participle(text: str, start: int, end: int, form: str) -> bool:
+    if not form.endswith("ed"):
+        return False
+    left = text[max(0, start - 40) : start]
+    if _PASSIVE_OR_PERFECT_AUX_RE.search(left) or not _PRENOMINAL_ADJ_DET_RE.search(left):
+        return False
+    return _POST_ADJECTIVE_NON_NOUN_RE.match(text[end : min(len(text), end + 30)]) is None
+
+
 def is_action_stated_in_source(source_plain: str, word: str, *, base_forms: dict[str, str] = DONE) -> bool:
     """Return whether `word` is stated in normalized `source_plain` without negation, modal, or request framing."""
     for form in STRICT_DONE_EQUIV_FORMS.get(word, (word,)):
         for match in re.finditer(rf"\b{form}\b(?!-)", source_plain):
             prev45 = source_plain[max(0, match.start() - 45) : match.start()]
             if _DONE_UNPROVEN_PREFIX_RE.search(prev45) or _REQUEST_OR_NEG_PREFIX_RE.search(prev45):
+                continue
+            if _is_prenominal_participle(source_plain, match.start(), match.end(), form):
                 continue
             sent_start, sent_end = _sentence_bounds(source_plain, match.start(), match.end())
             if _is_factual_sentence(source_plain, sent_start, sent_end, match.start(), match.end()):
@@ -215,7 +243,7 @@ _DEV_ORG_PREFIX = r"(?:Tor\s+Project|C[-\s]?Tor|Arti|Tor|Snowflake|WebTunnel|Lyr
 _DEV_NAME_TOKEN = r"(?:@[A-Za-z0-9_.-]+|[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*)?)"
 _PERSONAL_DEV_PREFIX_RE = re.compile(rf"\b(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\s+(?P<name>{_DEV_NAME_TOKEN})")
 _PERSONAL_DEV_APPOSITIVE_RE = re.compile(
-    rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*(?:,\s*(?:(?i:an?)\s+)?|\(\s*(?:(?i:an?)\s+)?|\s+(?i:is\s+(?:an?\s+)?))"
+    rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*(?:,\s*(?:(?i:an?)\s+)?|\(\s*(?:(?i:an?)\s+)?|\s+(?i:(?:is|was)\s+(?:an?\s+)?))"
     rf"(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\b"
 )
 _PERSONAL_DEV_BARE_INST_APPOSITIVE_RE = re.compile(rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*,\s*(?P<role>(?i:{_DEV_ORG_PREFIX}\s+developer))(?!-)\b")
@@ -444,8 +472,15 @@ _SCALE_RANK_IDX = {kind: idx for idx, kind in enumerate(_SCALE_RANKS)}
 _SCALE_THRESHOLDS = {"dozen": 24, "hundred": 200, "several_hundred": 300, "thousand": 1000, "several_thousand": 3000, "ten_thousand": 20_000, "hundred_thousand": 200_000, "million": 1_000_000}
 
 
+_LIVE_CONDITIONAL_SUBJECT_RE = re.compile(r"\b(?:if|when|whenever|whether)\s+(?:[a-z0-9_-]+\s+){0,4}$")
+
+
 def _has_live_incident_claim(text: str) -> bool:
-    return bool(_LIVE_INCIDENT_CLAIM_RE.search(text)) or any(
+    for m in _LIVE_INCIDENT_CLAIM_RE.finditer(text):
+        clause_before = re.split(r"[.!?;,]", text[max(0, m.start() - 48) : m.start()])[-1]
+        if not _LIVE_CONDITIONAL_SUBJECT_RE.search(clause_before):
+            return True
+    return any(
         not _CONDITIONAL_PREFIX_RE.search(text[max(0, m.start() - 25) : m.start()]) for m in _ASSERTED_EVENT_RE.finditer(text)
     )
 
@@ -540,9 +575,7 @@ def _has_invented_scale_count(texts: tuple[str, ...], all_proof: str) -> bool:
     return False
 
 
-def _has_ungrounded_browser_delivery(texts: tuple[str, ...], sources: list[dict], all_proof: str) -> bool:
-    if any(isinstance(s, dict) and (s.get("product") == "tor-browser" or "tor-browser" in str(s.get("url") or "").lower()) for s in sources):
-        return False
+def _has_ungrounded_browser_delivery(texts: tuple[str, ...], _sources: list[dict], all_proof: str) -> bool:
     if _BROWSER_SOURCE_DELIVERY_RE.search(all_proof):
         return False
     return any(_BROWSER_DELIVERY_RE.search(raw) for raw in texts if isinstance(raw, str) and raw)

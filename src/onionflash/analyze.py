@@ -9,7 +9,8 @@ import re
 import threading
 
 from . import comments as _comments, util as _util
-from .comments import THREAD_DIGEST_PROMPT, THREAD_DIGEST_SCHEMA, analysis_context, build_long_thread_digest
+from .comments import THREAD_DIGEST_PROMPT, THREAD_DIGEST_SCHEMA, analysis_context
+from .pipeline import prepare_thread_digest
 from .llm import (
     AnalysisError, CompletionClient, CompletionDeferred, _unquoted_source_text,
     apply_label_limits, bind_advisory_id_in_title, capitalize_title_lead, generation_options,
@@ -209,12 +210,10 @@ concrete distinct impact is supported or on untrusted community lists.torproject
 UPDATE_PROMPT = _writer_prompt(
     comments="""material maintainer disagreement or limitations; do not repeat only the initial
 allegation. A later comment or timestamp does not make an old event current.""",
-    impact="""why_it_matters is optional and conservative. Fill it only by closely
-paraphrasing one sentence of the supplied title, content or a comment body that
-itself states this event's impact or an action it asks its readers to take. Attribute
-that sentence to its source ("The announcement asks ...", "The report says ...") and keep its
-audience, hedges and scope. Leave empty if no single source sentence states an impact or reader
-action.""",
+    impact="""If one sentence of the supplied title, content or a comment body states an
+attributed source consequence or reader action, include it faithfully in the `update`
+sentence itself (preserving the source's attribution, audience, hedges and scope); leave it
+out when no single source sentence states one (do not add any extra output field).""",
 ) + "\n" + UPDATE_RULES
 
 
@@ -904,7 +903,7 @@ class Analyzer(CompletionClient):
         ):
             return None
         if not use_llm:
-            return build_long_thread_digest(item, llm_call=None)
+            return prepare_thread_digest(item, llm_call=None)
 
         digest_llm = {**self._non_thinking_llm(min_output_tokens=1400), "temperature": 0}
 
@@ -913,7 +912,7 @@ class Analyzer(CompletionClient):
                 raise CompletionDeferred("Run completion admission window has ended")
             return self._complete_with_settings(digest_llm, d_prompt, d_payload, d_schema, d_name)
 
-        return build_long_thread_digest(item, llm_call=_digest_call)
+        return prepare_thread_digest(item, llm_call=_digest_call)
 
     @staticmethod
     def _candidate_craft_score(

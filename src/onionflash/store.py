@@ -16,7 +16,7 @@ import sqlite3
 from . import candidate, decisions, doctor, editorial, publication, render
 from .candidate import ReviewRequired, item_source
 from .comments import analysis_context
-from .deterministic.labels import reconcile_story_target_state as _reconcile_target_state
+from .pipeline import resolve_story_target_state as _reconcile_target_state
 from .schema import SHA256_RE, STORY_ID_RE
 from .util import (
     REQUEUE_SKIPPED_COOLDOWN_SECONDS, SKIPPED_COOLDOWN_CODES, after, backoff_until, canonical_json,

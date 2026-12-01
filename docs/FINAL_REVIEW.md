@@ -347,13 +347,15 @@ approval is resumed. A failed check holds the item for the operator with its own
   numbered Tor proposal, and IETF Internet-Draft or IETF RFC specifications that
   propose defenses without asserting a live operational incident are allowed.
 - A new story (outside update scope and network-health alerts) backed by a
-  verified `TROVE` advisory source must carry `category = "security"`
-  (`trove_category`).
+  verified `TROVE` advisory source must carry `category = "security"` unless the
+  source packet also includes an official release announcement or official tag,
+  in which case `category = "release"` is also permitted (`trove_category`).
 
 The writer's request and every review's repair offer only the confidence,
 state and category labels that these checks allow (`tagged` only when a
-source is a version tag, and `category = "security"` for verified `TROVE`
-advisories), and a draft outside them is refused like any other invalid draft.
+source is a version tag, and `category` in `{"security", "release"}` for
+verified `TROVE` advisories paired with an official release or `"security"`
+otherwise), and a draft outside them is refused like any other invalid draft.
 
 ## Exact decisions and private state
 

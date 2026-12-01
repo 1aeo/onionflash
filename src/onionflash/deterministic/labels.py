@@ -66,6 +66,7 @@ def has_closed_issue_release_fix(source: dict) -> bool:
         window_chars=60,
         right_disqualifier_re=_CLOSED_ISSUE_RELEASE_RIGHT_BLOCK_RE,
         right_chars=48,
+        reject_question=True,
     )
 
 
@@ -497,7 +498,7 @@ def normalize_priority(draft: dict, source: dict) -> str:
 # Unified closed-as-fixed & lifecycle state reconciliation (shared by analyze & store)
 # ---------------------------------------------------------------------------
 
-_MR_REF_RE = re.compile(r"(?:^|[\s(\[,:`*_])!\d+\b|/merge_requests/", re.IGNORECASE)
+_MR_REF_RE = re.compile(r"(?<!\w)!\d+\b|/merge_requests/", re.IGNORECASE)
 _FIXED_VERSION_CITE_RE = re.compile(r"\b(?:fixed\s+in|fix(?:es)?\s+reported\s+in)\b", re.IGNORECASE)
 _NEGATED_FIXED_VERSION_PREFIX_RE = re.compile(
     r"(?:\b(?:not(?:\s+yet)?|never|no|pending)\s+(?:(?:be|been)\s+)?|\b(?:yet|expected|scheduled)\s+to\s+be\s+"

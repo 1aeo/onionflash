@@ -1,4 +1,4 @@
-"""Bounded, quote-verified map-reduce thread summarization with deterministic fallback."""
+"""Bounded, quote-verified single-request comment-batch digest with deterministic fallback."""
 
 from __future__ import annotations
 

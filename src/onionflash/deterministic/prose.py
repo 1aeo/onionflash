@@ -578,6 +578,19 @@ def _impact_overlap_tokens(text: str) -> set[str]:
     return out
 
 
+_IMPACT_MODIFIER_RE = re.compile(
+    r"\b(?:only|unless|except|not|no|never|without|neither|nor|may|might|could|would|should|must|can|cannot)\b|n['’]t",
+    re.I,
+)
+
+
+def _impact_condition_tokens(text: str) -> set[str]:
+    return {
+        ("not" if m.group(0).lower() in {"n't", "n’t"} else m.group(0).lower())
+        for m in _IMPACT_MODIFIER_RE.finditer(text)
+    }
+
+
 def is_redundant_impact(summary: str, why_it_matters: str) -> bool:
     """Return whether `why_it_matters` is a near-verbatim or stemmed overlap restatement of `summary`."""
     if not isinstance(summary, str) or not isinstance(why_it_matters, str):
@@ -596,6 +609,8 @@ def is_redundant_impact(summary: str, why_it_matters: str) -> bool:
         sum_norm,
     ):
         return True
+    if _impact_condition_tokens(wim_clean) != _impact_condition_tokens(sum_clean):
+        return False
     wim_tokens = _impact_overlap_tokens(wim_clean)
     if len(wim_tokens) < 5:
         return False

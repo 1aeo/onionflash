@@ -1895,6 +1895,8 @@ def _pending_specialist_wave_data(
     overrides = spec_req_overrides or {}
     for idx, (specialist, used, res) in enumerate(zip(review.SPECIALISTS, s_used_list, spec_results)):
         if idx == failed_idx:
+            if failed_idx in overrides:
+                running += used
             continue
         running += used
         override = overrides.get(idx)

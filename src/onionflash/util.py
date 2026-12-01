@@ -204,6 +204,29 @@ def stem_content_token(token: str) -> str:
 _CLAUSE_SEPS = (".", "!", "?", ";", "\n")
 
 
+def _is_clause_sep(text: str, pos: int, clause_seps: tuple[str, ...]) -> bool:
+    ch = text[pos]
+    if ch not in clause_seps:
+        return False
+    if ch == "." and 0 < pos < len(text) - 1 and text[pos - 1].isdigit() and text[pos + 1].isdigit():
+        return False
+    return True
+
+
+def _rfind_clause_sep(text: str, end: int, clause_seps: tuple[str, ...]) -> int:
+    for pos in range(end - 1, -1, -1):
+        if _is_clause_sep(text, pos, clause_seps):
+            return pos + 1
+    return 0
+
+
+def _find_clause_sep(text: str, start: int, clause_seps: tuple[str, ...]) -> int:
+    for pos in range(start, len(text)):
+        if _is_clause_sep(text, pos, clause_seps):
+            return pos
+    return len(text)
+
+
 def has_unnegated_match(
     text: str,
     target_re: re.Pattern[str],
@@ -215,6 +238,7 @@ def has_unnegated_match(
     right_disqualifier_re: re.Pattern[str] | None = None,
     right_chars: int = 64,
     sentence_reject_re: re.Pattern[str] | None = None,
+    reject_question: bool = False,
 ) -> bool:
     """Return True if `target_re` matches in `text` without clause-local negation or future framing."""
     if not isinstance(text, str) or not text:
@@ -224,20 +248,19 @@ def has_unnegated_match(
             continue
         start = match.start()
         end = match.end()
-        clause_start = max((text.rfind(sep, 0, start) + 1 for sep in clause_seps), default=0)
+        clause_start = _rfind_clause_sep(text, start, clause_seps)
         window = text[max(clause_start, start - window_chars) : start]
         if neg_prefix_re.search(window):
             continue
+        clause_end = _find_clause_sep(text, end, clause_seps)
         if right_disqualifier_re is not None:
-            clause_end_candidates = [pos for sep in clause_seps if (pos := text.find(sep, end)) != -1]
-            clause_end = min(clause_end_candidates) if clause_end_candidates else len(text)
             tail = text[end : min(clause_end, end + right_chars)]
             if right_disqualifier_re.search(tail):
                 continue
+        if reject_question and text[clause_end : clause_end + 1] == "?":
+            continue
         if sentence_reject_re is not None:
-            sent_end_candidates = [pos for sep in clause_seps if (pos := text.find(sep, end)) != -1]
-            sent_end = min(sent_end_candidates) if sent_end_candidates else len(text)
-            if sentence_reject_re.search(text[clause_start:sent_end]):
+            if sentence_reject_re.search(text[clause_start:clause_end]):
                 continue
         return True
     return False
@@ -765,9 +788,12 @@ def parse_point_version(raw: object, product: str = "") -> tuple[int, ...] | Non
     if not cleaned:
         return None
     raw_parts = cleaned.split(".")
-    if len(raw_parts) < 3 or any(not p.isdigit() for p in raw_parts):
+    if len(raw_parts) < 3 or any(not (p.isascii() and p.isdigit()) for p in raw_parts):
         return None
-    parts = [int(p) for p in raw_parts]
+    try:
+        parts = [int(p) for p in raw_parts]
+    except ValueError:
+        return None
     if product == "tor" and len(parts) == 3 and parts[0] in (3, 4):
         parts = [0, *parts]
     return tuple(parts)

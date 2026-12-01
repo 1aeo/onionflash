@@ -56,20 +56,6 @@ def _load_expanded_cases() -> dict[str, tuple[dict, dict]]:
             out[ec["id"]] = (ec, eval_mod.writer_item(ec["packet"]["sources"][0]))
     return out
 
-
-def _queue_ready(witem: dict, *, item_id: str) -> dict:
-    out = {"source_id": "test", **witem, "id": item_id}
-    if out.get("public_comments"):
-        out["public_comments"] = [
-            {
-                "id": str(note.get("id") or idx),
-                "title": str(note.get("title") or f"Comment {idx}"),
-                **note,
-            }
-            for idx, note in enumerate(out["public_comments"], 1)
-        ]
-    return out
-
 CASES = _load_expanded_cases()
 
 
@@ -921,4 +907,135 @@ def test_closed_issue_release_fix_label_limits_and_final_holds():
         assert "release_state" in final_holds(ec["candidate"], prep, ec["packet"])
     badge = CASES["live-circuit-timeout-badge-released"][0]
     prep_badge = {"packet": badge["packet"], "coverage": badge.get("coverage"), "mode": badge.get("scope", "story")}
-    assert final_holds(badge["candidate"], prep_badge, badge["packet"]) != []
+    assert "confirmed_source" in final_holds(badge["candidate"], prep_badge, badge["packet"])
+
+
+def test_edge_case_guards_labels_prose_repair_and_reconciliation():
+    """Pin prenominal participle, past-tense dev role, conditional attack, delivery, question, impact, repair, and dot fixes."""
+    from onionflash.deterministic.guards import _has_live_incident_claim, is_action_stated_in_source
+    from onionflash.deterministic.labels import reconcile_story_target_state
+    from onionflash.util import parse_point_version
+
+    assert is_action_stated_in_source("the fixed buffer size is configurable.", "fixed") is False
+    assert is_action_stated_in_source("the issue was fixed in the parser.", "fixed") is True
+    assert _has_live_incident_claim("the proposal adds rate limits for when relays are under attack.") is False
+    assert _has_live_incident_claim("relays are under attack.") is True
+
+    past_dev_pkt = {
+        "sources": [{
+            "url": "https://lists.torproject.org/mailman3/hyperkitty/list/tor-dev@lists.torproject.org/thread/1/",
+            "kind": "feed",
+            "authority": "project-sender",
+            "passages": [{"id": "S1:P1", "text": "Alice reported a parser issue."}],
+        }]
+    }
+    past_dev_cand = {
+        "title": "Tor parser bug reported",
+        "summary": "Alice was a Tor developer when she filed the report.",
+        "why_it_matters": "",
+        "category": "security",
+        "confidence": "reported",
+        "state": "developing",
+        "products": ["tor"],
+        "tags": ["tor"],
+    }
+    assert "unsubstantiated_developer_role" in final_holds(past_dev_cand, {"packet": past_dev_pkt, "mode": "story"}, past_dev_pkt)
+
+    tb_issue_pkt = {
+        "sources": [{
+            "url": "https://gitlab.torproject.org/tpo/applications/tor-browser/-/work_items/55",
+            "kind": "gitlab_issue",
+            "product": "tor-browser",
+            "authority": "development",
+            "upstream_state": "closed",
+            "passages": [{"id": "S1:P1", "text": "Tor Browser users on Windows are affected by a bookmark crash."}],
+        }]
+    }
+    tb_delivery_cand = {
+        "title": "Tor Browser bookmark crash addressed",
+        "summary": "Tor Browser users will receive the fix in an upcoming build.",
+        "why_it_matters": "",
+        "category": "network",
+        "confidence": "reported",
+        "state": "resolved",
+        "products": ["tor-browser"],
+        "tags": ["tor-browser"],
+    }
+    assert "ungrounded_delivery" in final_holds(tb_delivery_cand, {"packet": tb_issue_pkt, "mode": "story"}, tb_issue_pkt)
+
+    question_issue = {
+        "kind": "gitlab_issue",
+        "upstream_state": "closed",
+        "content": "Was this fix released in Tor 0.4.9.16 release?",
+    }
+    assert has_closed_issue_release_fix(question_issue) is False
+
+    assert (
+        is_redundant_impact(
+            "The parser crashes when clients load malformed descriptors.",
+            "The parser crashes only when clients load malformed descriptors.",
+        )
+        is False
+    )
+
+    quoted_pkt = {
+        "sources": [{
+            "url": "https://lists.torproject.org/mailman3/hyperkitty/list/tor-talk@lists.torproject.org/thread/2/",
+            "title": "Re: relay alert",
+            "unquoted_content": "Operators see high CPU usage.",
+            "passages": [{"id": "S1:P1", "text": "Operators see high CPU usage.\n> Earlier TROVE-2026-001 was fixed."}],
+        }]
+    }
+    repaired = review.apply_repair(
+        {
+            "id": "a" * 24,
+            "title": "Relay CPU spike",
+            "summary": "Operators see high CPU usage.",
+            "why_it_matters": "",
+            "category": "network",
+            "priority": "normal",
+            "confidence": "reported",
+            "state": "developing",
+            "products": ["tor"],
+            "tags": ["tor"],
+            "sources": [{
+                "url": "https://lists.torproject.org/mailman3/hyperkitty/list/tor-talk@lists.torproject.org/thread/2/",
+                "title": "Re: relay alert",
+                "published_at": "2026-11-01T00:00:00Z",
+            }],
+            "updates": [],
+            "published_at": "2026-11-01T00:00:00Z",
+            "updated_at": "2026-11-01T00:00:00Z",
+        },
+        {"title": "Tor relays see high CPU usage"},
+        packet=quoted_pkt,
+    )
+    assert "TROVE-2026-001" not in repaired["title"]
+
+    merged_emdash_row = {
+        "status": "published",
+        "payload_blob": json.dumps({
+            "kind": "gitlab_issue",
+            "url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/980",
+            "content": "Merged via—!9807. Fixed in Tor 0.4.9.18.",
+        }).encode("utf-8"),
+    }
+    assert reconcile_story_target_state({"state": "merged", "title": "Fix", "summary": "S.", "sources": []}, [merged_emdash_row]) is None
+
+    dotted_nonfix_row = {
+        "status": "published",
+        "payload_blob": json.dumps({
+            "kind": "gitlab_issue",
+            "upstream_state": "closed",
+            "url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/981",
+            "content": "No fix in Tor 0.4.9.18, which shipped.",
+        }).encode("utf-8"),
+    }
+    assert (
+        reconcile_story_target_state(
+            {"state": "fixed", "title": "Not affected", "summary": "Clients are not affected.", "sources": []},
+            [dotted_nonfix_row],
+        )
+        == "resolved"
+    )
+    assert parse_point_version("0.4.9.²", "tor") is None

@@ -205,12 +205,7 @@ def source_comment_texts(source: dict) -> list[str]:
     for note in (source.get("public_comments") if isinstance(source.get("public_comments"), list) else ()):
         if isinstance(note, dict) and isinstance(note.get("body"), str) and note["body"]:
             out.append(note["body"])
-    raw_has_body = any(isinstance(source.get(k), str) for k in ("source_content", "content"))
-    # Avoid duplicating passages already returned by source_body_text when raw body was empty.
-    include_authored_passages = raw_has_body or (
-        isinstance(source.get("unquoted_content"), str) and bool(source["unquoted_content"])
-    )
-    if include_authored_passages and isinstance(source.get("passages"), list):
+    if isinstance(source.get("passages"), list):
         for p in source["passages"]:
             if isinstance(p, dict) and "author" in p and isinstance(p.get("text"), str) and p["text"]:
                 if p["text"] not in out:
@@ -231,7 +226,11 @@ def source_item_text(
     parts: list[str] = []
     if isinstance(source.get("title"), str) and source["title"]:
         parts.append(source["title"])
-    body = source_body_text(source, unquoted=unquoted, authored_passages=authored_passages)
+    body = source_body_text(
+        source,
+        unquoted=unquoted,
+        authored_passages=(False if include_comments else authored_passages),
+    )
     if body:
         parts.append(body)
     if include_comments:
@@ -279,7 +278,9 @@ def source_impact_text(packet_or_item: dict) -> str:
         else:
             if isinstance(src.get("title"), str) and src["title"]:
                 parts.append(src["title"])
-            parts.append(raw_body)
+            body = source_body_text(src, unquoted=False, authored_passages=False)
+            if body:
+                parts.append(body)
             parts.extend(source_comment_texts(src))
     return "\n".join(p for p in parts if p)
 
@@ -854,6 +855,14 @@ _TAILS_OTHER_VER_NEG_RE = re.compile(
 )
 
 
+_TAILS_SPECULATIVE_FIX_RE = re.compile(
+    r"\b(?:may|might|could|would|should|expected\s+to|planned\s+to|will)\s+"
+    r"(?:also\s+|still\s+|soon\s+|eventually\s+|likely\s+)?"
+    r"(?:be\s+)?(?:fix|resolv|address|patch|correct|upgrad)\w*\b",
+    re.I,
+)
+
+
 def _is_negated_tails_match(subclause: str, match: re.Match[str]) -> bool:
     segment = subclause[: match.end()]
     last_end = 0
@@ -944,7 +953,7 @@ def tails_advisory_target_version(item: dict) -> str | None:
                             return ver
     for clause in clauses:
         for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
-            if not _TAILS_FIX_CUE_RE.search(sub) or _TAILS_DOC_ONLY_RE.search(sub):
+            if not _TAILS_FIX_CUE_RE.search(sub) or _TAILS_DOC_ONLY_RE.search(sub) or _TAILS_SPECULATIVE_FIX_RE.search(sub):
                 continue
             for m in _TAILS_MENTION_VER_RE.finditer(sub):
                 ver = m.group(1)
@@ -1056,7 +1065,7 @@ def gitlab_refs(item: dict) -> tuple[list[str], list[str]]:
         return safe_canonical_url(raw) or None
 
     own_canonical = normalize_ref(own_url) if own_url.lower().startswith("https://") else None
-    header_text = source_item_text(item, include_comments=False)
+    header_text = source_item_text(item, include_comments=False, authored_passages=False)
     full_text = source_item_text(item, include_comments=True)
     closing = list(dict.fromkeys(
         resolved

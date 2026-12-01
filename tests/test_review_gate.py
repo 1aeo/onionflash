@@ -5112,5 +5112,5 @@ def test_single_inconsistent_specialist_wave_preserves_sibling_retry_request_num
     assert by_spec == {
         "grounding_status": 5,
         "attribution_scope_advice": 7,
-        "novelty_news": 3,
+        "novelty_news": 4,
     }

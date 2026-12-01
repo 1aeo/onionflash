@@ -1253,6 +1253,7 @@ def test_underscore_prerelease_tag_and_truncated_github_releases_lookup():
     assert by_title["old-bare-tag"]["github_bare_tag"] is True
     assert "github_bare_tag" not in by_title["Orbot 17.7.0"]
     assert "github_bare_tag" not in by_title["Orbot 17.6.0"]
+    assert f"{rel_tag_api}/17.6.0" not in client.calls
 
 
 def test_gitlab_stored_tag_failure_rotation_prevents_starvation(tmp_path):
@@ -1916,3 +1917,41 @@ def test_cve_ids_passages_vs_trove_ids_comment_isolation():
         "public_comments": [{"author": "commenter", "body": "See TROVE-2026-001 for context."}],
     }
     assert trove_ids(pkt_trove) == []
+
+
+def test_source_passage_dedup_proposals_refs_and_tails_speculative_guards():
+    """Avoid passage double-emission on empty raw bodies, keep authored proposals out of closing refs, and reject Tails may-fix."""
+    from onionflash.deterministic.sources import (
+        gitlab_refs,
+        proposal_ids,
+        source_comment_texts,
+        source_item_text,
+        tails_advisory_target_version,
+    )
+
+    pkt_empty_raw = {
+        "url": "https://gitlab.torproject.org/tpo/core/arti/-/work_items/700",
+        "title": "Protocol negotiation update",
+        "content": "",
+        "passages": [
+            {"id": "S1:P1", "author": "nickm", "text": "Closes #42 and references Proposal 372."},
+        ],
+    }
+    assert source_comment_texts(pkt_empty_raw) == ["Closes #42 and references Proposal 372."]
+    joined = source_item_text(pkt_empty_raw)
+    assert joined.count("Closes #42 and references Proposal 372.") == 1
+    assert proposal_ids(pkt_empty_raw) == ["372"]
+    closing, mentioned = gitlab_refs(pkt_empty_raw)
+    assert closing == []
+    assert "https://gitlab.torproject.org/tpo/core/arti/-/work_items/42" in mentioned
+
+    speculative_tails = {
+        "kind": "feed",
+        "source_id": "tails-security",
+        "url": "https://tails.net/security/example/",
+        "title": "Known security vulnerabilities in Tails 6.7",
+        "content": "Tails 6.8 may fix the issue.",
+    }
+    assert tails_advisory_target_version(speculative_tails) is None
+    affirmative_tails = {**speculative_tails, "content": "Fixed in Tails 6.8."}
+    assert tails_advisory_target_version(affirmative_tails) == "6.8"

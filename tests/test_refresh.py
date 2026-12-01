@@ -36,20 +36,29 @@ from onionflash.store import Store, is_refresh_eligible, reconcile_story_states,
 from onionflash.util import after
 
 
-def _seed_refreshable_story(store: Store, *, slug: str = "obs-story", updates: int = 3) -> dict:
+def _seed_refreshable_story(
+    store: Store,
+    *,
+    slug: str = "obs-story",
+    updates: int = 3,
+    title: str | None = None,
+    confidence: str = "reported",
+) -> dict:
     """Create a published story with `updates` real item-backed updates eligible for refresh."""
+    base_title = title or f"Base story {slug}"
     base_item = item(
         url=f"https://example.org/{slug}/base",
-        title=f"Base story {slug}",
+        title=base_title,
         content=f"Base verified content for {slug}.",
     )
     seeded = seed_story(
         store,
         base_item,
         analysis(
-            title=f"Base story {slug}",
+            title=base_title,
             summary=f"Base verified content for {slug}.",
             why_it_matters="",
+            confidence=confidence,
             evidence=[f"Base verified content for {slug}."],
         ),
     )
@@ -1756,44 +1765,6 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
         assert {s["id"]: s["state"] for s in store.stories()}[s_partial_unaffected["id"]] == "fixed"
 
 
-def _seed_refreshable(store: Store, *, slug: str = "editorial-story", title: str | None = None, confidence: str = "confirmed") -> dict:
-    base_title = title or f"Arti {slug} connection stall"
-    base_item = item(
-        url=f"https://example.org/{slug}/base",
-        title=base_title,
-        content=f"Verified base content for {slug}.",
-    )
-    seeded = seed_story(
-        store,
-        base_item,
-        analysis(
-            title=base_title,
-            summary=f"Verified base content for {slug}.",
-            why_it_matters="",
-            confidence=confidence,
-            evidence=[f"Verified base content for {slug}."],
-        ),
-    )
-    for idx in range(1, 4):
-        ts = after(idx * 3600, DATE)
-        upd_item = item(
-            url=f"https://example.org/{slug}/upd/{idx}",
-            title=f"Milestone {idx}",
-            content=f"Milestone {idx} details for {slug}.",
-            published_at=ts,
-            updated_at=ts,
-        )
-        row = pending(store, upd_item, at=ts, ready=ts, target=seeded["id"])
-        finish_reviewed(
-            store,
-            row,
-            update_analysis(update=f"Milestone {idx} verified progress.", evidence=[upd_item["content"]]),
-            cache_key(row, DEFAULTS["llm"]),
-            ts,
-        )
-    return store.refresh_candidates(limit=5)[0]
-
-
 def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, monkeypatch):
     """Trigger 1-shot repair for deictic time, missing/rejected `revise` repairs, and mixed-criteria holds."""
     cfg = {**DEFAULTS, "llm": {**DEFAULTS["llm"], "base_url": "https://llm.example/v1", "api_key_env": "REF_TEST_KEY"}}
@@ -1802,7 +1773,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
 
     with Store(tmp_path / "editorial_refresh.sqlite3") as store:
         # 1. Deictic relative time on initial refresh synthesize triggers 1-shot repair before verification.
-        c_time = _seed_refreshable(store, slug="deictic-time")
+        c_time = _seed_refreshable_story(store, slug="deictic-time", title="Arti deictic-time connection stall", confidence="confirmed")
         ref_time = refresh.StoryRefresher(cfg)
         ref_time.client = FakeLLM(
             {
@@ -1821,7 +1792,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_time.client.bodies) == 2
 
         # 2. Round 1 `revise` with missing/empty repair invokes 1-shot repair -> Round 2 approves.
-        c_empty_rev = _seed_refreshable(store, slug="empty-revise")
+        c_empty_rev = _seed_refreshable_story(store, slug="empty-revise", title="Arti empty-revise connection stall", confidence="confirmed")
         ref_empty_rev = refresh.StoryRefresher(cfg)
         ref_empty_rev.client = FakeLLM(
             {
@@ -1860,7 +1831,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_empty_rev.client.bodies) == 2
 
         # 3. Round 1 `revise` whose inline repair fails `_check_prose_invariants` (>110 chars) falls back to 1-shot repair.
-        c_bad_inline = _seed_refreshable(store, slug="bad-inline-revise")
+        c_bad_inline = _seed_refreshable_story(store, slug="bad-inline-revise", title="Arti bad-inline-revise connection stall", confidence="confirmed")
         ref_bad_inline = refresh.StoryRefresher(cfg)
         ref_bad_inline.client = FakeLLM(
             {
@@ -1896,7 +1867,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_bad_inline.client.bodies) == 2
 
         # 4. Round 1 `hold` with mixed `source_support` + `new_information` invokes 1-shot repair -> Round 2 approves.
-        c_mixed = _seed_refreshable(store, slug="mixed-hold")
+        c_mixed = _seed_refreshable_story(store, slug="mixed-hold", title="Arti mixed-hold connection stall", confidence="confirmed")
         ref_mixed = refresh.StoryRefresher(cfg)
         ref_mixed.client = FakeLLM(
             {
@@ -1936,7 +1907,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_mixed.client.bodies) == 2
 
         # 5. Round 1 `hold` with empty failed criteria fails closed without invoking repair.
-        c_no_criteria = _seed_refreshable(store, slug="no-failed-criteria")
+        c_no_criteria = _seed_refreshable_story(store, slug="no-failed-criteria", title="Arti no-failed-criteria connection stall", confidence="confirmed")
         ref_no_criteria = refresh.StoryRefresher(cfg)
         ref_no_criteria.client = FakeLLM(
             {
@@ -1968,7 +1939,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_no_criteria.client.bodies) == 1
 
         # 6. Long generic TROVE headline in refresh triggers 1-shot repair before verification.
-        c_trove = _seed_refreshable(store, slug="trove-long", title="Arti TROVE-2026-046: Malformed descriptor panic")
+        c_trove = _seed_refreshable_story(store, slug="trove-long", title="Arti TROVE-2026-046: Malformed descriptor panic", confidence="confirmed")
         ref_trove = refresh.StoryRefresher(cfg)
         ref_trove.client = FakeLLM(
             {

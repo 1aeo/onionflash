@@ -245,12 +245,63 @@ def test_repeats_covered_update_preserves_new_dos_developments():
 
 def test_locked_story_is_not_bypassed_by_deterministic_repeat_skip(llm_context):
     cfg, store = llm_context
-    target = seed_source_story(store, item(url="https://example.org/locked-target", title="Protocol crash"))
+    unlocked = seed_source_story(
+        store,
+        item(
+            url="https://example.org/unlocked-target",
+            title="Protocol crash",
+            content="The Tor protocol handler crashes when parsing malformed cells.",
+        ),
+        analysis(
+            title="Protocol crash",
+            summary="The Tor protocol handler crashes when parsing malformed cells.",
+            evidence=["The Tor protocol handler crashes when parsing malformed cells."],
+        ),
+    )
+    urow_ts = unlocked["published_at"]
+    unlocked_followup = pending(
+        store,
+        item(
+            url="https://example.org/unlocked-followup",
+            title="Protocol crash",
+            content="The Tor protocol handler crashes when parsing malformed cells.",
+            labels=[],
+            published_at=urow_ts,
+            updated_at=urow_ts,
+        ),
+        target=unlocked["id"],
+    )
+    out_unlocked = run_gate(
+        cfg, store, unlocked_followup, writer=Writer(update_analysis()), checker=Reviewer(verdict(update=True))
+    )
+    assert out_unlocked["status"] == "ignored"
+    assert "skipped.gate.no_new_content" in decision_codes(store, unlocked_followup["id"])
+
+    target = seed_source_story(
+        store,
+        item(
+            url="https://example.org/locked-target",
+            title="Protocol crash",
+            content="The Tor protocol handler crashes when parsing malformed cells.",
+        ),
+        analysis(
+            title="Protocol crash",
+            summary="The Tor protocol handler crashes when parsing malformed cells.",
+            evidence=["The Tor protocol handler crashes when parsing malformed cells."],
+        ),
+    )
     row_ts = target["published_at"]
     editorial_act(editorial.correct, store, target["id"], {"priority": "normal"}, reason="Hold for edit", observed=row_ts)
     followup = pending(
         store,
-        item(url="https://example.org/locked-followup", title="Followup note", published_at=row_ts, updated_at=row_ts),
+        item(
+            url="https://example.org/locked-followup",
+            title="Protocol crash",
+            content="The Tor protocol handler crashes when parsing malformed cells.",
+            labels=[],
+            published_at=row_ts,
+            updated_at=row_ts,
+        ),
         target=target["id"],
     )
     out = run_gate(cfg, store, followup, writer=Writer(update_analysis()), checker=Reviewer(verdict(update=True)))
@@ -782,3 +833,27 @@ def test_housekeeping_honors_custom_dirauth_and_tor_core_users():
     assert effective_authority({**old_core_item, "author": "custom-core"}, tor_core_users={"custom-core"}) == "tor-core"
     assert evaluate_recency_skip(None, row, old_core_item) == ("2026-11-10T00:00:00Z", "non_material_old_issue")
     assert evaluate_recency_skip(None, row, old_core_item, tor_core_users={"custom-core"}) is None
+
+
+def test_stale_release_issue_skip_ignores_other_product_versions_in_coverage():
+    """Do not treat another product's higher version in a mixed release summary as superseding Tor coverage."""
+    tor_issue = item(
+        kind="gitlab_issue",
+        product="tor",
+        upstream_state="closed",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/994",
+        title="Relay assertion bug",
+        content="Fixed in Tor 0.4.9.14 release.",
+        labels=[],
+    )
+    mixed_cov = {
+        "recent": [{
+            "cluster_key": "release:tor:0.4.9.14",
+            "products": ["tor", "orbot"],
+            "state": "released",
+            "category": "release",
+            "title": "Tor 0.4.9.14 shipped alongside Orbot 0.4.9.16",
+            "summary": "Tor 0.4.9.14 shipped alongside Orbot 0.4.9.16.",
+        }]
+    }
+    assert review_gate.stale_release_issue_skip(None, tor_issue, coverage=mixed_cov) is None

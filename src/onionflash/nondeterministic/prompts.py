@@ -447,7 +447,8 @@ covering both the initial report/event and the verified developments recorded in
   narrative. {SUMMARY_PROSE_RULES}
   Respect `unquoted_content` on mailing-list posts and never present unmerged issues as
   fixed/removed/resolved unless a merged MR, official release, or explicit packet passage confirms it.
-- why_it_matters: Write one concise, non-redundant sentence explaining {IMPACT_CRAFT_RULES}
+- why_it_matters: Evaluate `packet.sources` as a whole and write one concise, non-redundant sentence explaining {IMPACT_CRAFT_RULES}
+  Require unquoted support from `packet.sources`: advisory-backed impact is permitted in a mixed packet, and leave why_it_matters empty ("") when all packet sources are community mailing-list posts.
   When restating an official upgrade notice, preserve the source's own directive phrasing (e.g.,
   "encourages" or "recommends") rather than inventing "advises" or "instructs", and never introduce
   completed-action verbs ("fixed", "resolved", "removed", "deployed", "shipped") on issue/HackerOne

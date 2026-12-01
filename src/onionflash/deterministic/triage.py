@@ -989,13 +989,22 @@ def _covered_release_versions(db, coverage: dict | None, product: str) -> set[tu
         )
         if not is_release:
             continue
-        if ckey.startswith(prefix):
-            if parsed := parse_point_version(ckey[len(prefix) :], product):
-                versions.add(parsed)
+        cluster_ver = None
+        if ckey.startswith(prefix) and (parsed := parse_point_version(ckey[len(prefix) :], product)) is not None:
+            versions.add(parsed)
+            cluster_ver = parsed
         blob = f"{story.get('title') or ''} {story.get('summary') or ''}"
-        for m in _ALL_POINT_VERSION_RE.finditer(blob):
-            if parsed := parse_point_version(m.group(1), product):
-                versions.add(parsed)
+        product_versions = {
+            parsed
+            for mention in release_mentions({"title": blob, "content": ""})
+            if mention.startswith(prefix)
+            and (parsed := parse_point_version(mention[len(prefix) :], product)) is not None
+        }
+        versions.update(product_versions)
+        if cluster_ver is None and not product_versions and (not prods or prods == {product}):
+            for m in _ALL_POINT_VERSION_RE.finditer(blob):
+                if parsed := parse_point_version(m.group(1), product):
+                    versions.add(parsed)
     return versions
 
 
