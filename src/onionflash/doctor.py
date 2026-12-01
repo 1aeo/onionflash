@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from . import decisions, editorial, render, store as store_mod
 from .analyze import AnalysisError, CompletionClient
-from .config import enabled_consensus_sources
+from .config import enabled_consensus_sources, source_target_table
 from .llm import CompletionDeferred
 from .schema import FIELD_LIMITS
 from .util import canonical_json, canonical_url, digest, format_utc, parse_utc, saved_object, strict_json, timestamp
@@ -1054,9 +1054,13 @@ def status(db, sources: list[dict]) -> dict:
     mode = "disabled" if not active_sources else ("publish" if active_sources[0].get("publish", False) else "dry_run")
     network_since, site_since = store_mod.get_meta(db, "network_publish_since"), store_mod.get_meta(db, "publish_since")
     publish_since = network_since if store_mod.get_meta(db, "network_ever_enabled") == "1" else network_since or (site_since if mode == "publish" else None)
+    target_table = source_target_table(active_sources[0]) if active_sources else "network_reports"
     count, last_report_at = db.execute("SELECT COUNT(*), MAX(stamp) FROM network_reports").fetchone()
     if not active_sources and not count:
-        return {"mode": mode, "publish_since": publish_since, "reports": 0, "last_report_at": None, "incidents": []}
+        return {
+            "mode": mode, "publish_since": publish_since, "target_table": target_table,
+            "reports": 0, "last_report_at": None, "incidents": [],
+        }
 
     pinned, alias_entries, inc_list, _ = _replay_state(db, publish_since)
     listed: list[dict] = []
@@ -1102,4 +1106,7 @@ def status(db, sources: list[dict]) -> dict:
         else:
             append_item(state, events=_incident_events(inc, include_open=False))
 
-    return {"mode": mode, "publish_since": publish_since, "reports": count, "last_report_at": last_report_at, "incidents": listed}
+    return {
+        "mode": mode, "publish_since": publish_since, "target_table": target_table,
+        "reports": count, "last_report_at": last_report_at, "incidents": listed,
+    }

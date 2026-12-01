@@ -957,6 +957,11 @@ def _enrich_thin_advisory_links(
         item["advisory_enriched"] = True
 
 
+def _effective_lookback_days(source: dict, settings: dict) -> int:
+    """Return per-source `lookback_days` override when positive, else collection default."""
+    return int(source.get("lookback_days") or settings.get("lookback_days", 14))
+
+
 def _feed(
     client: HttpClient,
     source: dict,
@@ -969,7 +974,7 @@ def _feed(
 ) -> dict:
     response = fetch_cached(client, url, state, request_url=request_url)
     if response.status == 304:
-        return cached_result(url, response, state)
+        return cached_result(url, response, state, upstream_entries=0, cutoff_filtered=0)
     rss_authors = _scan_feed_xml(response.body)
     feed = feedparser.parse(response.body, sanitize_html=False, resolve_relative_uris=False)
     if not feed.get("version") or feed.get("bozo"):
@@ -989,10 +994,12 @@ def _feed(
             for raw, entry in zip(rss_authors, feed.entries)
         )
     )
-    cutoff = after(-settings["lookback_days"] * 86400, started)
+    cutoff = after(-_effective_lookback_days(source, settings) * 86400, started)
     staged: list[tuple[dict, tuple[str, str] | None, tuple[str, list]]] = []
     fallback_contents: dict[tuple[str, str], tuple[str, str] | None] = {}
     skipped = 0
+    cutoff_filtered = 0
+    upstream_entries = len(feed.entries)
     for index, entry in enumerate(feed.entries):
         published = _entry_time(entry, "published", _entry_time(entry, "updated", ""))
         if not published:
@@ -1002,6 +1009,7 @@ def _feed(
             published = started
         updated = _entry_time(entry, "updated", published)
         if updated < cutoff:
+            cutoff_filtered += 1
             continue
         alternate_href = next(
             (
@@ -1076,7 +1084,15 @@ def _feed(
         _enrich_github_releases(client, url, items, settings)
     elif items and source.get("kind", "feed") == "feed":
         _enrich_thin_advisory_links(client, items, item_metas, settings)
-    return cached_result(url, response, state, items, skipped=skipped)
+    return cached_result(
+        url,
+        response,
+        state,
+        items,
+        skipped=skipped,
+        upstream_entries=upstream_entries,
+        cutoff_filtered=cutoff_filtered,
+    )
 
 
 def _gitlab(
@@ -1106,12 +1122,14 @@ def _gitlab(
         "state": "merged" if source["kind"] == "gitlab_mr" else "all",
         "order_by": "updated_at",
         "sort": "asc",
-        "updated_after": state.get("watermark") or after(-settings["lookback_days"] * 86400, started),
+        "updated_after": state.get("watermark") or after(-_effective_lookback_days(source, settings) * 86400, started),
         "updated_before": started,
         "per_page": str(page_size),
         "page": "1",
     })
     items, start = [], params["updated_after"]
+    upstream_entries = 0
+    cutoff_filtered = 0
     upper = parse_utc(started)
     for _ in range(min(source["max_pages"], max(1, source["max_items"] // page_size))):
         request_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(params), ""))
@@ -1123,6 +1141,7 @@ def _gitlab(
             raise CollectionError(str(exc), items, resume) from exc
         if not isinstance(records, list) or any(not isinstance(r, dict) for r in records) or len(records) > page_size:
             raise CollectionError("GitLab returned an unexpected response", items, resume)
+        upstream_entries += len(records)
         page_error = None
         stamps: list[datetime] = []
         valid_records: list[dict] = []
@@ -1185,7 +1204,13 @@ def _gitlab(
         if page_error is not None:
             raise CollectionError(page_error, items, resume)
         if len(records) < page_size:
-            return {"items": items, "url": url, "watermark": after(-settings["overlap_seconds"], started)}
+            return {
+                "items": items,
+                "url": url,
+                "watermark": after(-settings["overlap_seconds"], started),
+                "upstream_entries": upstream_entries,
+                "cutoff_filtered": cutoff_filtered,
+            }
         moved = stamps[-1] > floor
         # A full page that shares one timestamp is a tie group: step through it by page.
         params.update({"updated_after": records[-1]["updated_at"], "page": "1"} if moved else {"page": str(int(params["page"]) + 1)})
@@ -1285,7 +1310,7 @@ def _hackerone(
     team = source.get("hackerone_team")
     if not isinstance(team, str) or not _HACKERONE_TEAM_RE.fullmatch(team):
         raise CollectionError("Invalid hackerone_team")
-    lookback_days = int(settings.get("lookback_days", 14))
+    lookback_days = _effective_lookback_days(source, settings)
     overlap_seconds = int(settings.get("overlap_seconds", 900))
     content_chars = int(settings.get("content_chars", 20000))
     max_pages = max(1, int(source.get("max_pages") or settings.get("max_pages", 5)))
@@ -1308,6 +1333,8 @@ def _hackerone(
         else source
     )
     offset = start_offset
+    upstream_entries = 0
+    cutoff_filtered = 0
 
     for _page_idx in range(max_pages):
         resume_on_error = _encode_hackerone_cursor(team, cutoff, head_watermark, offset) if offset > start_offset else None
@@ -1340,6 +1367,7 @@ def _hackerone(
             raise CollectionError("HackerOne returned an unexpected response", items, resume_on_error)
         nodes = search["nodes"]
         total_count = search.get("total_count")
+        upstream_entries += len(nodes)
         reached_cutoff = False
         consumed = 0
         for idx, node in enumerate(nodes):
@@ -1360,8 +1388,10 @@ def _hackerone(
                 continue
             published = disclosed_ts or activity_ts
             updated = activity_ts or disclosed_ts
-            if min(max(updated, published), started) < cutoff:
+            if activity_ts and min(activity_ts, started) < cutoff:
                 reached_cutoff = True
+            if min(max(updated, published), started) < cutoff:
+                cutoff_filtered += 1
                 continue
             severity = plain_text(node.get("severity_rating"), 64, html=False).lower() or "unspecified"
             substate = plain_text(report.get("substate"), 64, html=False).lower() or "disclosed"
@@ -1412,7 +1442,13 @@ def _hackerone(
             or (isinstance(total_count, int) and offset >= total_count)
         )
         if exhausted:
-            return {"items": items, "url": url, "watermark": head_watermark}
+            return {
+                "items": items,
+                "url": url,
+                "watermark": head_watermark,
+                "upstream_entries": upstream_entries,
+                "cutoff_filtered": cutoff_filtered,
+            }
         if len(items) >= max_items:
             break
     resume_cursor = _encode_hackerone_cursor(team, cutoff, head_watermark, offset)
@@ -1432,13 +1468,17 @@ def collect_source(
         request_url = request_urls.get(url, url)
         try:
             if source["kind"] in {"feed", "tag"}:
-                return _feed(client, source, url, state, settings, started, request_url=request_url)
-            if source["kind"] == "metrics_timeline":
+                result = _feed(client, source, url, state, settings, started, request_url=request_url)
+            elif source["kind"] == "metrics_timeline":
                 from .timeline import collect_timeline
-                return collect_timeline(client, source, url, state, settings, started, request_url=request_url)
-            if source["kind"] == "hackerone":
-                return _hackerone(client, source, url, state, settings, started, request_url=request_url)
-            return _gitlab(client, source, url, state, settings, started, request_url=request_url)
+                result = collect_timeline(client, source, url, state, settings, started, request_url=request_url)
+            elif source["kind"] == "hackerone":
+                result = _hackerone(client, source, url, state, settings, started, request_url=request_url)
+            else:
+                result = _gitlab(client, source, url, state, settings, started, request_url=request_url)
+            result.setdefault("upstream_entries", 0)
+            result.setdefault("cutoff_filtered", 0)
+            return result
         except CollectionError as exc:
             last_error = str(exc)
             partial.extend(exc.items)
