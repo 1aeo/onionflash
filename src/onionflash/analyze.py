@@ -1187,7 +1187,9 @@ _NEGATED_CLOSED_PREFIX_RE = re.compile(
 )
 _INCOMPLETE_PRIVATE_MR_RE = re.compile(
     r"\b(?:under\s+review|in\s+review|pending|(?:still|remains?|currently)\s+open(?:ed)?|is\s+open|"
-    r"draft|wip|awaiting|planned|proposed|not\s+(?:yet\s+)?(?:merged|landed|fixed|closed))\b",
+    r"draft|wip|awaiting|planned|proposed|not\s+(?:yet\s+)?(?:merged|landed|fixed|closed)|"
+    r"(?:will|would|may|might|could|should|yet\s+to|to|(?:expected|scheduled|planned|needs?|must)\s+to)\s+"
+    r"(?:be\s+)?(?:merged|landed|shipped|applied|closed|fixed|resolved))\b",
     re.IGNORECASE,
 )
 

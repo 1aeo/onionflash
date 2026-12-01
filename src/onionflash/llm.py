@@ -520,7 +520,7 @@ _REPORTED_IMPACT_HEDGE_RE = re.compile(
 )
 _MAIN_CLAUSE_SPLIT_RE = re.compile(
     r"[.!?](?:\s+|$)|;\s*|,\s+(?:although|though|while|whereas|even\s+though|however|but|yet|and)\b"
-    r"|\s+(?:although|though|whereas|even\s+though)\b",
+    r"|(?:\s+|,\s+)(?:although|though|whereas|even\s+though|because|since)\b",
     re.IGNORECASE,
 )
 _GENERIC_TROVE_RE = re.compile(r"\b(?:TROVE|Trove)\b(?!-\d)")

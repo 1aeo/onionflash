@@ -151,6 +151,10 @@ def test_meta_impact_opener_detection_and_stripping():
     assert strip_meta_impact_opener(unhedged_cant, confidence="reported") == unhedged_cant
     unhedged_sub_hedge = "The report says relays crash under load, although clients may recover."
     assert strip_meta_impact_opener(unhedged_sub_hedge, confidence="reported") == unhedged_sub_hedge
+    unhedged_because_hedge = "The report says relays crash under load because clients may send malformed cells."
+    assert strip_meta_impact_opener(unhedged_because_hedge, confidence="reported") == unhedged_because_hedge
+    unhedged_since_hedge = "The report says relays crash under load since operators may enable feature X."
+    assert strip_meta_impact_opener(unhedged_since_hedge, confidence="reported") == unhedged_since_hedge
 
 
 def test_bind_advisory_id_in_title_and_wiring(monkeypatch):
@@ -365,11 +369,13 @@ def test_normalize_editorial_state_precision(monkeypatch):
     analyze._normalize_editorial_labels(cand_opened_merged, opened_then_merged, analyze.SCHEMA)
     assert cand_opened_merged["state"] == "fixed"
 
-    # Closed duplicate / non-fix or under-review/still-open private fix MR stays resolved.
+    # Closed duplicate / non-fix or under-review/still-open/future private fix MR stays resolved.
     for non_fix_content in (
         "Closed as duplicate of #44003.",
         "Closed as duplicate. A private fix MR is still under review.",
         "Closed because a private fix MR is still open.",
+        "The private fix MR was opened and will be merged.",
+        "The private fix MR is expected to be merged in 0.4.9.17.",
     ):
         closed_dup = item(
             kind="gitlab_issue",
