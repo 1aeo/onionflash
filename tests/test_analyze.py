@@ -2726,7 +2726,7 @@ def test_priority_calibration_prompts_and_normalize_priority(monkeypatch):
     from onionflash.llm import normalize_priority
     from onionflash.schema import FIELD_LIMITS
 
-    assert analyze.PROMPT_VERSION == "onionflash-28"
+    assert analyze.PROMPT_VERSION == "onionflash-29"
     assert FIELD_LIMITS["title"] == 180
     assert analyze.SCHEMA["properties"]["title"]["maxLength"] == 110
     assert analyze.POLISH_SCHEMA["properties"]["title"]["maxLength"] == 110
@@ -3615,7 +3615,7 @@ def test_prose_craft_cleanup_generic_boilerplate_and_platform_conflation_integra
     """Integrate title-lead capitalization, @handle stripping, generic impact clearing, and platform separation across Analyzer."""
     from onionflash.llm import CompletionDeferred
 
-    assert analyze.PROMPT_VERSION == "onionflash-28"
+    assert analyze.PROMPT_VERSION == "onionflash-29"
     for prompt in (analyze.SYSTEM_PROMPT, analyze.POLISH_PROMPT, analyze.METADATA_IMPACT_PROMPT):
         norm = " ".join(prompt.split())
         assert "firefox esr" in norm.lower()

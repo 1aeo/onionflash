@@ -356,7 +356,7 @@ def test_record_refresh_status_compat_and_transaction_atomicity(tmp_path, monkey
 def test_refresh_v2_constants_and_shared_is_refresh_eligible(tmp_path):
     """Enforce refresh constants and shared `is_refresh_eligible` across candidates and commit."""
     assert refresh.MAX_REFRESHES_PER_RUN == 4
-    assert refresh.REFRESH_VERSION == "onionflash-refresh-5"
+    assert refresh.REFRESH_VERSION == "onionflash-refresh-6"
     assert refresh.REFRESH_SCHEMA["properties"]["title"]["maxLength"] == 110
 
     base = {
@@ -1437,8 +1437,8 @@ def test_dedupe_updates_and_refresh_prompt_v5():
         "Maintainer dgoulet confirmed the trace; contact security@torproject.org, see https://mastodon.social/@dgoulet and `@dgoulet`."
     )
 
-    # Prompt v5 checks.
-    assert refresh.REFRESH_VERSION == "onionflash-refresh-5"
+    # Prompt v6 checks.
+    assert refresh.REFRESH_VERSION == "onionflash-refresh-6"
     norm_prompt = " ".join(refresh.REFRESH_PROMPT.split())
     assert "June–July 2026" in norm_prompt
     assert "@username" in norm_prompt
