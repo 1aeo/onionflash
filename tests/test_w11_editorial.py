@@ -315,7 +315,25 @@ def test_normalize_editorial_state_precision(monkeypatch):
     analyze._normalize_editorial_labels(cand_pending, pending_fix_issue, analyze.SCHEMA)
     assert cand_pending["state"] == "merged"
 
-    # 2. Closed gitlab_issue citing "closed as fixed" or "private fix MR" -> resolved becomes fixed.
+    # Unsupported draft-only "fixed in ..." wording does not trigger state rewrite when source omits it.
+    unfixed_source = item(
+        kind="gitlab_issue",
+        upstream_state="opened",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44006",
+        title="Relay descriptor bug",
+        content="Crash under investigation.",
+        labels=[],
+    )
+    cand_unsupported = analysis(
+        title="Tor descriptor bug",
+        summary="Allegedly fixed in Tor 0.4.9.16.",
+        why_it_matters="",
+        state="merged",
+    )
+    analyze._normalize_editorial_labels(cand_unsupported, unfixed_source, analyze.SCHEMA)
+    assert cand_unsupported["state"] == "merged"
+
+    # 2. Closed gitlab_issue citing "closed as fixed" or completed "private fix MR" -> resolved becomes fixed.
     closed_fixed = item(
         kind="gitlab_issue",
         upstream_state="closed",
@@ -335,10 +353,23 @@ def test_normalize_editorial_state_precision(monkeypatch):
     w2.client = FakeLLM(draft_resolved)
     assert w2.analyze(closed_fixed)["state"] == "fixed"
 
-    # Closed duplicate / non-fix or under-review private fix MR stays resolved.
+    opened_then_merged = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44007",
+        title="Onion service DoS vector",
+        content="The private fix MR was opened and then merged.",
+        labels=[],
+    )
+    cand_opened_merged = analysis(state="resolved")
+    analyze._normalize_editorial_labels(cand_opened_merged, opened_then_merged, analyze.SCHEMA)
+    assert cand_opened_merged["state"] == "fixed"
+
+    # Closed duplicate / non-fix or under-review/still-open private fix MR stays resolved.
     for non_fix_content in (
         "Closed as duplicate of #44003.",
         "Closed as duplicate. A private fix MR is still under review.",
+        "Closed because a private fix MR is still open.",
     ):
         closed_dup = item(
             kind="gitlab_issue",

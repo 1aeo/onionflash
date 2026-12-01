@@ -1186,8 +1186,8 @@ _NEGATED_CLOSED_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _INCOMPLETE_PRIVATE_MR_RE = re.compile(
-    r"\b(?:under\s+review|in\s+review|pending|open|opened|draft|wip|awaiting|planned|proposed|"
-    r"not\s+(?:yet\s+)?(?:merged|landed|fixed|closed))\b",
+    r"\b(?:under\s+review|in\s+review|pending|(?:still|remains?|currently)\s+open(?:ed)?|is\s+open|"
+    r"draft|wip|awaiting|planned|proposed|not\s+(?:yet\s+)?(?:merged|landed|fixed|closed))\b",
     re.IGNORECASE,
 )
 
@@ -1223,11 +1223,10 @@ def _normalize_editorial_state(result: dict, source: dict, schema: dict) -> None
         return
     allowed_states = tuple(schema.get("properties", {}).get("state", {}).get("enum") or ())
     src_text = _unquoted_source_text(source)
-    draft_text = "\n".join(str(result.get(k) or "") for k in ("title", "summary", "why_it_matters"))
     state = result.get("state")
     if state == "merged" and source.get("kind") != "gitlab_mr":
         ref_text = f"{source.get('url') or ''}\n{src_text}"
-        if not _MR_REF_RE.search(ref_text) and _has_affirmative_fixed_version_cite(f"{src_text}\n{draft_text}"):
+        if not _MR_REF_RE.search(ref_text) and _has_affirmative_fixed_version_cite(src_text):
             for candidate in ("fixed", "developing", "resolved"):
                 if not allowed_states or candidate in allowed_states:
                     result["state"] = candidate
