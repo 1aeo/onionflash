@@ -1219,7 +1219,7 @@ _PAST_INCOMPLETE_PREFIX_RE = re.compile(
 _LATER_COMPLETED_RE = re.compile(
     r"\s*(?:,\s*)?(?:and(?:\s+(?:then|later|subsequently|eventually|finally|now))?|"
     r"then|but(?:\s+(?:now|later|subsequently|since))?)\s+"
-    r"(?:(?:was|is)\s+(?:then\s+|later\s+|subsequently\s+|now\s+)?|has\s+(?:now|since\s+)?been\s+)?"
+    r"(?:(?:was|is)\s+(?:then\s+|later\s+|subsequently\s+|now\s+)?|has\s+(?:(?:now|since)\s+)?been\s+)?"
     r"(?:merged|landed|shipped|applied|fixed|resolved)\b",
     re.IGNORECASE,
 )
