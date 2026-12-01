@@ -22,13 +22,25 @@ import threading
 from . import candidate as candidate_mod, decisions, editorial, review, source_packet
 from .analyze import MIN_EVIDENCE_CHARS, cache_key
 from .comments import note_key
+from .deterministic.sources import is_dirauth_operational_relevant as _dirauth_operational_relevant
+from .deterministic.triage import (
+    developed_at,
+    duplicate_issue_refs as _duplicate_issue_refs,
+    evaluate_pre_draft_skip as _eval_deterministic_skip,
+    evaluate_recency_skip as _eval_recency_skip,
+    has_operator_retry as _has_operator_retry,
+    is_security_disclosure as _security_disclosure,
+    low_signal_mr_or_spec_skip,
+    repeats_covered_update,
+    stale_release_issue_skip,
+)
 from .llm import AnalysisError, CompletionDeferred, RequestObserver, is_quoted_list_post, unquoted_mail_text
 from .schema import CATEGORIES, CONFIDENCES, PRIORITIES, PRODUCTS, SHA256_RE, STATES
 from .store import ITEM_SAFE_COLUMNS, decode_item_row, item_hash, item_hash_fields, set_job_stage
 from .util import (
     _DIRAUTH_LABELS, _GITLAB_OWN, _PRODUCT_NAMES, after, cve_ids, digest,
     dirauth_user_set, effective_authority, folded_labels, gitlab_refs, has_invalid_text_chars,
-    is_dirauth_item, is_hackerone_item, is_housekeeping_item, is_trove_item, item_cluster, LIST_ARCHIVE_HOST,
+    is_dirauth_item, is_hackerone_item, is_housekeeping_item, is_trove_item, is_within_skipped_cooldown as _is_within_skipped_cooldown, parse_point_version as _parse_point_version, item_cluster, LIST_ARCHIVE_HOST,
     mandatory_news_rule, normalize_evidence, now_iso, parse_utc, release_mentions,
     safe_canonical_url, saved_object, strict_json, thread_subject, tor_core_user_set, trove_ids,
 )
@@ -815,7 +827,7 @@ def next_step(reviews, candidate, prepared, *, specialists: int = 1):
     if len(reviews) > MAX_VERIFY_REPAIRS + 1:
         return "hold", (stage, "repairs_exhausted")
     try:
-        repaired = review.apply_repair(candidate, result["repair"], update=prepared.get("mode") == "update")
+        repaired = review.apply_repair(candidate, result["repair"], update=prepared.get("mode") == "update", packet=prepared.get("packet"))
     except review.ReviewError:
         # After a disputed official item's first review, the unchanged text goes to its fresh verification.
         return ("verify", candidate) if disputed and not later else ("hold", (stage, "unusable_repair"))
@@ -1281,7 +1293,7 @@ def _validate_candidate_path(record, stage, candidate, prepared, *, allow_cached
                     or entry["mode"] != prepared.get("mode", "story") or entry["candidate_before_hash"] != digest(current)):
                 raise ValueError()
             if entry["candidate_after_hash"] is not None:
-                after = review.apply_repair(current, entry["repair"], update=entry["mode"] == "update")
+                after = review.apply_repair(current, entry["repair"], update=entry["mode"] == "update", packet=prepared.get("packet"))
                 if (digest(after) != entry["candidate_after_hash"]
                         or entry["changed_fields"] != sorted(key for key in current if after.get(key) != current[key])):
                     raise ValueError()
@@ -1417,7 +1429,7 @@ def _handle_inconsistent_review(stage, candidate, prepared, record, requests, fa
             raise review.ReviewError("Literal tags cannot use untrusted edits")
         is_update = prepared.get("mode") == "update"
         proposed = review._repair_fields(failed.proposal, update=is_update)
-        repaired = review.apply_repair(candidate, proposed, update=is_update)
+        repaired = review.apply_repair(candidate, proposed, update=is_update, packet=prepared.get("packet"))
         event["candidate_after_hash"] = digest(repaired)
         event["changed_fields"] = sorted(key for key in candidate if repaired.get(key) != candidate[key])
         event["repair"] = proposed
@@ -1646,632 +1658,11 @@ def _save_handoff(store, row, record, observed):
         raise AnalysisError("Review handoff has no durable job", code="app.damaged_job")
 
 
-def developed_at(item: dict) -> str:
-    """The newest dated public development the pipeline can cite; an upstream updated_at never counts.
-
-    published_at is the post, creation, merge, tag or timeline event date the collector stored. An
-    issue adds its verified public notes and the date it was closed. Collected dates are all
-    format_utc strings, so string order is time order.
-    """
-    dates = [item["published_at"]]
-    if item.get("kind") == "gitlab_issue":
-        dates += [note["created_at"] for note in item.get("public_comments") or []]
-        dates += [note["created_at"] for note in item.get("dirauth_notes") or []]
-        if item.get("upstream_state") == "closed" and item.get("closed_at"):
-            dates.append(item["closed_at"])
-    return max(dates)
-
-
-_DUP_ISSUE_RE = re.compile(
-    r"\b(?:closed\s+as\s+(?:a\s+)?duplicate(?:\s+of)?|duplicate\s+of|duplicates?)\s*:?\s*"
-    r"(?:#\d+|[\w.-]+/[\w./-]+#\d+|https://gitlab\.torproject\.org/\S+)"
-    r"|\bdup(?:licate)?\s+of\s+(?:#\d+|[\w.-]+/[\w./-]+#\d+|https://gitlab\.torproject\.org/\S+)",
-    re.I,
-)
-_NOT_DUP_RE = re.compile(
-    r"\b(?:(?:is|was|are|were)n['’]?t\s+(?:a\s+)?|not\s+(?:a\s+)?|no\s+|non[- ]?)duplicates?\b",
-    re.I,
-)
-_DUP_LABELS = frozenset({"duplicate", "status::duplicate"})
-_DUP_SECURITY_GUARD_RE = re.compile(
-    r"\b(?:vulnerabilit\w*|exploit\w*|null[- ]?(?:pointer[- ]|ptr[- ])?deref\w*|use[- ]after[- ]free|buffer\s+overflow|"
-    r"out[- ]of[- ]bounds|remote\s+code(?:\s+execution)?)\b",
-    re.I,
-)
-_PURE_ACK_RE = re.compile(
-    r"^(?:"
-    r"(?:many\s+|hi[,.]?\s*)?(?:thanks?(?:\s+(?:a\s+lot|very\s+much|everyone|all))?|"
-    r"thank\s+you(?:\s+(?:very\s+much|all))?|\+1|lgtm|ack|bumped?|ping|me\s+too|"
-    r"same\s+here|agreed|works\s+for\s+me|verified|done|ok(?:ay)?|looks\s+good(?:\s+to\s+me)?|"
-    r"no\s+(?:news|changes?|updates?|issues?)(?:\s+here)?|"
-    r"(?:following|watching)(?:\s+(?:this|along|the)(?:\s+(?:issue|thread|ticket|bug|progress))?)?|"
-    r"subscrib(?:ed|ing(?:\s+(?:here\s+)?to\s+follow(?:\s+progress)?)?)|bump|"
-    r"test(?:ing)?(?:\s+post)?(?:\s*,?\s*please\s+ignore)?)"
-    r"\s*[,!.:;)]*\s*"
-    r")+(?:for\s+(?:the\s+)?(?:update|report|info|feedback|reply|filing(?:\s+this\s+report)?|testing)[!.,]*)?$",
-    re.I,
-)
-_PROTECTED_LABELS = frozenset({"security", "regression", "critical", "severity::high", "severity::critical"})
-
-
-def _retry_consumed_by_terminal(db, item_id: str, retry_at: str) -> bool:
-    """Return whether a terminal decision logged after `retry_at` has consumed that retry exemption."""
-    retry_dl = db.execute(
-        """SELECT COALESCE(MAX(id),0) FROM decision_log
-           WHERE item_id=? AND code IN ('operator.retried','operator.reconsidered') AND decided_at=?""",
-        (item_id, retry_at),
-    ).fetchone()[0]
-    if retry_dl:
-        terminal = db.execute(
-            """SELECT 1 FROM decision_log
-               WHERE item_id=?
-                 AND (code GLOB 'published.*' OR code GLOB 'skipped.*' OR code GLOB 'held.*'
-                      OR code GLOB 'failed.*' OR code='operator.dismissed')
-                 AND (decided_at>? OR (decided_at=? AND id>?))
-               LIMIT 1""",
-            (item_id, retry_at, retry_at, retry_dl),
-        ).fetchone()
-    else:
-        terminal = db.execute(
-            """SELECT 1 FROM decision_log
-               WHERE item_id=?
-                 AND (code GLOB 'published.*' OR code GLOB 'skipped.*' OR code GLOB 'held.*'
-                      OR code GLOB 'failed.*' OR code='operator.dismissed')
-                 AND decided_at>?
-               LIMIT 1""",
-            (item_id, retry_at),
-        ).fetchone()
-    return terminal is not None
-
-
-def _has_operator_retry(db, row: dict | None) -> bool:
-    if not (isinstance(row, dict) and isinstance(item_id := row.get("id"), str) and item_id
-            and isinstance(content_hash := row.get("content_hash"), str) and content_hash):
-        return False
-    exact = db.execute(
-        "SELECT created_at FROM rejection_actions WHERE item_id=? AND content_hash=? AND action='retry' ORDER BY action_id DESC LIMIT 1",
-        (item_id, content_hash),
-    ).fetchone()
-    if exact is not None:
-        exact_at = exact["created_at"]
-        if not isinstance(exact_at, str) or not exact_at:
-            return True
-        return not _retry_consumed_by_terminal(db, item_id, exact_at)
-    latest = db.execute(
-        "SELECT action,created_at FROM rejection_actions WHERE item_id=? ORDER BY action_id DESC LIMIT 1",
-        (item_id,),
-    ).fetchone()
-    if latest is None or latest["action"] != "retry" or not isinstance(latest["created_at"], str):
-        return False
-    retry_at = latest["created_at"]
-    raw_payload = row.get("payload")
-    payload = (
-        saved_object(raw_payload.encode("utf-8") if isinstance(raw_payload, str) else raw_payload)
-        if isinstance(raw_payload, (str, bytes)) else None
-    )
-    checked_at = payload.get("comments_checked_at") if isinstance(payload, dict) and payload.get("kind") == "gitlab_issue" else None
-    if not isinstance(checked_at, str) or not checked_at:
-        return False
-    try:
-        if parse_utc(checked_at) < parse_utc(retry_at):
-            return False
-    except ValueError:
-        return False
-    return not _retry_consumed_by_terminal(db, item_id, retry_at)
-
-
-def _security_disclosure(item: dict) -> bool:
-    """A HackerOne disclosure, verified TROVE advisory, or high/critical security issue may become public long after filing."""
-    if is_hackerone_item(item) or is_trove_item(item):
-        return True
-    if item.get("kind") != "gitlab_issue":
-        return False
-    labels = folded_labels(item)
-    return "security" in labels and bool(labels & HIGH_SECURITY_SEVERITIES)
-
-
-_STALE_RELEASE_FIXED_RE = re.compile(
-    r"(?:"
-    r"\b(?:fixed|listed\s+as\s+(?:being\s+)?fixed|resolved|addressed|closed)\b[^.!?\n]{0,60}?\b(v?(?:0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+))\b"
-    r"|\b(v?(?:0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+))\s+release\b"
-    r")",
-    re.I,
-)
-_STALE_RELEASE_FIXED_NEG_RE = re.compile(
-    r"\b(?:not|never|no|without|aren['’]?t|isn['’]?t|wasn['’]?t|weren['’]?t|didn['’]?t|doesn['’]?t|haven['’]?t|hasn['’]?t)\b",
-    re.I,
-)
-_STALE_RELEASE_REOPEN_RE = re.compile(
-    r"\b(?:reopened|re-opened|regression\s+in|still\s+(?:affected|broken)\s+in|not\s+fixed\s+in\s+v?\d+\.\d+)\b",
-    re.I,
-)
-_ALL_POINT_VERSION_RE = re.compile(
-    r"(?<!\d\.)\bv?(0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+)\b"
-    r"(?!\.\d|-(?:alpha|beta|rc|pre|dev|nightly)\d*\b)",
-    re.I,
-)
-_ISSUE_POINT_VERSION_RE = re.compile(
-    r"(?<!\d\.)\bv?(0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+)\b(?!\.\d)",
-    re.I,
-)
-_LOW_SIGNAL_SECURITY_GUARD_RE = re.compile(
-    r"\b(?:"
-    r"security|vulnerabilit\w*|exploit\w*|deanonymiz\w*|out[- ]of[- ]bounds|use[- ]after[- ]free|"
-    r"buffer\s+overflow|remote\s+code|auth(?:entication|orization)[- ]bypass\w*|dos|ddos|"
-    r"denial[- ]of[- ]service|breaking\s+change|api\s+break|"
-    r"by\s+default|new\s+default|(?:chang|switch|alter)\w*\s+(?:the\s+)?default|"
-    r"(?:user|operator)[- ]visible|cli\s+flag|command[- ]line|torrc|config(?:uration)?\s+option"
-    r")\b",
-    re.I,
-)
-_LOW_SIGNAL_ARTI_CHUTNEY_RE = re.compile(r"\bchutney\s+testing\b", re.I)
-_LOW_SIGNAL_ARTI_REACTOR_RE = re.compile(r"\b(?:arti[- ]?relay|reactor|waker|todo!\(\))\b", re.I)
-_LOW_SIGNAL_ARTI_RELAY_TITLE_RE = re.compile(r"^(?:arti[- ]?relay|relay)\s*:", re.I)
-_LOW_SIGNAL_ARTI_WIP_RE = re.compile(r"\b(?:part\s+of\s+arti#\d+|todos?\b|reactor\b|for\s+now\s+this\s+just)\b", re.I)
-_LOW_SIGNAL_TORSPEC_NORM_RE = re.compile(
-    r"\b(?:merg(?:e|es|ed|ing)\s+prop(?:osal)?\s*#?\d+|add(?:s|ed|ing)?\s+proposal\s*#?\d+|"
-    r"new\s+proposal|wire\s+format|cell\s+format|"
-    r"remove(?:s|d)?\s+[a-z0-9_-]+\s+(?:field|descriptor|cell|message)|deprecat\w+)\b",
-    re.I,
-)
-_LOW_SIGNAL_TORSPEC_TITLE_RE = re.compile(
-    r"^(?:specification\s+for|spec\s*:|reorganiz\w*|clarif\w*|editorial\s*:|docs?\s*:)|\b(?:section|specification)\b",
-    re.I,
-)
-_LOW_SIGNAL_TORSPEC_BODY_RE = re.compile(
-    r"\b(?:clarification\w*|clarity\s+issues?|address(?:es|ing)?\s+questions?|reorganiz\w*|editorial|non[- ]normative|typo\w*)\b",
-    re.I,
-)
-_LOW_SIGNAL_TORSPEC_RFC2119_RE = re.compile(
-    r"\b(?:MUST(?:\s+NOT)?|SHALL(?:\s+NOT)?|REQUIRED|SHOULD(?:\s+NOT)?|(?:NOT\s+)?RECOMMENDED)\b"
-)
-_UPDATE_NEG_MARKERS = frozenset({
-    "not", "no", "never", "neither", "nor", "cannot", "can't", "can’t",
-    "isn't", "isn’t", "aren't", "aren’t", "wasn't", "wasn’t", "weren't", "weren’t",
-    "doesn't", "doesn’t", "don't", "don’t", "didn't", "didn’t", "won't", "won’t",
-    "unaffected", "dispute", "disputed", "disputes", "incorrect", "false",
-    "revert", "reverted", "reverts", "reopen", "reopened", "reopens",
-})
-_UPDATE_POLARITY_RE = re.compile(
-    r"\b(?:not|no|never|neither|nor|cannot|can['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|"
-    r"doesn['’]?t|don['’]?t|didn['’]?t|won['’]?t|unaffected|dispute[ds]?|incorrect|false|"
-    r"revert(?:ed|s|ing)?|reopen(?:ed|s|ing)?|broken|regression|vulnerable)\b",
-    re.I,
-)
-_UPDATE_NEGATED_PRED_RE = re.compile(
-    r"\b(?:not|never|cannot|can['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|doesn['’]?t|don['’]?t|didn['’]?t)\b"
-    r"(?:\s+\w+){0,2}\s+(?P<pred>vulnerable|affected|exploitable|compromised|patched|fixed|resolved|merged|released|supported|abusable)\b",
-    re.I,
-)
-_UPDATE_PRED_RE = re.compile(
-    r"\b(?P<pred>vulnerable|affected|exploitable|compromised|patched|fixed|resolved|merged|released|supported|abusable)\b",
-    re.I,
-)
-_LATEST_COMMENT_PREFIX_RE = re.compile(r"^the\s+latest\s+comment\s+says\s*:\s*", re.I)
-_UPDATE_SYNONYMS = {
-    "assessing": "evaluating",
-    "anticipates": "expects",
-    "shortly": "soon",
-    "continuing": "ongoing",
-    "more": "additional",
-    "further": "additional",
-    "swamped": "overwhelming",
-}
-_UPDATE_STOPWORDS = frozenset({
-    *_GENERIC_WORDS,
-    "says", "said", "states", "stated", "notes", "noted", "reports", "also", "been", "into", "that", "this",
-    "with", "from", "will", "have", "being", "about", "there", "which", "would", "could", "should", "they",
-    "their", "only", "still", "already", "promptly", "needed", "after", "main", "issue", "story", "latest",
-})
-
-
-def _parse_point_version(raw: str, product: str) -> tuple[int, ...] | None:
-    cleaned = raw.lstrip("vV")
-    if not cleaned:
-        return None
-    raw_parts = cleaned.split(".")
-    if any(not p.isdigit() for p in raw_parts):
-        return None
-    parts = [int(p) for p in raw_parts]
-    if product == "tor" and len(parts) == 3 and parts[0] in (3, 4):
-        parts = [0, *parts]
-    return tuple(parts) if len(parts) >= 3 else None
-
-
-def _covered_release_versions(db, coverage: dict | None, product: str) -> set[tuple[int, ...]]:
-    versions: set[tuple[int, ...]] = set()
-    entries: list[tuple[str, dict]] = []
-    if isinstance(coverage, dict):
-        if isinstance(prior := coverage.get("prior_story"), dict) and not prior.get("retracted"):
-            entries.append((str(prior.get("cluster_key") or ""), prior))
-        for entry in coverage.get("recent") or ():
-            if isinstance(entry, dict) and not entry.get("retracted"):
-                entries.append((str(entry.get("cluster_key") or ""), entry))
-    if db is not None:
-        rows = db.execute(
-            "SELECT s.cluster_key, CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload "
-            "FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id WHERE COALESCE(e.retracted,0)=0"
-        ).fetchall()
-        for r in rows:
-            if (obj := saved_object(r["payload"])) is not None:
-                entries.append((str(r["cluster_key"] or ""), obj))
-    prefix = f"release:{product}:"
-    for ckey, story in entries:
-        prods = set(story.get("products") or ())
-        is_release = (
-            ckey.startswith(prefix)
-            or (
-                (not prods or product in prods)
-                and (story.get("state") in {"released", "tagged"} or story.get("category") == "release")
-            )
-        )
-        if not is_release:
-            continue
-        if ckey.startswith(prefix):
-            if parsed := _parse_point_version(ckey[len(prefix) :], product):
-                versions.add(parsed)
-        blob = f"{story.get('title') or ''} {story.get('summary') or ''}"
-        for m in _ALL_POINT_VERSION_RE.finditer(blob):
-            if parsed := _parse_point_version(m.group(1), product):
-                versions.add(parsed)
-    return versions
-
-
-def stale_release_issue_skip(db, item: dict, *, coverage: dict | None = None) -> tuple[str, str] | None:
-    """Skip closed GitLab issues fixed in an older point release already superseded in coverage."""
-    if not isinstance(item, dict) or item.get("kind") != "gitlab_issue" or item.get("upstream_state") != "closed":
-        return None
-    labels = folded_labels(item)
-    if (
-        is_hackerone_item(item)
-        or is_trove_item(item)
-        or cve_ids(item)
-        or trove_ids(item)
-        or mandatory_news_rule(item) is not None
-        or bool(labels & HIGH_SECURITY_SEVERITIES)
-        or "critical" in labels
-    ):
-        return None
-    body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
-    comments_text = "\n".join(str(n.get("body") or "") for n in (item.get("public_comments") or ()) if isinstance(n, dict))
-    full_text = f"{item.get('title') or ''}\n{body}\n{comments_text}"
-    if _STALE_RELEASE_REOPEN_RE.search(full_text):
-        return None
-    product = str(item.get("product") or "tor")
-    fixed_vers: set[tuple[int, ...]] = set()
-    for m in _STALE_RELEASE_FIXED_RE.finditer(full_text):
-        clause_before = re.split(r"[.!?;:\n,]", full_text[max(0, m.start() - 24) : m.start()])[-1]
-        if _STALE_RELEASE_FIXED_NEG_RE.search(clause_before):
-            continue
-        if (raw := m.group(1) or m.group(2)) and (parsed := _parse_point_version(raw, product)) is not None:
-            fixed_vers.add(parsed)
-    if not fixed_vers:
-        return None
-    all_vers = {
-        parsed
-        for m in _ISSUE_POINT_VERSION_RE.finditer(full_text)
-        if (parsed := _parse_point_version(m.group(1), product)) is not None
-    }
-    max_fixed = max(fixed_vers)
-    if any(v > max_fixed for v in all_vers):
-        return None
-    covered = _covered_release_versions(db, coverage, product)
-    if any(len(cov) == len(max_fixed) and cov[:-1] == max_fixed[:-1] and cov[-1] > max_fixed[-1] for cov in covered):
-        ver_str = ".".join(str(p) for p in max_fixed)
-        return "skipped.gate.not_recent", f"Stale issue fixed in superseded {product} release {ver_str}"
-    return None
-
-
-def low_signal_mr_or_spec_skip(item: dict) -> tuple[str, str] | None:
-    """Skip incremental internal arti-relay/test-only MRs and non-normative torspec clarification MRs."""
-    if not isinstance(item, dict) or item.get("kind") != "gitlab_mr" or item.get("public_comments"):
-        return None
-    labels = folded_labels(item)
-    if (
-        (labels & _PROTECTED_LABELS)
-        or any(lbl.startswith("severity::") for lbl in labels)
-        or is_hackerone_item(item)
-        or is_trove_item(item)
-        or cve_ids(item)
-        or trove_ids(item)
-        or mandatory_news_rule(item) is not None
-    ):
-        return None
-    title = str(item.get("title") or "")
-    body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
-    full_text = f"{title}\n{body}"
-    if _LOW_SIGNAL_SECURITY_GUARD_RE.search(full_text):
-        return None
-    url_low = str(item.get("url") or "").lower()
-    is_arti = item.get("product") == "arti" or "/tpo/core/arti/" in url_low
-    if is_arti and not re.search(r"\b(?:production|released)\b", full_text, re.I):
-        is_chutney_reactor = bool(
-            _LOW_SIGNAL_ARTI_CHUTNEY_RE.search(full_text) and _LOW_SIGNAL_ARTI_REACTOR_RE.search(full_text)
-        )
-        is_wip_arti_relay = bool(
-            _LOW_SIGNAL_ARTI_RELAY_TITLE_RE.match(title.strip()) and _LOW_SIGNAL_ARTI_WIP_RE.search(full_text)
-        )
-        if is_chutney_reactor or is_wip_arti_relay:
-            return "skipped.gate.housekeeping", "Routine incremental internal arti-relay or test-only plumbing MR"
-    is_torspec = item.get("product") == "torspec" or "/tpo/core/torspec/" in url_low
-    if is_torspec and not _LOW_SIGNAL_TORSPEC_NORM_RE.search(full_text) and not _LOW_SIGNAL_TORSPEC_RFC2119_RE.search(full_text):
-        if _LOW_SIGNAL_TORSPEC_TITLE_RE.search(title.strip()) and _LOW_SIGNAL_TORSPEC_BODY_RE.search(body):
-            return "skipped.gate.housekeeping", "Non-normative torspec editorial or specification clarification MR"
-    return None
-
-
-def _norm_update_tokens(text: str) -> list[str]:
-    tokens: list[str] = []
-    for raw in _SPECIFIC_WORD.findall(text.casefold()):
-        tok = _UPDATE_SYNONYMS.get(raw, raw)
-        if tok not in _UPDATE_STOPWORDS:
-            tokens.append(tok)
-    return tokens
-
-
-def repeats_covered_update(
-    item: dict,
-    prior_story: dict | None,
-    *,
-    candidate: dict | None = None,
-) -> tuple[str, str] | None:
-    """Skip updates that repeat covered facts or pure acknowledgments without new status, version, or measurement."""
-    if not isinstance(item, dict) or not isinstance(prior_story, dict) or prior_story.get("retracted"):
-        return None
-    prior_state = str(prior_story.get("state") or "")
-    kind = item.get("kind") or ""
-    if kind == "tag":
-        if prior_state not in {"tagged", "released"} or item.get("tag_enriched") is True:
-            return None
-    elif kind == "gitlab_mr" and item.get("upstream_state") == "merged":
-        if prior_state not in {"merged", "fixed", "resolved", "released"}:
-            return None
-    elif kind == "gitlab_issue" and item.get("upstream_state") == "closed":
-        if prior_state not in {"fixed", "resolved", "merged", "released"}:
-            return None
-    elif kind == "gitlab_issue" and item.get("upstream_state") == "opened":
-        if prior_state in {"fixed", "resolved", "merged", "released"}:
-            return None
-
-    prior_text = _story_text(prior_story)
-    prior_low = prior_text.casefold()
-    prior_toks = set(_norm_update_tokens(prior_text))
-    prior_vers = {m.casefold() for m in _VERSION_TOKEN.findall(prior_text)}
-    prior_props = {m.casefold() for m in _PROPOSAL_TOKEN.findall(prior_text)}
-    prior_nums = set(re.findall(r"\b\d+(?:\.\d+)?%?\b", prior_low))
-    prior_polarity = {m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(prior_text)}
-    prior_refs = _story_gitlab_refs(prior_story)
-
-    prior_updates = [e for e in (prior_story.get("updates") or ()) if isinstance(e, dict) and isinstance(e.get("text"), str)]
-    prior_latest_text = prior_updates[-1]["text"] if prior_updates else str(prior_story.get("summary") or "")
-    prior_all_neg = Counter(
-        tok
-        for m in _UPDATE_POLARITY_RE.finditer(prior_text)
-        if (tok := m.group(0).casefold()) in _UPDATE_NEG_MARKERS
-    )
-    prior_latest_neg = Counter(
-        tok
-        for m in _UPDATE_POLARITY_RE.finditer(prior_latest_text)
-        if (tok := m.group(0).casefold()) in _UPDATE_NEG_MARKERS
-    )
-    prior_neg_sent_toks = [
-        set(_norm_update_tokens(s))
-        for s in re.split(r"(?<=[.!?])\s+|\n+", prior_latest_text)
-        if s.strip()
-        and any(m.group(0).casefold() in _UPDATE_NEG_MARKERS for m in _UPDATE_POLARITY_RE.finditer(s))
-    ]
-    prior_pos_sent_toks = [
-        set(_norm_update_tokens(s))
-        for s in re.split(r"(?<=[.!?])\s+|\n+", prior_latest_text)
-        if s.strip()
-        and not any(m.group(0).casefold() in _UPDATE_NEG_MARKERS for m in _UPDATE_POLARITY_RE.finditer(s))
-    ]
-    prior_neg_preds = {m.group("pred").casefold() for m in _UPDATE_NEGATED_PRED_RE.finditer(prior_latest_text)}
-
-    raw_title = str(item.get("title") or "").strip()
-    raw_body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
-    url = str(item.get("url") or "")
-    unquoted = unquoted_mail_text(raw_body) if is_quoted_list_post(url, raw_body) else raw_body
-    comments = [str(n.get("body") or "") for n in (item.get("public_comments") or ()) if isinstance(n, dict)]
-    all_parts = [unquoted, *comments]
-    cand_upd = ""
-    if isinstance(candidate, dict) and isinstance(candidate.get("updates"), list) and candidate["updates"]:
-        last_upd = candidate["updates"][-1]
-        if isinstance(last_upd, dict) and isinstance(last_upd.get("text"), str):
-            cand_upd = last_upd["text"].strip()
-
-    all_parts_text = "\n".join([raw_title, *all_parts])
-    all_parts_neg = Counter(
-        tok
-        for m in _UPDATE_POLARITY_RE.finditer(all_parts_text)
-        if (tok := m.group(0).casefold()) in _UPDATE_NEG_MARKERS
-    )
-    if (prior_latest_neg - all_parts_neg) or (all_parts_neg - prior_all_neg):
-        return None
-    probe_text = "\n".join([raw_title, *all_parts, cand_upd])
-    probe_polarity = {m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(probe_text)}
-    if probe_polarity - prior_polarity:
-        return None
-    if prior_neg_sent_toks or prior_pos_sent_toks:
-        norm_title = " ".join(raw_title.lower().split())
-        norm_prior_title = " ".join(str(prior_story.get("title") or "").lower().split())
-        prior_norm_sents = {
-            " ".join(s.lower().split())
-            for s in re.split(r"(?<=[.!?])\s+|\n+", prior_latest_text)
-            if s.strip()
-        }
-        scan_parts = [*all_parts, cand_upd]
-        if raw_title and norm_title != norm_prior_title:
-            scan_parts = [raw_title, *scan_parts]
-        for sent in re.split(r"(?<=[.!?])\s+|\n+", "\n".join(scan_parts)):
-            if not sent.strip():
-                continue
-            if " ".join(sent.lower().split()) in prior_norm_sents:
-                continue
-            has_neg = any(m.group(0).casefold() in _UPDATE_NEG_MARKERS for m in _UPDATE_POLARITY_RE.finditer(sent))
-            stoks = set(_norm_update_tokens(sent))
-            if not stoks:
-                continue
-            opposite_sents = prior_pos_sent_toks if has_neg else prior_neg_sent_toks
-            if any(
-                len(stoks & otoks) >= 2 and len(stoks & otoks) / len(stoks) >= 0.5
-                for otoks in opposite_sents
-                if otoks
-            ):
-                return None
-    if prior_neg_preds:
-        neg_spans = {(nm.start("pred"), nm.end("pred")) for nm in _UPDATE_NEGATED_PRED_RE.finditer(probe_text)}
-        probe_pos_preds = {
-            m.group("pred").casefold()
-            for m in _UPDATE_PRED_RE.finditer(probe_text)
-            if (m.start("pred"), m.end("pred")) not in neg_spans
-        }
-        if prior_neg_preds & probe_pos_preds:
-            return None
-    title_toks = _norm_update_tokens(raw_title)
-    if sum(t not in prior_toks for t in title_toks) >= 2:
-        return None
-    if ({m.casefold() for m in _VERSION_TOKEN.findall(probe_text)} - prior_vers):
-        return None
-    if ({m.casefold() for m in _PROPOSAL_TOKEN.findall(probe_text)} - prior_props):
-        return None
-    if (set(re.findall(r"\b\d+(?:\.\d+)?%?\b", probe_text.casefold())) - prior_nums):
-        return None
-    if any(ref not in prior_refs for ref in (set().union(*gitlab_refs(item)) if prior_refs else ())):
-        return None
-
-    non_ack_sents: list[str] = []
-    saw_ack = False
-    for part in all_parts:
-        for raw_sent in re.split(r"(?<=[.!?])\s+|\n+", part):
-            sent = raw_sent.strip()
-            if not sent:
-                continue
-            stripped = _LATEST_COMMENT_PREFIX_RE.sub("", sent).strip()
-            norm_s = re.sub(r"\s+", " ", stripped).strip()
-            if norm_s and len(norm_s) <= 120 and _PURE_ACK_RE.fullmatch(norm_s):
-                saw_ack = True
-                continue
-            non_ack_sents.append(sent)
-
-    if (
-        kind == "gitlab_issue"
-        and item.get("upstream_state") != "closed"
-        and prior_state == "developing"
-        and saw_ack
-    ):
-        rem_toks = _norm_update_tokens(" ".join(non_ack_sents))
-        if not rem_toks or sum(t in prior_toks for t in rem_toks) / len(rem_toks) >= 0.80:
-            return "skipped.gate.no_new_content", "Existing story update adds only routine acknowledgment or unchanged facts"
-
-    if cand_upd:
-        upd_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", cand_upd) if s.strip()]
-        upd_toks = _norm_update_tokens(cand_upd)
-        if len(upd_toks) >= 4 and upd_sents:
-            if all(
-                (stoks := _norm_update_tokens(s))
-                and sum(t in prior_toks for t in stoks) / len(stoks) >= 0.80
-                for s in upd_sents
-            ):
-                return "skipped.gate.no_new_content", "Candidate update repeats facts already covered by prior story"
-
-    item_toks = _norm_update_tokens(" ".join(non_ack_sents))
-    if len(item_toks) >= 6 and non_ack_sents:
-        overall = sum(t in prior_toks for t in item_toks) / len(item_toks)
-        if overall >= 0.85 and all(
-            not (stoks := _norm_update_tokens(s))
-            or sum(t in prior_toks for t in stoks) / len(stoks) >= 0.70
-            for s in non_ack_sents
-        ):
-            return "skipped.gate.no_new_content", "Existing story update repeats already-covered facts"
-    return None
-
-
-def _eval_deterministic_skip(
-    db, item: dict, existing: dict | None, *, row: dict | None = None, dirauth_users=None, tor_core_users=None
-) -> tuple[str, str] | None:
-    if item.get("kind") == "tag" or item.get("origin") == "network-health" or _has_operator_retry(db, row):
-        return None
-    if existing is None:
-        if stale_hit := stale_release_issue_skip(db, item):
-            return stale_hit
-    elif not (existing.get("id") and editorial.is_locked(db, existing["id"])):
-        prior_obj = saved_object(
-            existing["payload"].encode("utf-8") if isinstance(existing["payload"], str) else existing["payload"]
-        )
-        if repeat_hit := repeats_covered_update(item, prior_obj):
-            return repeat_hit
-    body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
-    url = str(item.get("url") or "")
-    quoted_list = is_quoted_list_post(url, body)
-    unquoted = unquoted_mail_text(body) if quoted_list else body
-    if quoted_list and len(normalize_evidence(unquoted)) < MIN_EVIDENCE_CHARS:
-        return "skipped.gate.quoted_only", "Mailing-list reply contains no qualifying unquoted author text"
-    labels = folded_labels(item)
-    if (
-        existing is None
-        and item.get("kind") == "gitlab_issue"
-        and "security" not in labels
-        and not is_hackerone_item(item)
-        and not is_trove_item(item)
-        and not cve_ids(item)
-        and not trove_ids(item)
-    ):
-        comments_text = "\n".join(str(n.get("body") or "") for n in (item.get("public_comments") or ()) if isinstance(n, dict))
-        full_text = f"{item.get('title') or ''}\n{body}\n{comments_text}"
-        if not _NOT_DUP_RE.search(full_text) and not _DUP_SECURITY_GUARD_RE.search(full_text):
-            matches = list(_DUP_ISSUE_RE.finditer(full_text))
-            target_refs: list[str] = []
-            if matches:
-                dup_snippet = "\n".join(m.group(0) for m in matches)
-                closing, mentioned = gitlab_refs(
-                    {**item, "title": "", "content": dup_snippet, "source_content": dup_snippet, "public_comments": []}
-                )
-                target_refs = [*closing, *mentioned]
-            elif (labels & _DUP_LABELS) and item.get("upstream_state") == "closed":
-                closing, mentioned = gitlab_refs(item)
-                target_refs = [*closing, *mentioned]
-            if target_refs and candidate_mod._stories_for_urls(db, target_refs):
-                return "skipped.gate.duplicate_issue", "Duplicate GitLab issue referencing an already-covered story"
-    auth = effective_authority(item, dirauth_users, tor_core_users)
-    if mandatory_news_rule({**item, "authority": auth}) is not None:
-        return None
-    if (
-        is_hackerone_item(item)
-        or is_trove_item(item)
-        or (is_dirauth_item(item, dirauth_users) and _dirauth_operational_relevant(item))
-        or _security_disclosure(item)
-        or cve_ids(item)
-        or trove_ids(item)
-        or (labels & _PROTECTED_LABELS)
-    ):
-        return None
-    norm_body = re.sub(r"\s+", " ", unquoted).strip()
-    if (
-        norm_body
-        and len(norm_body) <= 120
-        and _PURE_ACK_RE.fullmatch(norm_body)
-        and not item.get("public_comments")
-        and not (existing is not None and item.get("upstream_state") == "closed")
-    ):
-        return "skipped.gate.housekeeping", "Routine acknowledgment or no-content reply"
-    if existing is None:
-        if low_sig := low_signal_mr_or_spec_skip(item):
-            return low_sig
-    if (
-        existing is None
-        and not item.get("public_comments")
-        and (housekeeping := is_housekeeping_item(item)) is not None
-    ):
-        return housekeeping
-    return None
-
-
 def _deterministic_skip(config, store, row, item, observed, *, existing=candidate_mod._UNSET) -> str | None:
     """Ignore quoted-only replies, housekeeping items, and covered duplicate GitLab issues before any model call."""
-    coll = config.get("collection") or {} if isinstance(config, dict) else {}
-    dirauth_users = coll.get("dirauth_gitlab_users")
-    tor_core_users = coll.get("tor_core_gitlab_users")
+    coll = config.get('collection') or {} if isinstance(config, dict) else {}
+    dirauth_users = coll.get('dirauth_gitlab_users')
+    tor_core_users = coll.get('tor_core_gitlab_users')
     if existing is candidate_mod._UNSET:
         existing = candidate_mod.existing_story(store.db, row)
     if (
@@ -2300,114 +1691,18 @@ def _deterministic_skip(config, store, row, item, observed, *, existing=candidat
         return "stale"
 
 
-_OLD_ISSUE_MATERIAL_RE = re.compile(
-    r"(?:"
-    r"(?<!\w)![0-9]+\b"
-    r"|/-/commit/[0-9a-f]{7,}\b"
-    r"|\b(?:"
-    r"fix(?:ed|es|ing)?|patch(?:ed|es|ing)?|merge(?:d|s|ing)?|"
-    r"commit\s+[0-9a-f]{7,}|mr\s*!?\d+|"
-    r"releas(?:e|ed|es|ing)|reopen(?:ed|ing|s)?|revert(?:ed|ing|s)?|regress(?:ion|es|ed|ing)?|"
-    r"cve-\d{4}-\d+|trove-\d{4}-\d+|rustsec-\d{4}-\d+|ghsa-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|"
-    r"vulnerabilit\w*|exploit\w*|crash(?:es|ed|ing)?|panic\w*|"
-    r"oom|memory\s+(?:limit|usage|pressure|leak)|50\s*mb|"
-    r"dos|ddos|attack(?:s|ed|ing)?|compromis\w*|incident\w*|outage\w*|down|unreachable|offline|"
-    r"disable[ds]?|revoke[ds]?|rotat(?:e|ed|es|ing|ion)|remov(?:e|ed|es|ing)|"
-    r"security|advisory|deadlock\w*|"
-    r"0\.[34]\.\d+\.\d+|\d+\.\d+\.\d+"
-    r")\b"
-    r")",
-    re.I,
-)
-_OLD_ISSUE_DIRAUTH_OUTAGE_RE = re.compile(
-    r"\b(?:consensus|dirauth|quorum|bwauth|dirvote|voting|emergency|degrad\w*|disrupt\w*)\b",
-    re.I,
-)
-
-
 def _not_recent(config, store, row, item, observed, *, existing=candidate_mod._UNSET) -> str | None:
     """Ignore, before any model call, an item that would start a story from an old development."""
-    coll = config.get("collection") or {} if isinstance(config, dict) else {}
-    dirauth_users = dirauth_user_set(coll.get("dirauth_gitlab_users"))
-    tor_core_users = tor_core_user_set(coll.get("tor_core_gitlab_users"))
-
-    def _skip_developed_at(r: dict, it: dict, story=candidate_mod._UNSET) -> tuple[str, str] | None:
-        if story is candidate_mod._UNSET:
-            story = candidate_mod.existing_story(store.db, r)
-        developed = developed_at(it)
-        if _security_disclosure(it) or story is not None or _has_operator_retry(store.db, r):
-            return None
-        recent_cutoff = after(-NEW_STORY_DAYS * 86400, r["last_seen"])
-        if developed < recent_cutoff:
-            return developed, "over_recency_window"
-        if (
-            it.get("kind") == "gitlab_issue"
-            and it["published_at"] < after(-OLD_ISSUE_DAYS * 86400, r["last_seen"])
-            and not (it.get("upstream_state") == "closed" and (it.get("closed_at") or "") >= recent_cutoff)
-        ):
-            public_comments = [c for c in (it.get("public_comments") or ()) if isinstance(c, dict)]
-            public_recent = [c for c in public_comments if (c.get("created_at") or "") >= recent_cutoff]
-            dirauth_recent = [
-                c for c in (it.get("dirauth_notes") or ())
-                if isinstance(c, dict) and (c.get("created_at") or "") >= recent_cutoff
-            ]
-            public_by_key = {
-                nkey: str(c.get("body") or c.get("text") or "").strip()
-                for c in public_comments
-                if (nkey := note_key(c.get("id")))
-            }
-            dirauth_resolved: list[tuple[dict, str]] = []
-            for marker in dirauth_recent:
-                inline = str(marker.get("body") or marker.get("text") or "").strip()
-                resolved = inline or public_by_key.get(note_key(marker.get("id")), "")
-                if not resolved:
-                    # Truncated recent dirauth marker with no retained body cannot be ruled non-material.
-                    return None
-                dirauth_resolved.append((marker, resolved))
-            dirauth_keys = {nkey for marker in dirauth_recent if (nkey := note_key(marker.get("id")))}
-            recent_with_text: list[tuple[dict, str, bool]] = [
-                (c, text, bool((nkey := note_key(c.get("id"))) and nkey in dirauth_keys))
-                for c in public_recent
-                if (text := str(c.get("body") or c.get("text") or "").strip())
-            ]
-            seen_keys = {nkey for c, _, _ in recent_with_text if (nkey := note_key(c.get("id")))}
-            for marker, resolved in dirauth_resolved:
-                mkey = note_key(marker.get("id"))
-                if not mkey or mkey not in seen_keys:
-                    recent_with_text.append((marker, resolved, True))
-            if recent_with_text:
-                item_official = it.get("authority") in OFFICIAL_AUTHORITIES
-                issue_url = it.get("url")
-
-                def _has_mr_url(note_text: str) -> bool:
-                    closing, mentioned = gitlab_refs({
-                        "url": issue_url, "title": "", "content": note_text, "source_content": note_text,
-                        "public_comments": [],
-                    })
-                    return any("/-/merge_requests/" in ref for ref in (*closing, *mentioned))
-
-                has_material = any(
-                    _OLD_ISSUE_MATERIAL_RE.search(text)
-                    or _has_mr_url(text)
-                    or (
-                        (
-                            is_da
-                            or item_official
-                            or str(c.get("author") or "").strip().casefold() in (dirauth_users | tor_core_users)
-                        )
-                        and _OLD_ISSUE_DIRAUTH_OUTAGE_RE.search(text)
-                    )
-                    for c, text, is_da in recent_with_text
-                )
-                if not has_material:
-                    return developed, "non_material_old_issue"
-        return None
-
-    if _skip_developed_at(row, item, existing) is None:
+    coll = config.get('collection') or {} if isinstance(config, dict) else {}
+    dirauth_users = dirauth_user_set(coll.get('dirauth_gitlab_users'))
+    tor_core_users = tor_core_user_set(coll.get('tor_core_gitlab_users'))
+    if existing is candidate_mod._UNSET:
+        existing = candidate_mod.existing_story(store.db, row)
+    if _eval_recency_skip(store.db, row, item, existing=existing, dirauth_users=dirauth_users, tor_core_users=tor_core_users) is None:
         return None
 
     def _maybe_check_comments() -> None:
-        if item.get("kind") == "gitlab_issue" and "comments_source_key" not in item:
+        if item.get('kind') == 'gitlab_issue' and 'comments_source_key' not in item:
             from .comments import request_check
             request_check(store.db, config, row, observed)
 
@@ -2416,7 +1711,10 @@ def _not_recent(config, store, row, item, observed, *, existing=candidate_mod._U
             current = store.require_pending_item(row, "Source item changed before recency skip")
             try:
                 curr_payload = json.loads(current["payload"])
-                skip_info = _skip_developed_at(current, curr_payload)
+                curr_story = candidate_mod.existing_story(store.db, current)
+                skip_info = _eval_recency_skip(
+                    store.db, current, curr_payload, existing=curr_story, dirauth_users=dirauth_users, tor_core_users=tor_core_users
+                )
             except editorial.RetiredStory:
                 raise
             except (ValueError, TypeError, KeyError):
@@ -2424,7 +1722,7 @@ def _not_recent(config, store, row, item, observed, *, existing=candidate_mod._U
             if skip_info is None:
                 return "stale"
             current_developed, skip_reason = skip_info
-            if skip_reason == "non_material_old_issue":
+            if skip_reason == 'non_material_old_issue':
                 reason = (
                     f"Not recent: issue published {curr_payload['published_at']} is over {OLD_ISSUE_DAYS} days "
                     f"before collection with no material recent comment (newest {current_developed})"
@@ -2433,10 +1731,11 @@ def _not_recent(config, store, row, item, observed, *, existing=candidate_mod._U
             else:
                 reason = f"Not recent: newest dated development {current_developed} is over {NEW_STORY_DAYS} days before collection"
                 extra_detail = {}
-            return _ignore_at_gate(store, row, observed, reason, "skipped.gate.not_recent",
-                                   verified_pending=True, before_log=_maybe_check_comments,
-                                   developed_at=current_developed, collected_at=current["last_seen"],
-                                   **extra_detail)
+            return _ignore_at_gate(
+                store, row, observed, reason, 'skipped.gate.not_recent',
+                verified_pending=True, before_log=_maybe_check_comments,
+                developed_at=current_developed, collected_at=current['last_seen'], **extra_detail,
+            )
     except candidate_mod.StaleCandidate:
         return "stale"
 
@@ -2583,34 +1882,6 @@ def _reask_specialist_worker(reviewer_factory, reviewer, candidate, prepared, re
     if requests.state["validation_reask"]["response"] != requests.state["reserved"]:
         raise AnalysisError("Validation response was not observed", code="app.damaged_job")
     return res, None
-
-
-def _specialist_meta(spec_results: list[dict], s_used_list: list[int], base_offset: int, max_req: int, *,
-                     failed_idx: int | None = None, reask_req: int | None = None) -> list[dict]:
-    meta: list[dict | None] = [None] * len(review.SPECIALISTS)
-    running = base_offset
-    for idx, (specialist, used, res) in enumerate(zip(review.SPECIALISTS, s_used_list, spec_results)):
-        if idx == failed_idx:
-            continue
-        running += used
-        req_num = max(1, min(max_req, running))
-        meta[idx] = {
-            "specialist": specialist,
-            "request": req_num,
-            "verdict": res["verdict"],
-            "same_story": res.get("same_story"),
-            "failed": [crit for crit in review.CRITERIA if res["criteria"][crit]["outcome"] != "pass"],
-        }
-    if failed_idx is not None and reask_req is not None:
-        res = spec_results[failed_idx]
-        meta[failed_idx] = {
-            "specialist": review.SPECIALISTS[failed_idx],
-            "request": reask_req,
-            "verdict": res["verdict"],
-            "same_story": res.get("same_story"),
-            "failed": [crit for crit in review.CRITERIA if res["criteria"][crit]["outcome"] != "pass"],
-        }
-    return [entry for entry in meta if entry is not None]
 
 
 def _pending_specialist_wave_data(
@@ -3073,9 +2344,10 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
     )
 
 
-def _parallel_specialist_verify(reviewer_factory, candidate, prepared, record, requests, *,
-                                reviewer=None, specialists: int = 3):
-    """Run all specialist verification passes concurrently and synthesize their verdicts fail-closed."""
+def _run_specialist_verify(
+    reviewer_factory, reviewer, candidate, prepared, record, requests, *, specialists: int = 3, parallel: bool
+):
+    """Execute specialist verification passes either concurrently or sequentially using shared admission state."""
     if specialists != len(review.SPECIALISTS):
         raise ValueError("specialists must match review.SPECIALISTS")
     validate_review_state(record, "verify", candidate, prepared)
@@ -3089,14 +2361,20 @@ def _parallel_specialist_verify(reviewer_factory, candidate, prepared, record, r
     obs_specs = [_WorkerRequestObserver(lock, shared_used, spec_count) for _ in review.SPECIALISTS]
     cand_hash = digest(candidate)
     ctx = _context(prepared, record["policy_hash"])
-
-    with ThreadPoolExecutor(max_workers=spec_count) as pool:
-        futs = [
-            pool.submit(_call_reviewer_worker, reviewer_factory, candidate, prepared, obs, is_verify=True, specialist=spec)
+    if parallel:
+        with ThreadPoolExecutor(max_workers=spec_count) as pool:
+            futs = [
+                pool.submit(_call_reviewer_worker, reviewer_factory, candidate, prepared, obs, is_verify=True, specialist=spec)
+                for spec, obs in zip(review.SPECIALISTS, obs_specs)
+            ]
+            outcomes = [fut.result() for fut in futs]
+    else:
+        outcomes = [
+            _call_reviewer_worker(
+                lambda: reviewer, candidate, prepared, obs, is_verify=True, specialist=spec, close_worker=False,
+            )
             for spec, obs in zip(review.SPECIALISTS, obs_specs)
         ]
-        outcomes = [fut.result() for fut in futs]
-
     s_used_list = [obs.used for obs in obs_specs]
     total_s_used = sum(s_used_list)
     requests.actual += total_s_used - spec_count
@@ -3104,39 +2382,22 @@ def _parallel_specialist_verify(reviewer_factory, candidate, prepared, record, r
     return _resolve_specialist_wave(
         outcomes, s_used_list, candidate, prepared, record, requests,
         base_offset=base_reserved, cand_hash=cand_hash, ctx=ctx, waiting=waiting,
-        reviewer_factory=reviewer_factory, reviewer=reviewer,
+        reviewer_factory=reviewer_factory if parallel else None, reviewer=reviewer,
+    )
+
+
+def _parallel_specialist_verify(reviewer_factory, candidate, prepared, record, requests, *,
+                                reviewer=None, specialists: int = 3):
+    """Run all specialist verification passes concurrently and synthesize their verdicts fail-closed."""
+    return _run_specialist_verify(
+        reviewer_factory, reviewer, candidate, prepared, record, requests, specialists=specialists, parallel=True
     )
 
 
 def _sequential_specialist_verify(reviewer, candidate, prepared, record, requests, *, specialists: int = 3):
     """Run all specialist verification passes sequentially using `reviewer` without closing it."""
-    if specialists != len(review.SPECIALISTS):
-        raise ValueError("specialists must match review.SPECIALISTS")
-    validate_review_state(record, "verify", candidate, prepared)
-    waiting = pending_proposal(record)
-    base_reserved = requests.state["reserved"]
-    spec_count = len(review.SPECIALISTS)
-    for _ in range(spec_count):
-        requests.callback()(1)
-    lock = threading.Lock()
-    shared_used = [0]
-    obs_specs = [_WorkerRequestObserver(lock, shared_used, spec_count) for _ in review.SPECIALISTS]
-    cand_hash = digest(candidate)
-    ctx = _context(prepared, record["policy_hash"])
-    outcomes = [
-        _call_reviewer_worker(
-            lambda: reviewer, candidate, prepared, obs, is_verify=True, specialist=spec, close_worker=False,
-        )
-        for spec, obs in zip(review.SPECIALISTS, obs_specs)
-    ]
-    s_used_list = [obs.used for obs in obs_specs]
-    total_s_used = sum(s_used_list)
-    requests.actual += total_s_used - spec_count
-    requests.state["reserved"] = base_reserved + total_s_used
-    return _resolve_specialist_wave(
-        outcomes, s_used_list, candidate, prepared, record, requests,
-        base_offset=base_reserved, cand_hash=cand_hash, ctx=ctx, waiting=waiting,
-        reviewer=reviewer,
+    return _run_specialist_verify(
+        None, reviewer, candidate, prepared, record, requests, specialists=specialists, parallel=False
     )
 
 

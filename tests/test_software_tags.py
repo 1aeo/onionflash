@@ -125,19 +125,6 @@ def test_gitlab_url_and_source_software_extraction():
     assert util.software_from_url("https://github.com/guardianproject/orbot/%2e%2e/another-project/releases") is None
     assert util.software_from_url("https://github.com/other/orbot-android/releases") is None
 
-    found = util.software_from_sources([
-        {"url": "https://example.org/post"},
-        {"url": "https://example.org:invalid/post"},
-        {"url": "https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/issues/10"},
-        "https://blog.torproject.org/new-release-tor-browser-14-5/",
-        {"url": "https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/merge_requests/11"},
-        "https://blog.torproject.org/new-release-tails-7-0/",
-        "https://tails.net/news/version_7.18/",
-        "https://gitlab.torproject.org/tpo/core/oniux/-/tags/v0.15.0",
-        "https://github.com/guardianproject/orbot-android/releases/tag/17.7.0",
-    ])
-    assert found == ["snowflake", "tor-browser", "tails", "oniux", "orbot"]
-
 
 def test_release_mentions_and_clusters_for_pluggable_transports():
     """Detect pluggable transport release mentions and Tails news releases cleanly."""

@@ -795,13 +795,6 @@ def enrich_stored_gitlab_tags_with_retries(
     return upgraded, checked_ids, failed_ids
 
 
-def enrich_stored_gitlab_tags(
-    client: HttpClient, feed_url: str, items: list[dict], settings: dict
-) -> tuple[list[dict], list[str]]:
-    """Run GitLab tag enrichment on stored literal tags and return `(upgraded_items, checked_ids)`."""
-    upgraded, checked_ids, _ = enrich_stored_gitlab_tags_with_retries(client, feed_url, items, settings)
-    return upgraded, checked_ids
-
 
 def _allowlisted_advisory_url(raw_url: object) -> str | None:
     """Validate and return canonical HTTPS URL when it targets an allowlisted official changelog/advisory path."""

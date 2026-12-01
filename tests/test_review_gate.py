@@ -1,6 +1,7 @@
 """The final-candidate gate resumes completed stages and never publishes unchecked."""
 
 import copy
+import importlib.util
 import json
 import sqlite3
 import threading
@@ -11,7 +12,7 @@ from helpers import (
     DAMAGE, DATE, LATER, ApprovingReviewer, FakeLLM, Reviewer, Writer, add_coverage, analysis, damage_item,
     damaged, decision_codes as codes, downgrade_job_v1, editorial_act, inconsistent, insert_approval, item, item_row,
     job, job_record, make_config, make_note, mapped_item, patch_cli_pipeline, pending, queued_row, raise_once,
-    run_gate as run, saved_audit as audit, seed_legacy, seed_story, tag, update_analysis, verdict, wire_reviewer,
+    approved_result, completion, run_gate as run, saved_audit as audit, seed_legacy, seed_story, tag, update_analysis, verdict, wire_reviewer,
 )
 from onionflash import candidate, cli, editorial, rejection, review, review_gate
 from onionflash.analyze import AnalysisError, Analyzer, cache_key, tag_notice
@@ -4708,3 +4709,408 @@ def test_developer_role_application_issue_and_final_hold_and_same_story_speciali
     assert all3_rec["recovered_specialist_wave"]["completed"] == []
     prep_all3 = json.loads(all3_job["envelope_json"])
     review_gate.validate_review_state(all3_rec, "held", prep_all3["candidate"], prep_all3)
+
+
+from pathlib import Path
+_tag_cases_load = None
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_evaluate_review():
+    spec = importlib.util.spec_from_file_location("evaluate_review", REPO_ROOT / "tools" / "evaluate_review.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_expanded_cases() -> dict[str, tuple[dict, dict]]:
+    eval_mod = _load_evaluate_review()
+    out: dict[str, tuple[dict, dict]] = {}
+    for name in ("review_cases.json", "review_cases_judged.json"):
+        corpus = json.loads((REPO_ROOT / "tools" / name).read_text())
+        for ec in eval_mod.expand(corpus):
+            out[ec["id"]] = (ec, eval_mod.writer_item(ec["packet"]["sources"][0]))
+    return out
+
+CASES = _load_expanded_cases()
+
+
+def test_review_prompts_cover_multisource_badge_repair_and_preverdict_check():
+    """Verify REVIEW_VERSION, multi-source S1..Sn check, badge-repair rule, internal MR exclusions, and pre-verdict check."""
+    assert review.REVIEW_VERSION == "onionflash-review-26"
+    for prompt in (review.SYSTEM_PROMPT, review.UPDATE_SYSTEM_PROMPT, review.SPECIALIST_PROMPTS["novelty_news"]):
+        assert "S1..Sn" in prompt
+        assert "revise" in prompt.lower()
+    assert "pre-verdict consistency check" in review._SHARED_VERDICT_RULES.lower()
+    assert "pre-verdict consistency check" in review.VALIDATION_REASK_PROMPT.lower()
+    assert "helper function extractions or moves" in review.SYSTEM_PROMPT
+    assert "mock/dummy test" in review.SPECIALIST_PROMPTS["novelty_news"]
+    assert "scaffold prep" in review.NEWS_TIEBREAK_PROMPT
+    assert "metrics-guard" in review.NEWS_TIEBREAK_PROMPT
+    assert "indirect dependency" in review.NEWS_TIEBREAK_PROMPT
+    assert "inconsistent" in review.INCONSISTENT_VERDICT.lower()
+    assert "tag_enriched" in review.SYSTEM_PROMPT and "tag_enriched" in review.UPDATE_SYSTEM_PROMPT
+    assert "prior_story" in review.UPDATE_SYSTEM_PROMPT
+
+
+def _specialist_reply(spec_name: str, *, action: str = "approve", repair=None, ref: str = "S1",
+                      update: bool = False, criteria=None):
+    crit_map = {
+        "grounding_status": "source_support",
+        "attribution_scope_advice": "actor_and_action",
+        "novelty_news": "news_value",
+    }
+    return verdict(action, repair=repair, criterion=crit_map[spec_name],
+                   ref=ref, update=update, criteria=criteria)
+
+
+def _queue_ready(witem: dict, *, item_id: str) -> dict:
+    out = {"source_id": "test", **witem, "id": item_id}
+    if out.get("public_comments"):
+        out["public_comments"] = [
+            {
+                "id": str(note.get("id") or idx),
+                "title": str(note.get("title") or f"Comment {idx}"),
+                **note,
+            }
+            for idx, note in enumerate(out["public_comments"], 1)
+        ]
+    return out
+
+
+class _BudgetPoolReviewer:
+    """Thread-safe scripted reviewer exercising `review_gate` parallel initial/verify & main-thread retries."""
+
+    def __init__(self, initial_map=None, verify_seq=(), on_concise=None):
+        self.initial_map = dict(initial_map or {})
+        self.verify_seq = list(verify_seq)
+        self.on_concise = on_concise
+        self._lock = threading.Lock()
+        self.calls = []
+
+    def review(self, candidate, packet, *, coverage=None, verification=False, issue=None, update=False,
+               validation_error=None, specialist=None, tiebreaker=False, on_request=None, concise_retry=False):
+        key = ("concise", verification, specialist) if concise_retry else (
+            ("verify", None) if verification else ("initial", specialist)
+        )
+        with self._lock:
+            self.calls.append((key, verification, specialist, concise_retry))
+            if on_request is not None:
+                on_request(1)
+            if concise_retry and self.on_concise is not None:
+                step = self.on_concise.pop(0)
+            elif (verification, specialist) in self.initial_map and not concise_retry:
+                step = self.initial_map[(verification, specialist)].pop(0)
+            elif verification and not concise_retry:
+                step = self.verify_seq.pop(0) if self.verify_seq else "approve"
+            elif specialist in self.initial_map and not concise_retry:
+                step = self.initial_map[specialist].pop(0)
+            else:
+                step = "approve"
+        if hasattr(on_request, "response_received"):
+            on_request.response_received()
+        if isinstance(step, Exception):
+            raise step
+        if isinstance(step, dict):
+            return step
+        raw = (
+            verdict(step, update=update)
+            if specialist is None
+            else _specialist_reply(specialist, action=step, update=update)
+        )
+        return review.validate_review(raw, packet, update=update, coverage=coverage)
+
+
+def test_sequential_reviewer_recovers_with_single_concise_retry(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    cfg["llm"]["base_url"] = "https://llm.example/v1"
+    cfg["llm"]["enable_thinking"] = True
+    cfg["llm"]["writer_reasoning"] = True
+    cfg["llm"]["send_chat_template_kwargs"] = True
+    ec, _ = CASES["merged-is-not-release"]
+    # Build a packet + clean candidate that passes validation once concise retry returns JSON.
+    pkt = copy.deepcopy(ec["packet"])
+    cand = {
+        **ec["candidate"],
+        "title": "Opt-in exit proxying merged on main branch",
+        "summary": "An initial implementation of opt-in exit proxying was merged. It remains incomplete and has not been released.",
+        "category": "feature",
+        "state": "merged",
+    }
+    reviewer = wire_reviewer(
+        cfg,
+        completion(verdict(), finish_reason="length"),
+        completion(verdict()),
+        monkeypatch=monkeypatch,
+    )
+    charged = []
+    out = reviewer.review(cand, pkt, on_request=charged.append)
+    assert out["verdict"] == "approve"
+    assert len(charged) == 2
+    assert len(reviewer.client.bodies) == 2
+
+    retry_body = reviewer.client.bodies[1]
+    assert retry_body["max_tokens"] == review.CONCISE_RETRY_OUTPUT_TOKENS
+    assert reviewer.client.bodies[0]["chat_template_kwargs"]["enable_thinking"] is True
+    assert retry_body["chat_template_kwargs"]["enable_thinking"] is False
+    assert review.CONCISE_RETRY_PROMPT in retry_body["messages"][0]["content"]
+
+    # Two consecutive length truncations fail closed without further retries.
+    reviewer_double = wire_reviewer(
+        cfg,
+        completion(verdict(), finish_reason="length"),
+        completion(verdict(), finish_reason="length"),
+        monkeypatch=monkeypatch,
+    )
+    double_charges = []
+    with pytest.raises(AnalysisError) as err:
+        reviewer_double.review(cand, pkt, on_request=double_charges.append)
+    assert err.value.code == "review.truncated"
+    assert len(double_charges) == 2
+
+
+def test_reviewer_skips_inline_retry_when_validation_error_or_correction_slot(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    cfg["llm"]["base_url"] = "https://llm.example/v1"
+    ec, _ = CASES["merged-is-not-release"]
+    pkt = ec["packet"]
+    cand = ec["candidate"]
+
+    # validation_error present -> single attempt only.
+    rev_val = wire_reviewer(cfg, completion(verdict(), finish_reason="length"), completion(verdict()), monkeypatch=monkeypatch)
+    with pytest.raises(AnalysisError) as err_val:
+        rev_val.review(cand, pkt, validation_error=review.INCONSISTENT_VERDICT)
+    assert err_val.value.code == "review.truncated"
+    assert len(rev_val.client.bodies) == 1
+
+    # Correction callback has is_correction=True -> must not exceed its single reserved slot.
+    rev_corr = wire_reviewer(cfg, completion(verdict(), finish_reason="length"), completion(verdict()), monkeypatch=monkeypatch)
+    rec = {**review_gate.initial_review_state(), "reviews": []}
+    rec["request_budget"]["reserved"] = 1
+    rec["request_budget"]["validation_reask"] = {
+        "trigger": 1, "attempts": [], "response": None, "transport_failed": False,
+    }
+    counter = review_gate.ReviewRequests(rec, lambda: None).callback(correction=True)
+    assert counter.is_correction is True
+    with pytest.raises(AnalysisError) as err_corr:
+        rev_corr.review(cand, pkt, on_request=counter)
+    assert err_corr.value.code == "review.truncated"
+    assert len(rev_corr.client.bodies) == 1
+
+
+def test_parallel_initial_and_verify_truncation_recovers_in_process_item(llm_context):
+    cfg, store = llm_context
+    row = pending(store, item(url="https://example.org/trunc-p1", title="Relay DNS issue"))
+    main_rev = _BudgetPoolReviewer(on_concise=["approve", "approve"])
+
+    def _factory():
+        return _BudgetPoolReviewer(
+            initial_map={None: [AnalysisError("truncated", code="review.truncated")]},
+            verify_seq=[AnalysisError("verify truncated", code="review.truncated")],
+        )
+
+    out = run(
+        cfg, store, row,
+        writer=Writer(analysis()),
+        checker=main_rev,
+        parallel_verify=True,
+        reviewer_factory=_factory,
+        specialists=1,
+    )
+    assert out["status"] == "published"
+    rec_audit = audit(store)
+    assert rec_audit["request_budget"]["reserved"] == 4
+    assert [e["request"] for e in rec_audit["reviews"]] == [3, 4]
+    assert item_row(store, row)["status"] == "published"
+
+
+def test_parallel_specialist_truncation_recovers_and_preserves_evidence(llm_context):
+    cfg, store = llm_context
+    row = pending(store, item(url="https://example.org/trunc-spec", title="Tor authority update"))
+    main_rev = _BudgetPoolReviewer(on_concise=["approve", "approve"])
+    recorded_calls = []
+
+    class _RecordingReviewer(_BudgetPoolReviewer):
+        def review(self, *args, **kwargs):
+            out_val = None
+            try:
+                out_val = super().review(*args, **kwargs)
+                return out_val
+            finally:
+                recorded_calls.append(self.calls[-1])
+
+    def _factory():
+        return _RecordingReviewer(
+            initial_map={
+                (False, None): [AnalysisError("init trunc", code="review.truncated")],
+                (True, "grounding_status"): [
+                    AnalysisError("speculative spec trunc", code="review.truncated"),
+                    AnalysisError("verify spec trunc", code="review.truncated"),
+                ],
+                (True, "attribution_scope_advice"): ["approve", "approve"],
+                (True, "novelty_news"): ["approve", "approve"],
+            },
+            on_concise=["approve"],
+        )
+
+    out = run(
+        cfg, store, row,
+        writer=Writer(analysis()),
+        checker=main_rev,
+        parallel_verify=True,
+        reviewer_factory=_factory,
+        specialists=len(review.SPECIALISTS),
+    )
+    assert out["status"] == "published"
+    rec_audit = audit(store)
+    assert rec_audit["specialists"] == len(review.SPECIALISTS)
+    assert len(rec_audit["reviews"]) == 2
+    assert rec_audit["request_budget"]["reserved"] == 9
+    assert rec_audit["request_budget"]["reserved"] <= review_gate.MAX_SPECIALIST_REVIEW_REQUESTS
+    concise_calls = [c for c in recorded_calls if c[3] is True]
+    assert any(c[1] is False and c[2] is None for c in concise_calls)
+    assert any(c[1] is True and c[2] == "grounding_status" for c in concise_calls)
+
+
+def test_concise_retry_fails_closed_when_budget_exhausted(llm_context):
+    cfg, store = llm_context
+    row = pending(store, item(url="https://example.org/trunc-budget", title="Budget cap issue"))
+    draft = Writer().analyze(json.loads(row["payload"]))
+    published = json.loads(row["payload"])["published_at"]
+    prepared = store.prepare_candidate(row, draft, published)
+
+    rec = {**review_gate.initial_review_state(), "reviews": []}
+    rec["request_budget"]["reserved"] = review_gate.MAX_REVIEW_REQUESTS
+    requests = review_gate.ReviewRequests(rec, lambda: None)
+
+    rev = _BudgetPoolReviewer(on_concise=["approve"])
+    res, err = review_gate._concise_worker_retry(
+        None,
+        rev,
+        prepared["candidate"],
+        prepared,
+        requests,
+        is_verify=False,
+    )
+    assert res is None
+    assert isinstance(err, review.ReviewLimitReached)
+    assert rec["request_budget"]["reserved"] == review_gate.MAX_REVIEW_REQUESTS
+
+
+def test_specialist_prompts_calibrate_subjective_distinctions():
+    grounding = review.SPECIALIST_PROMPTS["grounding_status"]
+    assert "already deployed" in grounding
+    assert "confirmed" in grounding and "reported" in grounding
+    assert "gitlab_issue" in grounding
+    assert "fix prevents" in grounding
+
+    attr = review.SPECIALIST_PROMPTS["attribution_scope_advice"]
+    assert "directory authority" in attr.lower()
+    assert "Tor Browser" in attr
+    assert "affects only" in attr
+
+    novelty = review.SPECIALIST_PROMPTS["novelty_news"]
+    assert "measurement" in novelty.lower()
+    assert "further releases" in novelty
+    assert "re: building with an older compiler" in novelty.lower()
+
+
+def test_multi_inconsistent_specialist_wave_preserves_concise_retry_request_numbers(llm_context):
+    cfg, store = llm_context
+    row = pending(store, item(url="https://example.org/wave-retry", title="Wave reask test"))
+    draft = Writer().analyze(json.loads(row["payload"]))
+    published = json.loads(row["payload"])["published_at"]
+    prepared = store.prepare_candidate(row, draft, published)
+    cand = prepared["candidate"]
+    cand_hash = review_gate.digest(cand)
+    rec = {
+        **review_gate.initial_review_state(),
+        "reviews": [],
+        "specialists": len(review.SPECIALISTS),
+        "policy_hash": review.policy_hash(cfg),
+    }
+    rec["request_budget"]["reserved"] = 3  # 3 parallel verify slots consumed requests 1..3
+    requests = review_gate.ReviewRequests(rec, lambda: None, specialists=len(review.SPECIALISTS))
+
+    inc0 = review.InconsistentReview(failed_criteria=("source_support",))
+    inc1 = review.InconsistentReview(failed_criteria=("actor_and_action",))
+    spec_outcomes = [
+        (None, AnalysisError("spec trunc", code="review.truncated")),
+        (None, inc1),
+        (approved_result(prepared["packet"]), None),
+    ]
+
+    class _ReaskRetryRev:
+        def review(self, candidate, packet, *, coverage=None, verification=False, issue=None, update=False,
+                   validation_error=None, specialist=None, tiebreaker=False, on_request=None, concise_retry=False):
+            if on_request is not None:
+                on_request(1)
+            if validation_error is not None:
+                if hasattr(on_request, "response_received"):
+                    on_request.response_received()
+                return approved_result(packet, update=update, coverage=coverage)
+            raise inc0
+
+    action, _ = review_gate._resolve_specialist_wave(
+        spec_outcomes, [1, 1, 1], cand, prepared, rec, requests,
+        base_offset=0, cand_hash=cand_hash, ctx={"mode": "story"},
+        reviewer_factory=lambda: _ReaskRetryRev(),
+    )
+    assert action == "approve"
+    # Slot 4 was consumed by specialist 0 concise retry -> sorted [2, 4] and trigger 4.
+    assert rec["request_budget"]["inconsistent_requests"] == [2, 4]
+    assert rec["request_budget"]["validation_reask"]["trigger"] == 4
+
+
+def test_single_inconsistent_specialist_wave_preserves_sibling_retry_request_number(llm_context):
+    cfg, store = llm_context
+    row = pending(store, item(url="https://example.org/single-wave-retry", title="Single wave retry"))
+    draft = Writer().analyze(json.loads(row["payload"]))
+    published = json.loads(row["payload"])["published_at"]
+    prepared = store.prepare_candidate(row, draft, published)
+    cand = prepared["candidate"]
+    cand_hash = review_gate.digest(cand)
+    policy = review.policy_hash(cfg)
+    ctx = review_gate._context(prepared, policy)
+    rec = {
+        **review_gate.initial_review_state(),
+        "reviews": [{"stage": "review", "candidate_hash": cand_hash, "request": 1, "result": approved_result(prepared["packet"]), **ctx}],
+        "specialists": len(review.SPECIALISTS),
+        "policy_hash": policy,
+    }
+    rec["request_budget"]["reserved"] = 4  # initial slot 1 + 3 parallel verify slots 2..4
+    requests = review_gate.ReviewRequests(rec, lambda: None, specialists=len(review.SPECIALISTS))
+
+    inc1 = review.InconsistentReview(failed_criteria=("actor_and_action",))
+    spec_outcomes = [
+        (None, AnalysisError("spec0 trunc", code="review.truncated")),
+        (None, AnalysisError("spec1 trunc", code="review.truncated")),
+        (approved_result(prepared["packet"]), None),
+    ]
+
+    class _MixedRetryRev:
+        def review(self, candidate, packet, *, coverage=None, verification=False, issue=None, update=False,
+                   validation_error=None, specialist=None, tiebreaker=False, on_request=None, concise_retry=False):
+            if on_request is not None:
+                on_request(1)
+            if hasattr(on_request, "response_received"):
+                on_request.response_received()
+            if concise_retry and specialist == "attribution_scope_advice":
+                raise inc1
+            return approved_result(packet, update=update, coverage=coverage)
+
+    action, _ = review_gate._resolve_specialist_wave(
+        spec_outcomes, [1, 1, 1], cand, prepared, rec, requests,
+        base_offset=1, cand_hash=cand_hash, ctx=ctx,
+        reviewer_factory=lambda: _MixedRetryRev(),
+    )
+    assert action == "approve"
+    rec["approval_key"] = review_gate._approval_key(cand, prepared, policy)
+    review_gate.validate_review_state(rec, "approved", cand, prepared)
+    by_spec = {s["specialist"]: s["request"] for s in rec["reviews"][-1]["specialists"]}
+    assert by_spec == {
+        "grounding_status": 5,
+        "attribution_scope_advice": 7,
+        "novelty_news": 3,
+    }

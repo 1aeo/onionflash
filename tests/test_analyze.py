@@ -21,6 +21,7 @@ from onionflash.analyze import (
 from onionflash.comments import INPUT_CHARS, analysis_context
 from onionflash.config import DEFAULTS, load_config
 from onionflash.doctor import LinkChecker
+from onionflash.transport import HttpClient
 from onionflash.llm import (
     has_malformed_tor_version, has_shouting_caps, json_object, unquoted_mail_text, validate_schema_field,
 )
@@ -3801,3 +3802,18 @@ def test_prose_craft_cleanup_generic_boilerplate_and_platform_conflation_integra
     out_tb_mi = w_tb_mi.analyze(tb_src)
     assert out_tb_mi["why_it_matters"] == ""
     assert out_tb_mi["summary"] == cand_separated["summary"]
+
+
+def test_analyzer_use_parallel_workers_allows_real_httpclient_only(monkeypatch):
+    """Allow isolated parallel workers when `self.client` is `None` or an `HttpClient`, not arbitrary test stubs."""
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["llm"].update(base_url="https://llm.example/v1")
+    a = Analyzer(cfg)
+    assert a._use_parallel_workers() is True
+    a.client = HttpClient(cfg["http"], allowed_networks=cfg["llm"]["allowed_networks"], allow_http=True)
+    try:
+        assert a._use_parallel_workers() is True
+    finally:
+        a.client.close()
+    a.client = object()
+    assert a._use_parallel_workers() is False

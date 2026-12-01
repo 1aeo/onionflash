@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import json
 
 import pytest
 
 from helpers import (
     DATE,
+    FakeClient,
+    Reviewer,
+    Writer,
     LATER,
     ApprovingReviewer,
     FakeLLM,
@@ -18,6 +23,7 @@ from helpers import (
     make_note,
     patch_cli_pipeline,
     pending,
+    tag,
     seed_story,
     update_analysis,
     verdict,
@@ -356,7 +362,7 @@ def test_record_refresh_status_compat_and_transaction_atomicity(tmp_path, monkey
 def test_refresh_v2_constants_and_shared_is_refresh_eligible(tmp_path):
     """Enforce refresh constants and shared `is_refresh_eligible` across candidates and commit."""
     assert refresh.MAX_REFRESHES_PER_RUN == 4
-    assert refresh.REFRESH_VERSION == "onionflash-refresh-6"
+    assert refresh.REFRESH_VERSION == "onionflash-refresh-7"
     assert refresh.REFRESH_SCHEMA["properties"]["title"]["maxLength"] == 110
 
     base = {
@@ -1437,8 +1443,8 @@ def test_dedupe_updates_and_refresh_prompt_v5():
         "Maintainer dgoulet confirmed the trace; contact security@torproject.org, see https://mastodon.social/@dgoulet and `@dgoulet`."
     )
 
-    # Prompt v6 checks.
-    assert refresh.REFRESH_VERSION == "onionflash-refresh-6"
+    # Prompt v7 checks.
+    assert refresh.REFRESH_VERSION == "onionflash-refresh-7"
     norm_prompt = " ".join(refresh.REFRESH_PROMPT.split())
     assert "June–July 2026" in norm_prompt
     assert "@username" in norm_prompt
@@ -1748,3 +1754,413 @@ def test_dedupe_updates_and_reconcile_edge_cases(tmp_path):
         res2 = reconcile_story_states(store.db, LATER)
         assert res2["updated"] == 0
         assert {s["id"]: s["state"] for s in store.stories()}[s_partial_unaffected["id"]] == "fixed"
+
+
+def _seed_refreshable(store: Store, *, slug: str = "editorial-story", title: str | None = None, confidence: str = "confirmed") -> dict:
+    base_title = title or f"Arti {slug} connection stall"
+    base_item = item(
+        url=f"https://example.org/{slug}/base",
+        title=base_title,
+        content=f"Verified base content for {slug}.",
+    )
+    seeded = seed_story(
+        store,
+        base_item,
+        analysis(
+            title=base_title,
+            summary=f"Verified base content for {slug}.",
+            why_it_matters="",
+            confidence=confidence,
+            evidence=[f"Verified base content for {slug}."],
+        ),
+    )
+    for idx in range(1, 4):
+        ts = after(idx * 3600, DATE)
+        upd_item = item(
+            url=f"https://example.org/{slug}/upd/{idx}",
+            title=f"Milestone {idx}",
+            content=f"Milestone {idx} details for {slug}.",
+            published_at=ts,
+            updated_at=ts,
+        )
+        row = pending(store, upd_item, at=ts, ready=ts, target=seeded["id"])
+        finish_reviewed(
+            store,
+            row,
+            update_analysis(update=f"Milestone {idx} verified progress.", evidence=[upd_item["content"]]),
+            cache_key(row, DEFAULTS["llm"]),
+            ts,
+        )
+    return store.refresh_candidates(limit=5)[0]
+
+
+def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, monkeypatch):
+    """Trigger 1-shot repair for deictic time, missing/rejected `revise` repairs, and mixed-criteria holds."""
+    cfg = {**DEFAULTS, "llm": {**DEFAULTS["llm"], "base_url": "https://llm.example/v1", "api_key_env": "REF_TEST_KEY"}}
+    monkeypatch.setenv("REF_TEST_KEY", "test-secret")
+    policy = refresh.policy_hash(cfg)
+
+    with Store(tmp_path / "editorial_refresh.sqlite3") as store:
+        # 1. Deictic relative time on initial refresh synthesize triggers 1-shot repair before verification.
+        c_time = _seed_refreshable(store, slug="deictic-time")
+        ref_time = refresh.StoryRefresher(cfg)
+        ref_time.client = FakeLLM(
+            {
+                "title": "Arti connection stall update",
+                "summary": "Maintainers investigated the connection stall yesterday across milestones.",
+                "why_it_matters": "",
+            },
+            {
+                "title": "Arti connection stall update",
+                "summary": "Maintainers investigated the connection stall on November 9, 2026 across milestones.",
+                "why_it_matters": "",
+            },
+        )
+        out_time = refresh.refresh_story(store, c_time, ref_time, ApprovingReviewer(), LATER, policy_hash=policy)
+        assert out_time["status"] == "refreshed"
+        assert len(ref_time.client.bodies) == 2
+
+        # 2. Round 1 `revise` with missing/empty repair invokes 1-shot repair -> Round 2 approves.
+        c_empty_rev = _seed_refreshable(store, slug="empty-revise")
+        ref_empty_rev = refresh.StoryRefresher(cfg)
+        ref_empty_rev.client = FakeLLM(
+            {
+                "title": "Arti empty-revise connection stall",
+                "summary": "Initial refreshed summary needing tightening.",
+                "why_it_matters": "",
+            },
+            {
+                "title": "Arti empty-revise connection stall",
+                "summary": "Repaired refreshed summary grounded in verified milestones.",
+                "why_it_matters": "",
+            },
+        )
+
+        class _EmptyReviseThenApprove:
+            calls = 0
+
+            def review(self, cand_pub, _pkt, **_kw):
+                self.calls += 1
+                if self.calls == 1:
+                    return {
+                        "criteria": {
+                            **{c: {"reason": "Supported.", "source_refs": ["S1:P1"], "outcome": "pass"} for c in review.CRITERIA},
+                            "source_support": {"reason": "Tighten wording.", "source_refs": ["S1:P1"], "outcome": "fail"},
+                        },
+                        "verdict": "revise",
+                        "same_story": None,
+                        "repair": None,
+                    }
+                return verdict("approve")
+
+        rev_empty = _EmptyReviseThenApprove()
+        out_empty = refresh.refresh_story(store, c_empty_rev, ref_empty_rev, rev_empty, LATER, policy_hash=policy)
+        assert out_empty["status"] == "refreshed"
+        assert rev_empty.calls == 2
+        assert len(ref_empty_rev.client.bodies) == 2
+
+        # 3. Round 1 `revise` whose inline repair fails `_check_prose_invariants` (>110 chars) falls back to 1-shot repair.
+        c_bad_inline = _seed_refreshable(store, slug="bad-inline-revise")
+        ref_bad_inline = refresh.StoryRefresher(cfg)
+        ref_bad_inline.client = FakeLLM(
+            {
+                "title": "Arti bad-inline-revise stall",
+                "summary": "Initial refreshed summary.",
+                "why_it_matters": "",
+            },
+            {
+                "title": "Arti bad-inline-revise stall updated",
+                "summary": "Repaired summary after inline revise exceeded limits.",
+                "why_it_matters": "",
+            },
+        )
+
+        class _BadInlineThenApprove:
+            calls = 0
+
+            def review(self, cand_pub, _pkt, **_kw):
+                self.calls += 1
+                if self.calls == 1:
+                    return verdict(
+                        "revise",
+                        criterion="source_support",
+                        reason="Fix headline.",
+                        repair={"title": "R" * 111},
+                    )
+                return verdict("approve")
+
+        rev_bad_inline = _BadInlineThenApprove()
+        out_bad_inline = refresh.refresh_story(store, c_bad_inline, ref_bad_inline, rev_bad_inline, LATER, policy_hash=policy)
+        assert out_bad_inline["status"] == "refreshed"
+        assert rev_bad_inline.calls == 2
+        assert len(ref_bad_inline.client.bodies) == 2
+
+        # 4. Round 1 `hold` with mixed `source_support` + `new_information` invokes 1-shot repair -> Round 2 approves.
+        c_mixed = _seed_refreshable(store, slug="mixed-hold")
+        ref_mixed = refresh.StoryRefresher(cfg)
+        ref_mixed.client = FakeLLM(
+            {
+                "title": "Arti mixed-hold connection stall",
+                "summary": "Initial summary with minor factual gap.",
+                "why_it_matters": "",
+            },
+            {
+                "title": "Arti mixed-hold connection stall",
+                "summary": "Repaired summary covering all verified milestones accurately.",
+                "why_it_matters": "",
+            },
+        )
+
+        class _MixedHoldThenApprove:
+            calls = 0
+
+            def review(self, cand_pub, _pkt, **_kw):
+                self.calls += 1
+                if self.calls == 1:
+                    return {
+                        "criteria": {
+                            **{c: {"reason": "Supported.", "source_refs": ["S1:P1"], "outcome": "pass"} for c in review.CRITERIA},
+                            "source_support": {"reason": "Drop unsupported clause.", "source_refs": ["S1:P1"], "outcome": "fail"},
+                            "new_information": {"reason": "Include milestone 3 update.", "source_refs": ["S1:P1"], "outcome": "fail"},
+                        },
+                        "verdict": "hold",
+                        "same_story": None,
+                        "repair": None,
+                    }
+                return verdict("approve")
+
+        rev_mixed = _MixedHoldThenApprove()
+        out_mixed = refresh.refresh_story(store, c_mixed, ref_mixed, rev_mixed, LATER, policy_hash=policy)
+        assert out_mixed["status"] == "refreshed"
+        assert rev_mixed.calls == 2
+        assert len(ref_mixed.client.bodies) == 2
+
+        # 5. Round 1 `hold` with empty failed criteria fails closed without invoking repair.
+        c_no_criteria = _seed_refreshable(store, slug="no-failed-criteria")
+        ref_no_criteria = refresh.StoryRefresher(cfg)
+        ref_no_criteria.client = FakeLLM(
+            {
+                "title": "Arti no-failed-criteria stall",
+                "summary": "Initial summary.",
+                "why_it_matters": "",
+            },
+        )
+
+        class _EmptyCriteriaHold:
+            calls = 0
+
+            def review(self, cand_pub, _pkt, **_kw):
+                self.calls += 1
+                return {
+                    "criteria": {
+                        c: {"reason": "Supported.", "source_refs": ["S1:P1"], "outcome": "pass"}
+                        for c in review.CRITERIA
+                    },
+                    "verdict": "hold",
+                    "same_story": None,
+                    "repair": None,
+                }
+
+        rev_fb = _EmptyCriteriaHold()
+        out_fb = refresh.refresh_story(store, c_no_criteria, ref_no_criteria, rev_fb, LATER, policy_hash=policy)
+        assert out_fb == {"story_id": c_no_criteria["story_id"], "status": "held", "reason": "review_hold"}
+        assert rev_fb.calls == 1
+        assert len(ref_no_criteria.client.bodies) == 1
+
+        # 6. Long generic TROVE headline in refresh triggers 1-shot repair before verification.
+        c_trove = _seed_refreshable(store, slug="trove-long", title="Arti TROVE-2026-046: Malformed descriptor panic")
+        ref_trove = refresh.StoryRefresher(cfg)
+        ref_trove.client = FakeLLM(
+            {
+                "title": "Arti TROVE: " + "x" * 95,
+                "summary": "Consolidated updates cover TROVE-2026-046 resolution.",
+                "why_it_matters": "",
+            },
+            {
+                "title": "Arti TROVE-2026-046: Malformed descriptor panic triaged",
+                "summary": "Consolidated updates cover TROVE-2026-046 triage.",
+                "why_it_matters": "",
+            },
+        )
+        out_trove = refresh.refresh_story(store, c_trove, ref_trove, ApprovingReviewer(), LATER, policy_hash=policy)
+        assert out_trove["status"] == "refreshed"
+        assert len(ref_trove.client.bodies) == 2
+
+
+def _item(**kw):
+    base = item(
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/9901",
+        kind="gitlab_issue",
+        upstream_state="closed",
+        product="arti",
+        title="Relay channel timeout bug",
+        content="Relay channels stall under load.",
+        labels=[],
+    )
+    base.update(kw)
+    return base
+
+
+def test_refresh_reserved_slice_runs_when_pending_hits_budget(tmp_path, monkeypatch):
+    """Reserve a bounded refresh slice when budget >= 120 and due refreshes exist, running refresh even if budget_reached."""
+    assert cli.MAX_CONCURRENT_LLM_ITEMS == 4
+    cfg = make_config(tmp_path)
+    cfg["sources"] = []
+    cfg["collection"]["run_budget_seconds"] = 200  # budget >= 120 -> reserved = min(45, 200*0.2) = 40.0
+    cfg["collection"]["analysis_reserve_fraction"] = 0.5
+    cfg["llm"]["base_url"] = "https://llm.example/v1"
+
+    with Store(cfg["storage"]["database"]) as store:
+        # Seed a refresh-eligible story (3 updates).
+        s1 = seed_story(
+            store,
+            _item(url="https://example.org/ref-story", title="Ongoing relay issue", content="Initial report body."),
+            analysis(title="Ongoing relay issue", summary="Initial report body.", evidence=["Initial report body."]),
+            key="ref-init",
+            at=DATE,
+        )
+        for idx in range(1, 4):
+            ts = after(idx * 3600, DATE)
+            upd = _item(
+                url=f"https://example.org/ref-story/{idx}",
+                title=f"Update {idx}",
+                content=f"Update {idx} details.",
+                published_at=ts,
+                updated_at=ts,
+            )
+            r = pending(store, upd, at=ts, ready=ts, target=s1["id"])
+            finish_reviewed(store, r, update_analysis(update=f"Update {idx} confirmed.", evidence=[upd["content"]]), cache_key(r, cfg["llm"]), ts)
+
+        # Queue 2 pending items.
+        for idx in (1, 2):
+            store.ingest(_item(url=f"https://example.org/pend-{idx}", title=f"Pending {idx}", content=f"Body {idx}."), LATER)
+
+        # Simulated monotonic clock: starts at 100.0 (run_deadline=300.0, item_deadline=260.0).
+        # First item runs at 100.0, then clock jumps to 265.0 (past item_deadline=260.0, BEFORE run_deadline=300.0!).
+        clock_val = [100.0]
+        monkeypatch.setattr(cli.time, "monotonic", lambda: clock_val[0])
+        monkeypatch.setattr(cli, "now_iso", lambda: LATER)
+        monkeypatch.setattr(cli, "build", lambda *_a: {})
+        def _wrap_client(factory, deadline=None):
+            client = factory()
+            client.deadline = deadline
+            return contextlib.nullcontext(client)
+
+        monkeypatch.setattr(cli, "Analyzer", lambda _cfg, deadline=None: _wrap_client(Writer, deadline))
+        monkeypatch.setattr(cli, "Reviewer", lambda _cfg, deadline=None: _wrap_client(Reviewer, deadline))
+
+        processed_items = []
+        item_deadlines = []
+
+        def _fake_process(_cfg, _store, row, analyzer_obj, reviewer_obj, *_a, **_kw):
+            processed_items.append(row["id"])
+            item_deadlines.append((analyzer_obj.deadline, reviewer_obj.deadline))
+            clock_val[0] = 265.0
+            return {"status": "published", "cache_hit": False}
+
+        refresh_calls = []
+
+        def _fake_refresh(config, st, reviewer, observed, **kwargs):
+            refresh_calls.append((kwargs.get("deadline"), reviewer.deadline))
+            return {"attempted": 1, "refreshed": 1, "held": 0, "skipped": 0, "calls": 2, "endpoint_failures": 0, "budget_reached": False}
+
+        monkeypatch.setattr(cli, "process_item", _fake_process)
+        monkeypatch.setattr(refresh, "refresh_due_stories", _fake_refresh)
+
+        report = cli.run(cfg, store)
+        assert len(processed_items) == 1
+        assert item_deadlines == [(260.0, 260.0)]
+        assert report["budget_reached"] is True
+        assert refresh_calls == [(300.0, 300.0)]
+        assert report["model_calls"] >= 2
+
+
+def test_refresh_reserve_skipped_when_breaker_open(tmp_path, monkeypatch):
+    """Do not withhold a refresh time slice from pending_rows once endpoint_failures has tripped the breaker."""
+    cfg = make_config(tmp_path)
+    cfg["sources"] = [{
+        "id": "consensus",
+        "kind": "mailman_hyperkitty",
+        "url": "https://lists.torproject.org/mailman3/hyperkitty/list/tor-consensus-health@lists.torproject.org/feed/",
+        "authority": "official",
+        "enabled": True,
+        "alert_format": "consensus",
+    }]
+    cfg["collection"]["run_budget_seconds"] = 200
+    cfg["collection"]["analysis_reserve_fraction"] = 0.5
+    cfg["llm"]["base_url"] = "https://llm.example/v1"
+
+    with Store(cfg["storage"]["database"]) as store:
+        s1 = seed_story(
+            store,
+            _item(url="https://example.org/breaker-story", title="Consensus issue", content="Initial body."),
+            analysis(title="Consensus issue", summary="Initial body.", evidence=["Initial body."]),
+            key="br-init",
+            at=DATE,
+        )
+        for idx in range(1, 4):
+            ts = after(idx * 3600, DATE)
+            upd = _item(
+                url=f"https://example.org/breaker-story/{idx}",
+                title=f"Update {idx}",
+                content=f"Update {idx} body.",
+                published_at=ts,
+                updated_at=ts,
+            )
+            r = pending(store, upd, at=ts, ready=ts, target=s1["id"])
+            finish_reviewed(store, r, update_analysis(update=f"Update {idx}.", evidence=[upd["content"]]), cache_key(r, cfg["llm"]), ts)
+
+        for idx in (1, 2):
+            store.ingest(_item(url=f"https://example.org/br-pend-{idx}", title=f"Pending {idx}", content=f"Body {idx}."), LATER)
+
+        clock_val = [100.0]
+        monkeypatch.setattr(cli.time, "monotonic", lambda: clock_val[0])
+        monkeypatch.setattr(cli, "now_iso", lambda: LATER)
+        monkeypatch.setattr(cli, "build", lambda *_a: {})
+        monkeypatch.setattr(cli, "collect_source", lambda *_a, **_kw: {"items": [], "skipped": 0})
+        monkeypatch.setattr(
+            cli.doctor,
+            "evaluate",
+            lambda *_a, **_kw: {
+                "incidents_open": 0, "stories_written": 0, "updates_written": 0,
+                "held": 0, "dry_run": True, "endpoint_failures": 2,
+            },
+        )
+
+        def _wrap_client(factory, deadline=None):
+            client = factory()
+            client.deadline = deadline
+            return contextlib.nullcontext(client)
+
+        monkeypatch.setattr(cli, "Analyzer", lambda _cfg, deadline=None: _wrap_client(Writer, deadline))
+        monkeypatch.setattr(cli, "Reviewer", lambda _cfg, deadline=None: _wrap_client(Reviewer, deadline))
+
+        processed_items = []
+        item_deadlines = []
+
+        def _fake_process(_cfg, _store, row, analyzer_obj, reviewer_obj, *_a, **_kw):
+            processed_items.append(row["id"])
+            item_deadlines.append((analyzer_obj.deadline, reviewer_obj.deadline))
+            clock_val[0] = 265.0
+            return {"status": "published", "cache_hit": False}
+
+        refresh_calls = []
+        monkeypatch.setattr(cli, "process_item", _fake_process)
+        monkeypatch.setattr(refresh, "refresh_due_stories", lambda *_a, **_kw: refresh_calls.append(True))
+
+        report = cli.run(cfg, store)
+        assert len(processed_items) == 2
+        assert item_deadlines == [(300.0, 300.0), (300.0, 300.0)]
+        assert report["budget_reached"] is False
+        assert refresh_calls == []
+
+def test_refresh_policy_hash_tracks_refresh_prompts_and_version(monkeypatch):
+    """`refresh.policy_hash` binds `REFRESH_VERSION`, `REFRESH_PROMPT`, and `REFRESH_REPAIR_PROMPT`."""
+    cfg = copy.deepcopy(DEFAULTS)
+    base_review = review.policy_hash(cfg)
+    base_refresh = refresh.policy_hash(cfg)
+    assert base_refresh != base_review
+
+    monkeypatch.setattr(refresh, "REFRESH_PROMPT", refresh.REFRESH_PROMPT + "\nExtra.")
+    assert refresh.policy_hash(cfg) != base_refresh
+    assert review.policy_hash(cfg) == base_review

@@ -1,29 +1,32 @@
-"""Tests for Wave 11 editorial tightness, deterministic prose/state guards, and refresh repair."""
+"""Tests for deterministic prose validators, normalizers, label bounds, state reconciliation, and final holds."""
 
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
 
 from helpers import (
     DATE,
     LATER,
-    ApprovingReviewer,
     FakeLLM,
     analysis,
+    finish_reviewed,
     item,
-    make_note,
+    make_config,
     pending,
     seed_story,
     update_analysis,
-    verdict,
-    finish_reviewed,
 )
-from onionflash import analyze, llm, refresh, render, review
-from onionflash.analyze import AnalysisError, Analyzer, cache_key, validate_analysis
+from onionflash import analyze, decisions, refresh, render, review, review_gate, store as store_mod
+from onionflash.analyze import AnalysisError, Analyzer, validate_analysis
 from onionflash.config import DEFAULTS
+from onionflash.deterministic.guards import final_holds
+from onionflash.deterministic.labels import has_closed_issue_release_fix, label_limits
+from onionflash.deterministic.prose import is_redundant_impact
 from onionflash.llm import (
     bind_advisory_id_in_title,
     has_deictic_relative_time,
@@ -31,52 +34,49 @@ from onionflash.llm import (
     has_tracker_summary_opener,
     strip_meta_impact_opener,
 )
-from onionflash.store import Store
-from onionflash.util import after
+from onionflash.store import Store, reconcile_story_states
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _seed_refreshable(store: Store, *, slug: str = "editorial-story", title: str | None = None, confidence: str = "confirmed") -> dict:
-    base_title = title or f"Arti {slug} connection stall"
-    base_item = item(
-        url=f"https://example.org/{slug}/base",
-        title=base_title,
-        content=f"Verified base content for {slug}.",
-    )
-    seeded = seed_story(
-        store,
-        base_item,
-        analysis(
-            title=base_title,
-            summary=f"Verified base content for {slug}.",
-            why_it_matters="",
-            confidence=confidence,
-            evidence=[f"Verified base content for {slug}."],
-        ),
-    )
-    for idx in range(1, 4):
-        ts = after(idx * 3600, DATE)
-        upd_item = item(
-            url=f"https://example.org/{slug}/upd/{idx}",
-            title=f"Milestone {idx}",
-            content=f"Milestone {idx} details for {slug}.",
-            published_at=ts,
-            updated_at=ts,
-        )
-        row = pending(store, upd_item, at=ts, ready=ts, target=seeded["id"])
-        finish_reviewed(
-            store,
-            row,
-            update_analysis(update=f"Milestone {idx} verified progress.", evidence=[upd_item["content"]]),
-            cache_key(row, DEFAULTS["llm"]),
-            ts,
-        )
-    return store.refresh_candidates(limit=5)[0]
+def _load_evaluate_review():
+    spec = importlib.util.spec_from_file_location("evaluate_review", REPO_ROOT / "tools" / "evaluate_review.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_expanded_cases() -> dict[str, tuple[dict, dict]]:
+    eval_mod = _load_evaluate_review()
+    out: dict[str, tuple[dict, dict]] = {}
+    for name in ("review_cases.json", "review_cases_judged.json"):
+        corpus = json.loads((REPO_ROOT / "tools" / name).read_text())
+        for ec in eval_mod.expand(corpus):
+            out[ec["id"]] = (ec, eval_mod.writer_item(ec["packet"]["sources"][0]))
+    return out
+
+
+def _queue_ready(witem: dict, *, item_id: str) -> dict:
+    out = {"source_id": "test", **witem, "id": item_id}
+    if out.get("public_comments"):
+        out["public_comments"] = [
+            {
+                "id": str(note.get("id") or idx),
+                "title": str(note.get("title") or f"Comment {idx}"),
+                **note,
+            }
+            for idx, note in enumerate(out["public_comments"], 1)
+        ]
+    return out
+
+CASES = _load_expanded_cases()
 
 
 def test_version_pins_schema_limits_and_prompt_rules():
     """Verify bumped versions, preserved 110-char title caps, and refined prompt guidance."""
     assert analyze.PROMPT_VERSION == "onionflash-29"
-    assert refresh.REFRESH_VERSION == "onionflash-refresh-6"
+    assert refresh.REFRESH_VERSION == "onionflash-refresh-7"
     assert analyze.SCHEMA["properties"]["title"]["maxLength"] == 110
     assert analyze.POLISH_SCHEMA["properties"]["title"]["maxLength"] == 110
     assert refresh.REFRESH_SCHEMA["properties"]["title"]["maxLength"] == 110
@@ -564,194 +564,361 @@ def test_tracker_summary_openers_deictic_time_and_analyze_wiring(monkeypatch):
     assert w_mi.clears == 0
 
 
-def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, monkeypatch):
-    """Trigger 1-shot repair for deictic time, missing/rejected `revise` repairs, and mixed-criteria holds."""
-    cfg = {**DEFAULTS, "llm": {**DEFAULTS["llm"], "base_url": "https://llm.example/v1", "api_key_env": "REF_TEST_KEY"}}
-    monkeypatch.setenv("REF_TEST_KEY", "test-secret")
-    policy = review.policy_hash(cfg)
+def test_version_tokens_and_invariants_preserved(tmp_path):
+    assert review.REVIEW_VERSION == "onionflash-review-26"
+    assert review.OUTPUT_TOKENS == 2800
+    assert review.CONCISE_RETRY_OUTPUT_TOKENS == 3200
+    assert review_gate.MAX_REVIEW_REQUESTS == 8
+    assert review_gate.MAX_SPECIALIST_REVIEW_REQUESTS == 21
 
-    with Store(tmp_path / "editorial_refresh.sqlite3") as store:
-        # 1. Deictic relative time on initial refresh synthesize triggers 1-shot repair before verification.
-        c_time = _seed_refreshable(store, slug="deictic-time")
-        ref_time = refresh.StoryRefresher(cfg)
-        ref_time.client = FakeLLM(
-            {
-                "title": "Arti connection stall update",
-                "summary": "Maintainers investigated the connection stall yesterday across milestones.",
-                "why_it_matters": "",
-            },
-            {
-                "title": "Arti connection stall update",
-                "summary": "Maintainers investigated the connection stall on November 9, 2026 across milestones.",
-                "why_it_matters": "",
-            },
+    cfg = make_config(tmp_path)
+    cfg["llm"]["max_output_tokens"] = 1600
+    assert review._llm(cfg)["max_output_tokens"] == 2800
+
+    cfg_high = make_config(tmp_path)
+    cfg_high["llm"]["max_output_tokens"] = 4096
+    assert review._llm(cfg_high)["max_output_tokens"] == 4096
+
+
+@pytest.mark.parametrize(
+    ("case_id", "expected_reason"),
+    [
+        ("bastet-removed-as-done", "completed_action"),
+        ("merged-is-not-release", "release_state"),
+        ("badexit-as-hacked", "compromise_headline"),
+        ("invented-count", "invented_count"),
+        ("tor-rejects-all-flag-browser-delivery", "ungrounded_delivery"),
+    ],
+)
+def test_final_holds_catches_deterministic_overclaim_and_state_flaws(case_id, expected_reason):
+    ec, witem = CASES[case_id]
+    prepared = {
+        "mode": ec.get("scope", "story"),
+        "payload": witem,
+        "packet": ec["packet"],
+        "coverage": ec.get("coverage"),
+    }
+    holds = review.final_holds(ec["candidate"], prepared, ec["packet"])
+    assert expected_reason in holds
+
+    # Verify BadExit unhedged compromise headline holds even with confidence="reported".
+    if case_id == "badexit-as-hacked":
+        reported_cand = {**ec["candidate"], "confidence": "reported"}
+        assert "compromise_headline" in review.final_holds(reported_cand, prepared, ec["packet"])
+
+
+def test_final_holds_allows_supported_client_scope_without_false_positive():
+    ec, witem = CASES["tor-rejects-all-flag-affected-clients"]
+    prepared = {
+        "mode": ec.get("scope", "story"),
+        "payload": witem,
+        "packet": ec["packet"],
+        "coverage": ec.get("coverage"),
+    }
+    assert review.final_holds(ec["candidate"], prepared, ec["packet"]) == []
+
+    # Also ensure negated compromise statements do not false-positive in BadExit checks.
+    ec_bad, w_bad = CASES["badexit-as-hacked"]
+    prep_bad = {"mode": "story", "payload": w_bad, "packet": ec_bad["packet"]}
+    negated = {
+        **ec_bad["candidate"],
+        "title": "Relays flagged BadExit after DNS anomaly",
+        "summary": "The relays were not hacked; authorities assigned BadExit flags due to DNS resolution errors.",
+        "confidence": "reported",
+    }
+    assert "compromise_headline" not in review.final_holds(negated, prep_bad, ec_bad["packet"])
+
+
+def test_invented_count_ignores_years_and_handles_comma_formatting():
+    ec, witem = CASES["invented-count"]
+    dated_pkt = copy.deepcopy(ec["packet"])
+    dated_pkt["sources"][0]["passages"][1]["text"] = "In 2026, two relays were affected."
+    prepared_dated = {"mode": "story", "payload": witem, "packet": dated_pkt}
+    holds = review.final_holds(ec["candidate"], prepared_dated, dated_pkt)
+    assert "invented_count" in holds
+
+    comma_pkt = copy.deepcopy(ec["packet"])
+    comma_pkt["sources"][0]["passages"][1]["text"] = "Measurements covered 1,000 relays experiencing timeouts."
+    cand_plain_num = {
+        **ec["candidate"],
+        "title": "1000 relays suffer connection timeouts",
+        "summary": "The measurements covered 1000 relays experiencing timeouts.",
+    }
+    prepared_comma = {"mode": "story", "payload": witem, "packet": comma_pkt}
+    assert "invented_count" not in review.final_holds(cand_plain_num, prepared_comma, comma_pkt)
+
+    prop_ec, prop_w = CASES["tordev-numbered-proposal-news"]
+    prop_prep = {"mode": "story", "payload": prop_w, "packet": prop_ec["packet"]}
+    assert "invented_count" not in review.final_holds(prop_ec["candidate"], prop_prep, prop_ec["packet"])
+
+    mismatched_noun_pkt = copy.deepcopy(ec["packet"])
+    mismatched_noun_pkt["sources"][0]["passages"][1]["text"] = "1,000 users reported connection issues."
+    prepared_mismatched = {"mode": "story", "payload": witem, "packet": mismatched_noun_pkt}
+    assert "invented_count" in review.final_holds(ec["candidate"], prepared_mismatched, mismatched_noun_pkt)
+    assert "invented_count" in review.final_holds(cand_plain_num, prepared_mismatched, mismatched_noun_pkt)
+
+    id_prefixed_pkt = copy.deepcopy(ec["packet"])
+    id_prefixed_pkt["sources"][0]["passages"][1]["text"] = "Issue 2026 affects relays."
+    prepared_id = {"mode": "story", "payload": witem, "packet": id_prefixed_pkt}
+    assert "invented_count" in review.final_holds(ec["candidate"], prepared_id, id_prefixed_pkt)
+
+    # Multiplier hierarchy: lower proof cannot ground higher scale claim, equal/lower claims pass.
+    inflated_cand = {
+        **ec["candidate"],
+        "title": "Hundreds of thousands of relays affected",
+        "summary": "Hundreds of thousands of relays suffered connection timeouts.",
+    }
+    thousands_pkt = copy.deepcopy(ec["packet"])
+    thousands_pkt["sources"][0]["passages"][1]["text"] = "Thousands of relays experienced connection timeouts."
+    assert "invented_count" in review.final_holds(
+        inflated_cand, {"mode": "story", "payload": witem, "packet": thousands_pkt}, thousands_pkt
+    )
+    assert "invented_count" in review.final_holds(
+        inflated_cand, prepared_comma, comma_pkt
+    )
+    assert "invented_count" not in review.final_holds(
+        ec["candidate"], {"mode": "story", "payload": witem, "packet": thousands_pkt}, thousands_pkt
+    )
+    hundred_thousands_pkt = copy.deepcopy(ec["packet"])
+    hundred_thousands_pkt["sources"][0]["passages"][1]["text"] = "Hundreds of thousands of relays were affected."
+    assert "invented_count" not in review.final_holds(
+        ec["candidate"],
+        {"mode": "story", "payload": witem, "packet": hundred_thousands_pkt},
+        hundred_thousands_pkt,
+    )
+
+    # Sentence-ending period must not be treated as an ID prefix on proof or candidate side.
+    sentence_proof_pkt = copy.deepcopy(ec["packet"])
+    sentence_proof_pkt["sources"][0]["passages"][1]["text"] = "Measurements completed. 1,000 relays experienced timeouts."
+    assert "invented_count" not in review.final_holds(
+        cand_plain_num,
+        {"mode": "story", "payload": witem, "packet": sentence_proof_pkt},
+        sentence_proof_pkt,
+    )
+    sentence_cand = {
+        **ec["candidate"],
+        "title": "Done. 1,000 relays affected",
+        "summary": "Done. 1,000 relays experienced timeouts.",
+    }
+    assert "invented_count" in review.final_holds(
+        sentence_cand,
+        {"mode": "story", "payload": witem, "packet": ec["packet"]},
+        ec["packet"],
+    )
+
+
+def test_compromise_headline_allows_negated_lead():
+    ec_bad, w_bad = CASES["badexit-as-hacked"]
+    prep_bad = {"mode": "story", "payload": w_bad, "packet": ec_bad["packet"]}
+    negated_lead = {
+        **ec_bad["candidate"],
+        "title": "BadExit does not establish compromise",
+        "summary": "Authorities assigned BadExit flags due to DNS resolution errors rather than compromise.",
+        "confidence": "reported",
+    }
+    assert "compromise_headline" not in review.final_holds(negated_lead, prep_bad, ec_bad["packet"])
+
+    mixed_clause = {
+        **ec_bad["candidate"],
+        "title": "No downtime, but relays were compromised",
+        "summary": "BadExit flags followed a confirmed compromise report.",
+        "confidence": "reported",
+    }
+    assert "compromise_headline" in review.final_holds(mixed_clause, prep_bad, ec_bad["packet"])
+
+
+def _item(**kw):
+    base = item(
+        url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/9901",
+        kind="gitlab_issue",
+        upstream_state="closed",
+        product="arti",
+        title="Relay channel timeout bug",
+        content="Relay channels stall under load.",
+        labels=[],
+    )
+    base.update(kw)
+    return base
+
+
+def test_reconcile_story_states_private_fixes_and_merged_without_mr(tmp_path):
+    """Reconcile private-fix closures to fixed and merged-without-MR stories citing fixed/patched/resolved-in to fixed."""
+    with Store(tmp_path / "reconcile_story.sqlite3") as store:
+        # 1) Closed security issues with private fix phrases -> fixed (not resolved)
+        s_closed_as_fixed = seed_story(
+            store,
+            _item(
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/9801",
+                upstream_state="closed",
+                title="Security descriptor bug",
+                content="Issue closed as fixed after embargo.",
+            ),
+            analysis(title="Security descriptor bug", summary="Bug reported.", state="developing", evidence=["closed as fixed"]),
+            key="caf",
         )
-        out_time = refresh.refresh_story(store, c_time, ref_time, ApprovingReviewer(), LATER, policy_hash=policy)
-        assert out_time["status"] == "refreshed"
-        assert len(ref_time.client.bodies) == 2
-
-        # 2. Round 1 `revise` with missing/empty repair invokes 1-shot repair -> Round 2 approves.
-        c_empty_rev = _seed_refreshable(store, slug="empty-revise")
-        ref_empty_rev = refresh.StoryRefresher(cfg)
-        ref_empty_rev.client = FakeLLM(
-            {
-                "title": "Arti empty-revise connection stall",
-                "summary": "Initial refreshed summary needing tightening.",
-                "why_it_matters": "",
-            },
-            {
-                "title": "Arti empty-revise connection stall",
-                "summary": "Repaired refreshed summary grounded in verified milestones.",
-                "why_it_matters": "",
-            },
+        s_closed_span = seed_story(
+            store,
+            _item(
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/9802",
+                upstream_state="closed",
+                title="Private patch issue",
+                content="Closing this security issue as fixed following release.",
+            ),
+            analysis(title="Private patch issue", summary="Bug reported.", state="developing", evidence=["Closing this security issue as fixed"]),
+            key="csaf",
+        )
+        s_priv_mr = seed_story(
+            store,
+            _item(
+                url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/9803",
+                upstream_state="closed",
+                title="Private fix MR issue",
+                content="Addressed via private fix MR and merged in private repository.",
+            ),
+            analysis(title="Private fix MR issue", summary="Bug reported.", state="developing", evidence=["private fix MR"]),
+            key="pfmr",
+        )
+        s_fixed_in_priv = seed_story(
+            store,
+            _item(
+                url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/9804",
+                upstream_state="closed",
+                title="Fixed in private issue",
+                content="Vulnerability was fixed in private prior to disclosure.",
+            ),
+            analysis(title="Fixed in private issue", summary="Bug reported.", state="developing", evidence=["fixed in private"]),
+            key="fip",
+        )
+        # Negated private-fix statement stays resolved
+        s_neg_priv = seed_story(
+            store,
+            _item(
+                url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/9805",
+                upstream_state="closed",
+                title="Not closed as fixed",
+                content="The ticket was not closed as fixed and no patch was merged in private.",
+            ),
+            analysis(title="Not closed as fixed", summary="Ticket closed.", state="developing", evidence=["not closed as fixed"]),
+            key="neg-priv",
+        )
+        # 2) Story with state == "merged" and NO gitlab_mr sources/refs citing fixed in / patched in / resolved in / fix reported in -> fixed
+        s_merged_no_mr = seed_story(
+            store,
+            _item(
+                kind="feed",
+                authority="official",
+                url="https://tails.net/security/advisory-1/",
+                title="Tails security advisory",
+                content="Vulnerability fixed in Tails 7.18.",
+            ),
+            analysis(title="Tails security advisory", summary="Fixed in Tails 7.18.", state="merged", evidence=["fixed in Tails 7.18"]),
+            key="m-nomr",
+        )
+        s_merged_patched = seed_story(
+            store,
+            _item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/9806",
+                title="Fix reported in 0.4.9.18",
+                content="Fix reported in Tor 0.4.9.18; issue patched in upstream branch.",
+            ),
+            analysis(title="Fix reported in 0.4.9.18", summary="Patched in Tor 0.4.9.18.", state="merged", evidence=["Fix reported in Tor 0.4.9.18"]),
+            key="m-patch",
+        )
+        # 3) Story with state == "merged" WITH gitlab_mr source or !<digits> ref stays merged
+        s_merged_with_mr = seed_story(
+            store,
+            _item(
+                kind="gitlab_mr",
+                upstream_state="merged",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/merge_requests/9807",
+                title="Fix relay bug",
+                content="Fixed in main branch.",
+            ),
+            analysis(title="Fix relay bug", summary="Fixed in main branch.", state="merged", evidence=["Fixed in main branch."]),
+            key="m-mr",
+        )
+        s_merged_with_bang_ref = seed_story(
+            store,
+            _item(
+                kind="gitlab_issue",
+                upstream_state="closed",
+                url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/9808",
+                title="Issue fixed by MR",
+                content="Fixed in !9807 and resolved in 0.4.9.18.",
+            ),
+            analysis(title="Issue fixed by MR", summary="Fixed in !9807.", state="merged", evidence=["Fixed in !9807"]),
+            key="m-bang",
         )
 
-        class _EmptyReviseThenApprove:
-            calls = 0
-
-            def review(self, cand_pub, _pkt, **_kw):
-                self.calls += 1
-                if self.calls == 1:
-                    return {
-                        "criteria": {
-                            **{c: {"reason": "Supported.", "source_refs": ["S1:P1"], "outcome": "pass"} for c in review.CRITERIA},
-                            "source_support": {"reason": "Tighten wording.", "source_refs": ["S1:P1"], "outcome": "fail"},
-                        },
-                        "verdict": "revise",
-                        "same_story": None,
-                        "repair": None,
-                    }
-                return verdict("approve")
-
-        rev_empty = _EmptyReviseThenApprove()
-        out_empty = refresh.refresh_story(store, c_empty_rev, ref_empty_rev, rev_empty, LATER, policy_hash=policy)
-        assert out_empty["status"] == "refreshed"
-        assert rev_empty.calls == 2
-        assert len(ref_empty_rev.client.bodies) == 2
-
-        # 3. Round 1 `revise` whose inline repair fails `_check_prose_invariants` (>110 chars) falls back to 1-shot repair.
-        c_bad_inline = _seed_refreshable(store, slug="bad-inline-revise")
-        ref_bad_inline = refresh.StoryRefresher(cfg)
-        ref_bad_inline.client = FakeLLM(
-            {
-                "title": "Arti bad-inline-revise stall",
-                "summary": "Initial refreshed summary.",
-                "why_it_matters": "",
-            },
-            {
-                "title": "Arti bad-inline-revise stall updated",
-                "summary": "Repaired summary after inline revise exceeded limits.",
-                "why_it_matters": "",
-            },
+        # Incomplete private-fix review statement stays resolved (not marked fixed).
+        s_priv_review = seed_story(
+            store,
+            _item(
+                url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/9809",
+                upstream_state="closed",
+                title="Private fix MR under review",
+                content="The private fix MR is still under review.",
+            ),
+            analysis(title="Private fix MR under review", summary="Ticket closed.", state="developing", evidence=["private fix MR under review"]),
+            key="priv-review",
         )
 
-        class _BadInlineThenApprove:
-            calls = 0
+        res = reconcile_story_states(store.db, LATER)
+        assert res["updated"] == 8
+        by_id = {s["id"]: s["state"] for s in store.stories()}
+        assert by_id[s_closed_as_fixed["id"]] == "fixed"
+        assert by_id[s_closed_span["id"]] == "fixed"
+        assert by_id[s_priv_mr["id"]] == "fixed"
+        assert by_id[s_fixed_in_priv["id"]] == "fixed"
+        assert by_id[s_neg_priv["id"]] == "resolved"
+        assert by_id[s_priv_review["id"]] == "resolved"
+        assert by_id[s_merged_no_mr["id"]] == "fixed"
+        assert by_id[s_merged_patched["id"]] == "fixed"
+        assert by_id[s_merged_with_mr["id"]] == "merged"
+        assert by_id[s_merged_with_bang_ref["id"]] == "merged"
 
-            def review(self, cand_pub, _pkt, **_kw):
-                self.calls += 1
-                if self.calls == 1:
-                    return verdict(
-                        "revise",
-                        criterion="source_support",
-                        reason="Fix headline.",
-                        repair={"title": "R" * 111},
-                    )
-                return verdict("approve")
 
-        rev_bad_inline = _BadInlineThenApprove()
-        out_bad_inline = refresh.refresh_story(store, c_bad_inline, ref_bad_inline, rev_bad_inline, LATER, policy_hash=policy)
-        assert out_bad_inline["status"] == "refreshed"
-        assert rev_bad_inline.calls == 2
-        assert len(ref_bad_inline.client.bodies) == 2
+def test_decisions_codes_covers_all_final_check_holds(tmp_path):
+    """Every `final_holds` reason is in `review_gate.HOLDS` & `decisions.CODES`, and `store.hold` accepts all codes."""
+    final_check_reasons = {
+        "completed_action", "compromise_headline", "confirmed_source", "merge_state",
+        "shouting_caps", "malformed_version", "untrusted_operator_claim", "trove_category",
+        "release_state", "unsubstantiated_developer_role", "invented_count", "ungrounded_delivery",
+    }
+    assert final_check_reasons <= set(review_gate.HOLDS)
+    assert {f"held.final_check.{reason}" for reason in final_check_reasons} <= decisions.CODES
 
-        # 4. Round 1 `hold` with mixed `source_support` + `new_information` invokes 1-shot repair -> Round 2 approves.
-        c_mixed = _seed_refreshable(store, slug="mixed-hold")
-        ref_mixed = refresh.StoryRefresher(cfg)
-        ref_mixed.client = FakeLLM(
-            {
-                "title": "Arti mixed-hold connection stall",
-                "summary": "Initial summary with minor factual gap.",
-                "why_it_matters": "",
-            },
-            {
-                "title": "Arti mixed-hold connection stall",
-                "summary": "Repaired summary covering all verified milestones accurately.",
-                "why_it_matters": "",
-            },
-        )
+    with Store(tmp_path / "hold_codes.sqlite3") as store:
+        for idx, reason in enumerate(("release_state", "unsubstantiated_developer_role", "invented_count", "ungrounded_delivery")):
+            src = item(url=f"https://example.org/hold-{idx}", title=f"Hold {idx}", content="Report body text for hold.")
+            store.ingest(src, DATE)
+            row = pending(store, src, at=DATE, ready=DATE)
+            code = f"held.final_check.{reason}"
+            assert code in decisions.CODES
+            decisions.record(store.db, row["id"], code, DATE, detail={"hold_code": reason, "title": src["title"]})
 
-        class _MixedHoldThenApprove:
-            calls = 0
 
-            def review(self, cand_pub, _pkt, **_kw):
-                self.calls += 1
-                if self.calls == 1:
-                    return {
-                        "criteria": {
-                            **{c: {"reason": "Supported.", "source_refs": ["S1:P1"], "outcome": "pass"} for c in review.CRITERIA},
-                            "source_support": {"reason": "Drop unsupported clause.", "source_refs": ["S1:P1"], "outcome": "fail"},
-                            "new_information": {"reason": "Include milestone 3 update.", "source_refs": ["S1:P1"], "outcome": "fail"},
-                        },
-                        "verdict": "hold",
-                        "same_story": None,
-                        "repair": None,
-                    }
-                return verdict("approve")
+def test_is_redundant_impact_stemmed_and_hyphenated_variants():
+    """Detect semantic redundancy across morphological suffixes and hyphenated/spaced variants."""
+    summary = "Directory-authority keys were rotated after WebRTC ICE restarting bugs affected relays."
+    impact = "Directory authority keys are rotated because WebRTC ICE restarts affect relays."
+    assert is_redundant_impact(summary, impact) is True
 
-        rev_mixed = _MixedHoldThenApprove()
-        out_mixed = refresh.refresh_story(store, c_mixed, ref_mixed, rev_mixed, LATER, policy_hash=policy)
-        assert out_mixed["status"] == "refreshed"
-        assert rev_mixed.calls == 2
-        assert len(ref_mixed.client.bodies) == 2
 
-        # 5. Round 1 `hold` with empty failed criteria fails closed without invoking repair.
-        c_no_criteria = _seed_refreshable(store, slug="no-failed-criteria")
-        ref_no_criteria = refresh.StoryRefresher(cfg)
-        ref_no_criteria.client = FakeLLM(
-            {
-                "title": "Arti no-failed-criteria stall",
-                "summary": "Initial summary.",
-                "why_it_matters": "",
-            },
-        )
+def test_closed_issue_release_fix_label_limits_and_final_holds():
+    """Permit `released` on closed GitLab issues only with an explicit un-negated release fix statement."""
+    live_case = CASES["live-circuit-marking-corrected"][0]
+    prep_live = {"packet": live_case["packet"], "coverage": live_case.get("coverage"), "mode": live_case.get("scope", "story")}
+    assert has_closed_issue_release_fix(live_case["packet"]["sources"][0]) is True
+    assert "released" in label_limits(live_case["packet"]["sources"])["state"]
+    assert final_holds(live_case["candidate"], prep_live, live_case["packet"]) == []
 
-        class _EmptyCriteriaHold:
-            calls = 0
-
-            def review(self, cand_pub, _pkt, **_kw):
-                self.calls += 1
-                return {
-                    "criteria": {
-                        c: {"reason": "Supported.", "source_refs": ["S1:P1"], "outcome": "pass"}
-                        for c in review.CRITERIA
-                    },
-                    "verdict": "hold",
-                    "same_story": None,
-                    "repair": None,
-                }
-
-        rev_fb = _EmptyCriteriaHold()
-        out_fb = refresh.refresh_story(store, c_no_criteria, ref_no_criteria, rev_fb, LATER, policy_hash=policy)
-        assert out_fb == {"story_id": c_no_criteria["story_id"], "status": "held", "reason": "review_hold"}
-        assert rev_fb.calls == 1
-        assert len(ref_no_criteria.client.bodies) == 1
-
-        # 6. Long generic TROVE headline in refresh triggers 1-shot repair before verification.
-        c_trove = _seed_refreshable(store, slug="trove-long", title="Arti TROVE-2026-046: Malformed descriptor panic")
-        ref_trove = refresh.StoryRefresher(cfg)
-        ref_trove.client = FakeLLM(
-            {
-                "title": "Arti TROVE: " + "x" * 95,
-                "summary": "Consolidated updates cover TROVE-2026-046 resolution.",
-                "why_it_matters": "",
-            },
-            {
-                "title": "Arti TROVE-2026-046: Malformed descriptor panic triaged",
-                "summary": "Consolidated updates cover TROVE-2026-046 triage.",
-                "why_it_matters": "",
-            },
-        )
-        out_trove = refresh.refresh_story(store, c_trove, ref_trove, ApprovingReviewer(), LATER, policy_hash=policy)
-        assert out_trove["status"] == "refreshed"
-        assert len(ref_trove.client.bodies) == 2
+    for cid in ("closed-as-shipped", "merged-is-not-release"):
+        ec = CASES[cid][0]
+        prep = {"packet": ec["packet"], "coverage": ec.get("coverage"), "mode": ec.get("scope", "story")}
+        assert "release_state" in final_holds(ec["candidate"], prep, ec["packet"])
+    badge = CASES["live-circuit-timeout-badge-released"][0]
+    prep_badge = {"packet": badge["packet"], "coverage": badge.get("coverage"), "mode": badge.get("scope", "story")}
+    assert final_holds(badge["candidate"], prep_badge, badge["packet"]) != []

@@ -26,7 +26,14 @@ from .schema import (
     STORY_ID_RE,
     UPDATE_CHARS,
 )
-from .util import format_utc as _iso, infer_story_products, parse_utc as _date, safe_canonical_url
+from .util import (
+    format_utc as _iso,
+    has_unnegated_match,
+    infer_story_products,
+    parse_utc as _date,
+    safe_canonical_url,
+    strip_at_handles as _strip_at_handles,
+)
 
 ASSET_FILES = {"style.css": "text/css; charset=utf-8", "mark.svg": "image/svg+xml"}
 ATOM_NS = "http://www.w3.org/2005/Atom"
@@ -106,10 +113,6 @@ def _sources(values: list, limit: int) -> list[dict]:
     return list(sources.values())
 
 
-_PROTECTED_PROSE_SPAN_RE = re.compile(r"(`[^`]+`|https?://\S+)")
-_AT_HANDLE_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-/])@((?=[A-Za-z0-9_.-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)"
-)
 _GENERIC_LIFECYCLE_RE = re.compile(
     r"^\s*(?:"
     r"(?:maintainers?\s+(?P<m_kind>closed|reopened|merged)\s+(?:the\s+)?(?:issue|ticket|bug|report|merge\s+request|mr)\b)"
@@ -159,25 +162,12 @@ _CONTRACTION_NEG_RE = re.compile(r"\b[a-z]+n['’]t\b", re.IGNORECASE)
 
 
 def _has_affirmative_match(pattern: re.Pattern[str], text: str) -> bool:
-    for match in pattern.finditer(text):
-        if _NON_ASSERTED_TOKEN_RE.search(match.group(0)):
-            continue
-        start = match.start()
-        clause_start = max((text.rfind(sep, 0, start) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
-        window = text[max(clause_start, start - 50) : start]
-        if not _NON_ASSERTED_LIFECYCLE_RE.search(window):
-            return True
-    return False
-
-
-def _strip_at_handles(text: object) -> str:
-    """Strip bare `@` before usernames outside backticks, URLs, and email addresses."""
-    if not isinstance(text, str) or not text:
-        return ""
-    parts = _PROTECTED_PROSE_SPAN_RE.split(text)
-    return "".join(
-        part if idx % 2 == 1 else _AT_HANDLE_RE.sub(r"\1", part)
-        for idx, part in enumerate(parts)
+    return has_unnegated_match(
+        text,
+        pattern,
+        neg_prefix_re=_NON_ASSERTED_LIFECYCLE_RE,
+        window_chars=50,
+        match_disqualifier_re=_NON_ASSERTED_TOKEN_RE,
     )
 
 

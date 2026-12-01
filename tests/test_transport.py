@@ -1126,8 +1126,8 @@ def test_streaming_json_fallback_midstream_timeout_and_identity_parity(completio
     row = {"content_hash": "a" * 64}
     cfg_on = copy.deepcopy(DEFAULTS)
     cfg_on["llm"]["writer_reasoning"] = True
-    assert analyze.cache_key(row, DEFAULTS["llm"]) == "97700d0fc57196a686de40b03ba7a095cb9e9aa71d05a30d77d60d010f093ee8"
-    assert analyze.cache_key(row, cfg_on["llm"]) == "561e7a52061b84072583b54895afebcc6bb6d4337d66e43c232a529a051429cd"
+    assert analyze.cache_key(row, DEFAULTS["llm"]) == "365983481c7b613c15b5577865c8034c8d86b82bcb3992d8e9134542adcd4ded"
+    assert analyze.cache_key(row, cfg_on["llm"]) == "cbd8692b4b26ea36951a9056ad01ab9127706933575535a10f27c694c0ac9eee"
 
     json_client, _ = completion_client(lambda _req: _httpx_completion({"mode": "json"}))
     _, req1, _ = _ledger()

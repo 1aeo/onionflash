@@ -9,12 +9,12 @@ import httpx
 import pytest
 
 from helpers import (
-    DAMAGE, DATE, LATER, TOR_WORK_ITEM_URL as URL, ApprovingReviewer, FakeClient, FakeLLM, Reviewer,
+    DAMAGE, DATE, LATER, TOR_WORK_ITEM_URL, TOR_WORK_ITEM_URL as URL, ApprovingReviewer, FakeClient, FakeLLM, Reviewer,
     Writer, _ClientBase, analysis, completion, damage_item, enrich_with_client,
-    gitlab_source as issue_source, gql_note, gql_notes_response, item, make_config, make_note,
+    gitlab_source as issue_source, gitlab_source, gql_note, gql_notes_response, item, make_config, make_note,
     patch_cli_pipeline, public_dns, raise_once, run_gate, seed_story, source, update_analysis, verdict,
 )
-from onionflash import candidate, cli, comments, source_packet
+from onionflash import candidate, cli, comments, decisions, source_packet
 from onionflash.analyze import Analyzer
 from onionflash.comments import (
     INPUT_CHARS, NOTE_WINDOW, CommentError, _compose, _identity, _source_key, analysis_context,
@@ -1853,3 +1853,154 @@ def test_pinned_note_urls_recover_windowed_comments_and_pin_within_budget(tmp_pa
         assert pkt_multi["missing_sources"] == []
         all_urls = {p.get("url") for src in pkt_multi["sources"] for p in src["passages"]}
         assert {old_note["url"], second_note["url"]} <= all_urls
+
+
+def _item(**kw):
+    url = kw.get("url", URL)
+    return item(**{"id": digest(url), "labels": [], **kw})
+
+
+def test_excludes_dead_non_story_items_from_comment_polling(tmp_path):
+    """Stop polling standalone skipped/ignored/rejected items while keeping pending, story-linked, and story-cited items active."""
+    src = gitlab_source()
+    cfg = make_config(tmp_path, sources=[src], comments={"enabled": True})
+    with Store(cfg["storage"]["database"]) as store:
+        u_ignored = f"{TOR_WORK_ITEM_URL}01"
+        u_rejected = f"{TOR_WORK_ITEM_URL}02"
+        u_pending = f"{TOR_WORK_ITEM_URL}03"
+        u_cited = f"{TOR_WORK_ITEM_URL}04"
+        u_story = f"{TOR_WORK_ITEM_URL}05"
+
+        it_ignored = _item(source_id=src["id"], url=u_ignored, title="Skipped standalone", content="Minor issue.", published_at=DATE, updated_at=DATE)
+        it_rejected = _item(source_id=src["id"], url=u_rejected, title="Rejected standalone", content="Failed issue.", published_at=DATE, updated_at=DATE)
+        it_pending = _item(source_id=src["id"], url=u_pending, title="Pending issue", content="Active issue.", published_at=DATE, updated_at=DATE)
+        it_cited = _item(source_id=src["id"], url=u_cited, title="Cited ignored issue", content="Cited in story.", published_at=DATE, updated_at=DATE)
+        it_story = _item(source_id=src["id"], url=u_story, title="Linked story issue", content="Story issue.", published_at=DATE, updated_at=DATE)
+
+        for entry in (it_ignored, it_rejected, it_pending, it_cited):
+            store.ingest(entry, DATE)
+        seed_story(
+            store,
+            it_story,
+            analysis(title="Linked story", summary="Story summary.", evidence=["Story issue."]),
+            key="linked-story",
+            at=DATE,
+        )
+        # Cite u_cited inside the story payload even though its items.story_id remains NULL.
+        story_row = store.stories()[0]
+        story_row["sources"].append({"id": it_cited["id"], "url": u_cited, "title": it_cited["title"], "published_at": DATE})
+        with store.db:
+            store.db.execute("UPDATE stories SET payload=? WHERE id=?", (json.dumps(story_row), story_row["id"]))
+            store.db.execute("UPDATE items SET status='ignored' WHERE id IN (?,?)", (it_ignored["id"], it_cited["id"]))
+            store.db.execute("UPDATE items SET status='rejected' WHERE id=?", (it_rejected["id"],))
+            decisions.record(store.db, it_ignored["id"], "skipped.review.news_value", DATE)
+            decisions.record(store.db, it_rejected["id"], "failed.writer.invalid_output", DATE)
+            decisions.record(store.db, it_cited["id"], "skipped.review.new_information", DATE)
+            # Pre-seed stale/failed comment_cache entries for ignored & rejected standalone items.
+            key = comments._source_key(src)
+            store.db.execute("INSERT INTO comment_cache VALUES(?,?,?,?,1,'err')", (it_rejected["id"], key, DATE, DATE))
+            store.db.execute("INSERT INTO comment_cache VALUES(?,?,?,?,0,NULL)", (it_ignored["id"], key, DATE, DATE))
+
+        later = after(3600, DATE)
+        # merge_cached_comments refuses to schedule fresh check for standalone ignored/rejected, but still schedules for cited.
+        comments.merge_cached_comments(store, {**it_ignored, "updated_at": later}, src, later)
+        comments.merge_cached_comments(store, {**it_rejected, "updated_at": later}, src, later)
+        comments.merge_cached_comments(store, {**it_cited, "updated_at": later}, src, later)
+
+        seen_iids: list[str] = []
+
+        class _TrackingClient(_ClientBase):
+            def request(self, _method, _endpoint, **kwargs):
+                iid = kwargs["json_body"]["variables"]["iid"]
+                seen_iids.append(iid)
+                data = gql_notes_response([], iid=iid, as_dict=True)
+                return Response(200, json.dumps(data).encode(), {}, "https://gitlab.torproject.org/api/graphql")
+
+        enrich_with_client(cfg, store, _TrackingClient(), later)
+        assert "4147301" not in seen_iids
+        assert "4147302" not in seen_iids
+        assert "4147303" in seen_iids
+        assert "4147304" in seen_iids
+        assert "4147305" in seen_iids
+
+        # Once the 7-day cooldown elapses, an updated_at bump re-schedules and polls the requested item.
+        seen_iids.clear()
+        day8 = after(8 * 86400, DATE)
+        comments.merge_cached_comments(store, {**it_ignored, "updated_at": day8}, src, day8)
+        enrich_with_client(cfg, store, _TrackingClient(), day8)
+        assert "4147301" in seen_iids
+        assert "4147302" not in seen_iids
+
+        # Escalating an ignored housekeeping item immediately schedules a comment check in merge_cached_comments.
+        hk_poll = _item(
+            source_id=src["id"],
+            url=f"{TOR_WORK_ITEM_URL}06",
+            title="Arti December release checklist",
+            content="Checklist item.",
+            published_at=DATE,
+            updated_at=DATE,
+        )
+        store.ingest(hk_poll, DATE)
+        key = comments._source_key(src)
+        with store.db:
+            store.db.execute("UPDATE items SET status='ignored' WHERE id=?", (hk_poll["id"],))
+            decisions.record(store.db, hk_poll["id"], "skipped.gate.housekeeping", DATE)
+            store.db.execute("INSERT INTO comment_cache VALUES(?,?,?,?,0,NULL)", (hk_poll["id"], key, DATE, after(1800, DATE)))
+        comments.merge_cached_comments(store, {**hk_poll, "updated_at": later}, src, later)
+        row_before = store.db.execute("SELECT checked_at, next_fetch_at FROM comment_cache WHERE item_id=?", (hk_poll["id"],)).fetchone()
+        assert row_before["next_fetch_at"] > row_before["checked_at"]
+        comments.merge_cached_comments(
+            store,
+            {**hk_poll, "author": "nickm", "updated_at": after(60, later)},
+            src,
+            after(60, later),
+            tor_core_users=("nickm",),
+        )
+        row_after = store.db.execute("SELECT checked_at, next_fetch_at FROM comment_cache WHERE item_id=?", (hk_poll["id"],)).fetchone()
+        assert row_after["next_fetch_at"] <= row_after["checked_at"]
+
+
+def test_candidates_pagination_does_not_starve_cited_items(tmp_path):
+    """Page through suppressed standalone dead items so eligible story-cited items later in the queue still poll."""
+    src = gitlab_source()
+    cfg = make_config(tmp_path, sources=[src], comments={"enabled": True})
+    key = comments._source_key(src)
+    overflow = max(comments.MAX_ISSUES_PER_SOURCE * 4, 100) + 5
+    with Store(cfg["storage"]["database"]) as store:
+        u_story = f"{TOR_WORK_ITEM_URL}898"
+        u_cited = f"{TOR_WORK_ITEM_URL}899"
+        it_story = _item(source_id=src["id"], url=u_story, title="Base story", content="Story body.", published_at=DATE, updated_at=DATE)
+        it_cited = _item(source_id=src["id"], url=u_cited, title="Cited standalone", content="Cited body.", published_at=DATE, updated_at=DATE)
+        store.ingest(it_cited, DATE)
+        story_row = seed_story(
+            store,
+            it_story,
+            analysis(title="Base story", summary="Story body.", evidence=["Story body."]),
+            key="page-story",
+            at=DATE,
+        )
+        story_row["sources"].append({"id": it_cited["id"], "url": u_cited, "title": it_cited["title"], "published_at": DATE})
+        with store.db:
+            store.db.execute("UPDATE stories SET payload=? WHERE id=?", (json.dumps(story_row), story_row["id"]))
+            store.db.execute("UPDATE items SET status='ignored' WHERE id=?", (it_cited["id"],))
+            decisions.record(store.db, it_cited["id"], "skipped.review.new_information", DATE)
+            later_req = after(60, DATE)
+            store.db.execute("INSERT INTO comment_cache VALUES(?,?,?,?,0,NULL)", (it_cited["id"], key, later_req, later_req))
+
+        for idx in range(overflow):
+            hk = _item(
+                source_id=src["id"],
+                url=f"{TOR_WORK_ITEM_URL}{9000 + idx}",
+                title="Arti December release checklist",
+                content=f"Checklist step {idx}.",
+                published_at=DATE,
+                updated_at=DATE,
+            )
+            store.ingest(hk, DATE)
+            with store.db:
+                store.db.execute("UPDATE items SET status='ignored' WHERE id=?", (hk["id"],))
+                decisions.record(store.db, hk["id"], "skipped.gate.housekeeping", DATE)
+                store.db.execute("INSERT INTO comment_cache VALUES(?,?,?,?,0,NULL)", (hk["id"], key, DATE, DATE))
+
+        cands = comments._candidates(store, src, after(120, DATE), key)
+        assert any(c["id"] == it_cited["id"] for c in cands)

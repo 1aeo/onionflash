@@ -310,15 +310,22 @@ an older policy can justify a fresh budget; older verdict schemas remain readabl
 
 ## Final checks
 
-A verified approval publishes only if eight fixed checks also pass. They read the
-exact candidate, its source packet and the kind of source that wrote its text,
-make no model call, and run again when a saved approval is resumed. A failed
-check holds the item for the operator with its own [decision code](DECISIONS.md);
-skips are not checked.
+A verified approval publishes only if twelve fixed deterministic checks (implemented in
+`onionflash.deterministic.guards.final_holds` and orchestrated through
+`onionflash.pipeline`) also pass. They read the exact candidate, its source packet and
+the kind of source that wrote its text, make no model call, and run again when a saved
+approval is resumed. A failed check holds the item for the operator with its own
+[decision code](DECISIONS.md); skips are not checked.
 
 - Confirmed needs an official announcement that is not a tag, or a merged merge
   request.
 - A story told only by merge requests is marked merged.
+- A story claiming `released` without an official release announcement, release tag, or
+  explicit closed-issue shipped release fix is held (`release_state`).
+- Calling a named person a developer without committed C-Tor code proof in the packet is
+  held (`unsubstantiated_developer_role`).
+- Invented quantitative counts (`invented_count`) and ungrounded delivery-channel
+  claims (`ungrounded_delivery`) not present in packet sources are held.
 - A story written from a GitLab issue may say that something was removed, fixed,
   patched, resolved, deployed, disabled, revoked, rotated or shipped only where a
   source uses the same word without a negation or modal just before it, or a

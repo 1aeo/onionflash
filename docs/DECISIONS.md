@@ -93,6 +93,10 @@ or `app`. Codes are stable, so counts can be compared over time.
 | `held.final_check.malformed_version` | The story or update cites a nonexistent three-part C-Tor version number. |
 | `held.final_check.untrusted_operator_claim` | A new story reports an operational attack, compromise or vulnerability claim solely from an untrusted mailing-list post. |
 | `held.final_check.trove_category` | A verified `TROVE` advisory was approved for a new story without `category = "security"`. |
+| `held.final_check.release_state` | A story claims a `released` state or shipped release from unmerged/unreleased sources without confirmed release evidence. |
+| `held.final_check.unsubstantiated_developer_role` | The prose calls a named person a developer without committed C-Tor code evidence in the packet. |
+| `held.final_check.invented_count` | The story or update states a quantitative scale/count claim absent from every packet source. |
+| `held.final_check.ungrounded_delivery` | A delivery mechanism or shipping channel claim lacks explicit support in the cited packet sources. |
 | `failed.writer.invalid_output` | The writer's draft did not match its schema. |
 | `failed.writer.evidence_too_short` | A draft evidence quote was too short. |
 | `failed.writer.evidence_not_exact` | A draft evidence quote was not an exact excerpt of the source. |
