@@ -406,6 +406,16 @@ def test_stale_release_issue_skip_preserves_reopened_high_severity_and_cve(llm_c
     with_cve = {**base, "content": f"{base.get('content', '')}\nAssigned CVE-2026-4411."}
     assert review_gate.stale_release_issue_skip(store.db, with_cve) is None
 
+    # Negated fix statements such as "Not fixed in Tor 0.4.9.14" are never skipped.
+    negated_wontfix = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        title="Circuit issue in 0.4.9.14",
+        content="Not fixed in Tor 0.4.9.14; closing as won't fix.",
+        labels=[],
+    )
+    assert review_gate.stale_release_issue_skip(store.db, negated_wontfix) is None
+
 
 @pytest.mark.parametrize(
     "case_id",
@@ -751,6 +761,14 @@ def test_repeats_covered_update_preserves_negations_and_reopenings():
     hit = review_gate.repeats_covered_update(exact_neg_repeat, prior_bridge_neg)
     assert hit is not None and hit[0] == "skipped.gate.no_new_content"
 
+    three_stage_prior = {
+        **prior,
+        "title": "Bridge connection behavior",
+        "summary": "The bridge connection mechanism is not experiencing packet losses.",
+        "updates": [{"at": "2026-11-09T12:00:00Z", "text": "The bridge connection mechanism is experiencing packet losses."}],
+    }
+    assert review_gate.repeats_covered_update(exact_neg_repeat, three_stage_prior) is None
+
     new_title_update = item(
         url="https://example.org/x",
         title="Guard selection failures now affect 500 relays",
@@ -820,6 +838,59 @@ def test_multi_inconsistent_specialist_wave_preserves_concise_retry_request_numb
     # Slot 4 was consumed by specialist 0 concise retry -> sorted [2, 4] and trigger 4.
     assert rec["request_budget"]["inconsistent_requests"] == [2, 4]
     assert rec["request_budget"]["validation_reask"]["trigger"] == 4
+
+
+def test_single_inconsistent_specialist_wave_preserves_sibling_retry_request_number(llm_context):
+    cfg, store = llm_context
+    row = pending(store, item(url="https://example.org/single-wave-retry", title="Single wave retry"))
+    draft = Writer().analyze(json.loads(row["payload"]))
+    published = json.loads(row["payload"])["published_at"]
+    prepared = store.prepare_candidate(row, draft, published)
+    cand = prepared["candidate"]
+    cand_hash = review_gate.digest(cand)
+    policy = review.policy_hash(cfg)
+    ctx = review_gate._context(prepared, policy)
+    rec = {
+        **review_gate.initial_review_state(),
+        "reviews": [{"stage": "review", "candidate_hash": cand_hash, "request": 1, "result": approved_result(prepared["packet"]), **ctx}],
+        "specialists": len(review.SPECIALISTS),
+        "policy_hash": policy,
+    }
+    rec["request_budget"]["reserved"] = 4  # initial slot 1 + 3 parallel verify slots 2..4
+    requests = review_gate.ReviewRequests(rec, lambda: None, specialists=len(review.SPECIALISTS))
+
+    inc1 = review.InconsistentReview(failed_criteria=("actor_and_action",))
+    spec_outcomes = [
+        (None, AnalysisError("spec0 trunc", code="review.truncated")),
+        (None, AnalysisError("spec1 trunc", code="review.truncated")),
+        (approved_result(prepared["packet"]), None),
+    ]
+
+    class _MixedRetryRev:
+        def review(self, candidate, packet, *, coverage=None, verification=False, issue=None, update=False,
+                   validation_error=None, specialist=None, tiebreaker=False, on_request=None, concise_retry=False):
+            if on_request is not None:
+                on_request(1)
+            if hasattr(on_request, "response_received"):
+                on_request.response_received()
+            if concise_retry and specialist == "attribution_scope_advice":
+                raise inc1
+            return approved_result(packet, update=update, coverage=coverage)
+
+    action, _ = review_gate._resolve_specialist_wave(
+        spec_outcomes, [1, 1, 1], cand, prepared, rec, requests,
+        base_offset=1, cand_hash=cand_hash, ctx=ctx,
+        reviewer_factory=lambda: _MixedRetryRev(),
+    )
+    assert action == "approve"
+    rec["approval_key"] = review_gate._approval_key(cand, prepared, policy)
+    review_gate.validate_review_state(rec, "approved", cand, prepared)
+    by_spec = {s["specialist"]: s["request"] for s in rec["reviews"][-1]["specialists"]}
+    assert by_spec == {
+        "grounding_status": 5,
+        "attribution_scope_advice": 7,
+        "novelty_news": 3,
+    }
 
 
 def test_invented_count_ignores_years_and_handles_comma_formatting():

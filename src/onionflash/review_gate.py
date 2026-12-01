@@ -1777,6 +1777,10 @@ _STALE_RELEASE_FIXED_RE = re.compile(
     r")",
     re.I,
 )
+_STALE_RELEASE_FIXED_NEG_RE = re.compile(
+    r"\b(?:not|never|no|without|aren['’]?t|isn['’]?t|wasn['’]?t|weren['’]?t|didn['’]?t|doesn['’]?t|haven['’]?t|hasn['’]?t)\b",
+    re.I,
+)
 _STALE_RELEASE_REOPEN_RE = re.compile(
     r"\b(?:reopened|re-opened|regression\s+in|still\s+(?:affected|broken)\s+in|not\s+fixed\s+in\s+v?\d+\.\d+)\b",
     re.I,
@@ -1934,11 +1938,13 @@ def stale_release_issue_skip(db, item: dict, *, coverage: dict | None = None) ->
     if _STALE_RELEASE_REOPEN_RE.search(full_text):
         return None
     product = str(item.get("product") or "tor")
-    fixed_vers = {
-        parsed
-        for m in _STALE_RELEASE_FIXED_RE.finditer(full_text)
-        if (raw := m.group(1) or m.group(2)) and (parsed := _parse_point_version(raw, product)) is not None
-    }
+    fixed_vers: set[tuple[int, ...]] = set()
+    for m in _STALE_RELEASE_FIXED_RE.finditer(full_text):
+        clause_before = re.split(r"[.!?;:\n,]", full_text[max(0, m.start() - 24) : m.start()])[-1]
+        if _STALE_RELEASE_FIXED_NEG_RE.search(clause_before):
+            continue
+        if (raw := m.group(1) or m.group(2)) and (parsed := _parse_point_version(raw, product)) is not None:
+            fixed_vers.add(parsed)
     if not fixed_vers:
         return None
     all_vers = {
@@ -2056,7 +2062,7 @@ def repeats_covered_update(
     ]
     prior_pos_sent_toks = [
         set(_norm_update_tokens(s))
-        for s in re.split(r"(?<=[.!?])\s+|\n+", prior_text)
+        for s in re.split(r"(?<=[.!?])\s+|\n+", prior_latest_text)
         if s.strip()
         and not any(m.group(0).casefold() in _UPDATE_NEG_MARKERS for m in _UPDATE_POLARITY_RE.finditer(s))
     ]
@@ -2091,7 +2097,7 @@ def repeats_covered_update(
         norm_prior_title = " ".join(str(prior_story.get("title") or "").lower().split())
         prior_norm_sents = {
             " ".join(s.lower().split())
-            for s in re.split(r"(?<=[.!?])\s+|\n+", prior_text)
+            for s in re.split(r"(?<=[.!?])\s+|\n+", prior_latest_text)
             if s.strip()
         }
         scan_parts = [*all_parts, cand_upd]
@@ -2610,15 +2616,18 @@ def _specialist_meta(spec_results: list[dict], s_used_list: list[int], base_offs
 def _pending_specialist_wave_data(
     spec_results: list[dict], s_used_list: list[int], base_offset: int, trigger_req: int,
     failed_idx: int, cand_hash: str, ctx: dict,
+    *, spec_req_overrides: dict[int, int] | None = None,
 ) -> dict:
     running = base_offset
     completed: list[dict] = []
     upper = max(1, trigger_req - 1)
+    overrides = spec_req_overrides or {}
     for idx, (specialist, used, res) in enumerate(zip(review.SPECIALISTS, s_used_list, spec_results)):
         if idx == failed_idx:
             continue
         running += used
-        req_num = max(1, min(upper, running))
+        override = overrides.get(idx)
+        req_num = override if isinstance(override, int) and 1 <= override <= upper else max(1, min(upper, running))
         completed.append({"specialist": specialist, "request": req_num, "result": copy.deepcopy(res)})
     return {
         "trigger": trigger_req,
@@ -2987,6 +2996,7 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
         def _attach_pending_wave(trigger_req_num: int) -> None:
             record["pending_specialist_wave"] = _pending_specialist_wave_data(
                 spec_results, s_used_list, base_offset, trigger_req_num, failed_idx, cand_hash, ctx,
+                spec_req_overrides=spec_req_overrides,
             )
 
         step = _handle_inconsistent_review(
