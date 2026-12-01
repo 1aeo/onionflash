@@ -104,6 +104,7 @@ BOUNDS = {
     "max_items_per_source": (1, 10000),
     "max_items_per_run": (1, 1000),
     "max_concurrent_requests": (1, 16),
+    "lookback_days": (1, 90),
 }
 
 OPERATOR_SETTINGS = {
@@ -143,8 +144,13 @@ _SOURCE_DEFAULTS = {
 }
 _SOURCE_KEYS = {
     "id", "name", "url", "website_url", "alert_format", "publish",
-    "gitlab_project", "hackerone_team", "max_pages", "max_items", *_SOURCE_DEFAULTS,
+    "gitlab_project", "hackerone_team", "max_pages", "max_items", "lookback_days", *_SOURCE_DEFAULTS,
 }
+
+
+def source_target_table(source: dict) -> str:
+    """Return the SQLite table populated by `source` (`network_reports` or `items`)."""
+    return "network_reports" if isinstance(source, dict) and source.get("alert_format") == "consensus" else "items"
 
 
 def completion_budget_seconds(llm: dict) -> float:
@@ -511,5 +517,10 @@ def load_config(path: str | Path) -> dict:
             source.setdefault(key, config["collection"][global_key])
             if not _check_range(source[key], *BOUNDS[global_key]):
                 raise ValueError(f"Invalid source {key}")
+        if "lookback_days" in source:
+            if source["kind"] == "metrics_timeline":
+                raise ValueError("metrics_timeline sources do not support lookback_days")
+            if not _check_range(source["lookback_days"], *BOUNDS["lookback_days"]):
+                raise ValueError("Invalid source lookback_days")
     enabled_consensus_sources(sources, check_single=True)
     return config

@@ -62,7 +62,7 @@ def collect_timeline(
     """
     response = fetch_cached(client, url, state, request_url=request_url)
     if response.status == 304:
-        return cached_result(url, response, state)
+        return cached_result(url, response, state, upstream_entries=0, cutoff_filtered=0)
     try:
         api = urlsplit(request_url or url)
         match = re.fullmatch(r"(/api/v4/projects/[^/]+)/repository/files/([^/]+)", api.path)
@@ -81,7 +81,10 @@ def collect_timeline(
         repository = source["website_url"].rstrip("/")
         cutoff = after(-settings["lookback_days"] * 86400, started)
         identities = {}
+        upstream_entries = 0
+        cutoff_filtered = 0
         for line, row in _rows(text):
+            upstream_entries += 1
             start, end, places, protocols, description, references, unknown = row
             published = _date(start)
             updated = _date(end) if end not in {"", "ongoing"} else published
@@ -92,6 +95,8 @@ def collect_timeline(
             recent = start_recent or cutoff <= updated <= started
             if recent and updated < published:
                 raise ValueError("Invalid timeline event range")
+            if not recent:
+                cutoff_filtered += 1
             previous = identities.get(entry_id)
             if previous:
                 previous["ambiguous"] |= fingerprint != previous["fingerprint"]
@@ -128,4 +133,11 @@ def collect_timeline(
     items = [entry["item"] for entry in identities.values() if entry["item"] and not entry["ambiguous"]]
     if any(entry["ambiguous"] and entry["recent"] for entry in identities.values()):
         raise CollectionError("Ambiguous recent timeline identities skipped", items, catching_up=True)
-    return cached_result(url, response, state, items)
+    return cached_result(
+        url,
+        response,
+        state,
+        items,
+        upstream_entries=upstream_entries,
+        cutoff_filtered=cutoff_filtered,
+    )
