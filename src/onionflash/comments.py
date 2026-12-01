@@ -1090,33 +1090,75 @@ def _compose(
     return result
 
 
-def _url_matches_bases(url: object, bases: set[str]) -> bool:
-    clean = safe_canonical_url(url) or (url if isinstance(url, str) and url else "")
-    return bool(clean and any(clean == base or clean.startswith(base + "#") for base in bases))
+def _story_refs(story: dict) -> tuple[list[str], list[str]]:
+    """Return `(item_ids, normalized_urls)` cited by one saved story dictionary."""
+    ids: list[str] = []
+    urls: list[str] = []
+
+    def _collect_url(raw_url: object) -> None:
+        if not isinstance(raw_url, str) or not raw_url:
+            return
+        clean = (safe_canonical_url(raw_url) or raw_url).split("#", 1)[0]
+        if clean:
+            urls.append(clean)
+
+    for entry in story.get("sources") or ():
+        if not isinstance(entry, dict):
+            continue
+        for key in ("id", "source_item_id"):
+            val = entry.get(key)
+            if isinstance(val, str) and val:
+                ids.append(val)
+        _collect_url(entry.get("url"))
+    for upd in story.get("updates") or ():
+        if not isinstance(upd, dict):
+            continue
+        for cs in upd.get("sources") or ():
+            if isinstance(cs, dict):
+                _collect_url(cs.get("url"))
+    return ids, urls
+
+
+def _story_citation_index(db) -> tuple[set[str], set[str]]:
+    """Build `(cited_ids, cited_urls)` across all saved stories once per candidate pass."""
+    cited_ids: set[str] = set()
+    cited_urls: set[str] = set()
+    for (blob,) in db.execute("SELECT CAST(payload AS BLOB) FROM stories WHERE typeof(payload)='text'"):
+        story = saved_object(blob)
+        if not isinstance(story, dict):
+            continue
+        ids, urls = _story_refs(story)
+        cited_ids.update(ids)
+        for url in urls:
+            cited_urls.add(url)
+            cited_urls.update(gitlab_url_variants(url))
+    return cited_ids, cited_urls
+
+
+def _item_matches_story_citations(cited_ids: set[str], cited_urls: set[str], item_id: str, item_url: str | None) -> bool:
+    """Return whether `item_id` or `item_url` matches the precomputed story citation sets."""
+    if item_id in cited_ids:
+        return True
+    if not isinstance(item_url, str) or not item_url:
+        return False
+    clean = (safe_canonical_url(item_url) or item_url).split("#", 1)[0]
+    if clean in cited_urls:
+        return True
+    return any(variant in cited_urls for variant in gitlab_url_variants(item_url))
 
 
 def _is_cited_by_any_story(db, item_id: str, item_url: str | None = None) -> bool:
     """Return whether any row in `stories` cites `item_id` or `item_url`."""
     bases = gitlab_url_variants(item_url) if item_url else set()
     if not bases and isinstance(item_url, str) and item_url:
-        bases = {item_url}
+        bases = {(safe_canonical_url(item_url) or item_url).split("#", 1)[0]}
     for (blob,) in db.execute("SELECT CAST(payload AS BLOB) FROM stories WHERE typeof(payload)='text'"):
         story = saved_object(blob)
         if not isinstance(story, dict):
             continue
-        for entry in story.get("sources") or ():
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("id") == item_id or entry.get("source_item_id") == item_id:
-                return True
-            if bases and _url_matches_bases(entry.get("url"), bases):
-                return True
-        for upd in story.get("updates") or ():
-            if not isinstance(upd, dict):
-                continue
-            for cs in upd.get("sources") or ():
-                if isinstance(cs, dict) and bases and _url_matches_bases(cs.get("url"), bases):
-                    return True
+        ids, urls = _story_refs(story)
+        if item_id in ids or (bases and any(url in bases for url in urls)):
+            return True
     return False
 
 
@@ -1133,6 +1175,13 @@ def _is_suppressed_dead_item(
     tor_core_users=None,
 ) -> bool:
     """Return True when a standalone skipped/ignored/rejected item should not schedule a fresh comment check."""
+    if isinstance(old, dict) and has_material_requeue_escalation(
+        old,
+        item,
+        dirauth_users=dirauth_users,
+        tor_core_users=tor_core_users,
+    ):
+        return False
     if is_housekeeping_item(item) is not None:
         return True
     latest = db.execute(
@@ -1145,16 +1194,7 @@ def _is_suppressed_dead_item(
     if status_val == "rejected":
         return True
     if isinstance(code, str) and code in SKIPPED_COOLDOWN_CODES:
-        if is_within_skipped_cooldown(latest["decided_at"], last_seen, observed):
-            return not (
-                isinstance(old, dict)
-                and has_material_requeue_escalation(
-                    old,
-                    item,
-                    dirauth_users=dirauth_users,
-                    tor_core_users=tor_core_users,
-                )
-            )
+        return is_within_skipped_cooldown(latest["decided_at"], last_seen, observed)
     return False
 
 
@@ -1274,6 +1314,7 @@ def _candidates(store, source, observed, key):
     requested = []
     batch_size = max(limit * 4, 100)
     offset = 0
+    story_citations: tuple[set[str], set[str]] | None = None
     while len(requested) < limit:
         raw_requested = store.db.execute(
             f"SELECT {columns},i.status AS _status,i.story_id AS _story_id,i.url AS _url,i.last_seen AS _last_seen "
@@ -1288,22 +1329,23 @@ def _candidates(store, source, observed, key):
             break
         for req_row in raw_requested:
             entry = {k: req_row[k] for k in ("id", "content_hash", "payload")}
-            if (
-                req_row["_story_id"] is None
-                and req_row["_status"] in {"skipped", "ignored", "rejected"}
-                and not _is_cited_by_any_story(store.db, req_row["id"], req_row["_url"])
-                and (parsed_req := saved_object(req_row["payload"])) is not None
-                and _is_suppressed_dead_item(
-                    store.db,
-                    req_row["id"],
-                    req_row["_status"],
-                    req_row["_last_seen"],
-                    parsed_req,
-                    parsed_req,
-                    observed,
-                )
-            ):
-                continue
+            if req_row["_story_id"] is None and req_row["_status"] in {"skipped", "ignored", "rejected"}:
+                if story_citations is None:
+                    story_citations = _story_citation_index(store.db)
+                if (
+                    not _item_matches_story_citations(*story_citations, req_row["id"], req_row["_url"])
+                    and (parsed_req := saved_object(req_row["payload"])) is not None
+                    and _is_suppressed_dead_item(
+                        store.db,
+                        req_row["id"],
+                        req_row["_status"],
+                        req_row["_last_seen"],
+                        parsed_req,
+                        parsed_req,
+                        observed,
+                    )
+                ):
+                    continue
             requested.append(entry)
             if len(requested) >= limit:
                 break

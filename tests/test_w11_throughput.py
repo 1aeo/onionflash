@@ -246,9 +246,12 @@ def test_w11_skipped_requeue_cooldown_housekeeping_and_escalations(tmp_path):
         assert store.ingest({**delayed, "content": "Minor tweak 1d after skip.", "updated_at": day11}, day11) is False
         assert item_row(store, delayed["id"])["status"] == "ignored"
 
-        # 5) Housekeeping item that gains a material escalation (author/severity/check_requested) re-queues immediately.
-        hk_escalated = {**hk_upd, "author": "nickm", "labels": ["severity::high"], "updated_at": day11}
-        assert store.ingest(hk_escalated, day11) is True
+        # 5) Ordinary housekeeping edits stay ignored, while author-only escalation re-queues immediately.
+        hk_plain = {**hk_upd, "content": "Step 3: minor checklist wording.", "updated_at": day11}
+        assert store.ingest(hk_plain, day11) is False
+        assert item_row(store, hk["id"])["status"] == "ignored"
+        hk_escalated = {**hk_plain, "author": "nickm", "updated_at": after(60, day11)}
+        assert store.ingest(hk_escalated, after(60, day11)) is True
         assert item_row(store, hk["id"])["status"] == "pending"
 
 
@@ -322,6 +325,34 @@ def test_w11_excludes_dead_non_story_items_from_comment_polling(tmp_path):
         enrich_with_client(cfg, store, _TrackingClient(), day8)
         assert "4147301" in seen_iids
         assert "4147302" not in seen_iids
+
+        # Escalating an ignored housekeeping item immediately schedules a comment check in merge_cached_comments.
+        hk_poll = _item(
+            source_id=src["id"],
+            url=f"{TOR_WORK_ITEM_URL}06",
+            title="Arti December release checklist",
+            content="Checklist item.",
+            published_at=DATE,
+            updated_at=DATE,
+        )
+        store.ingest(hk_poll, DATE)
+        key = comments._source_key(src)
+        with store.db:
+            store.db.execute("UPDATE items SET status='ignored' WHERE id=?", (hk_poll["id"],))
+            decisions.record(store.db, hk_poll["id"], "skipped.gate.housekeeping", DATE)
+            store.db.execute("INSERT INTO comment_cache VALUES(?,?,?,?,0,NULL)", (hk_poll["id"], key, DATE, after(1800, DATE)))
+        comments.merge_cached_comments(store, {**hk_poll, "updated_at": later}, src, later)
+        row_before = store.db.execute("SELECT checked_at, next_fetch_at FROM comment_cache WHERE item_id=?", (hk_poll["id"],)).fetchone()
+        assert row_before["next_fetch_at"] > row_before["checked_at"]
+        comments.merge_cached_comments(
+            store,
+            {**hk_poll, "author": "nickm", "updated_at": after(60, later)},
+            src,
+            after(60, later),
+            tor_core_users=("nickm",),
+        )
+        row_after = store.db.execute("SELECT checked_at, next_fetch_at FROM comment_cache WHERE item_id=?", (hk_poll["id"],)).fetchone()
+        assert row_after["next_fetch_at"] <= row_after["checked_at"]
 
 
 def test_w11_refresh_reserved_slice_runs_when_pending_hits_budget(tmp_path, monkeypatch):
