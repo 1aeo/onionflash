@@ -1186,8 +1186,12 @@ _NEGATED_CLOSED_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _INCOMPLETE_PRIVATE_MR_RE = re.compile(
-    r"\b(?:under\s+review|in\s+review|pending|(?:still|remains?|currently)\s+open(?:ed)?|is\s+open|"
-    r"draft|wip|awaiting|planned|proposed|not\s+(?:yet\s+)?(?:merged|landed|fixed|closed)|"
+    r"\b(?:(?:under|in)\s+review|"
+    r"(?:still|remains?|currently)\s+open(?:ed)?|is\s+open|"
+    r"(?:is|are|was|were|remains?)\s+(?:still\s+|currently\s+)?(?:pending(?:\s+(?:review|merge|approval|landing|fix))?|(?:a\s+)?draft|wip|awaiting|planned|proposed)|"
+    r"(?:private\s+)?(?:fix\s+)?(?:mr|merge\s+request|fix|patch|change)\s+"
+    r"(?:is\s+|was\s+|remains\s+)?(?:pending(?:\s+(?:review|merge|approval|landing|fix))?|wip|awaiting|planned|proposed)|"
+    r"not\s+(?:yet\s+)?(?:merged|landed|fixed|closed)|"
     r"(?:will|would|may|might|could|should|yet\s+to|to|(?:expected|scheduled|planned|needs?|must)\s+to)\s+"
     r"(?:be\s+)?(?:merged|landed|shipped|applied|closed|fixed|resolved))\b",
     re.IGNORECASE,
@@ -1199,7 +1203,8 @@ _NEXT_CLAUSE_SAME_MR_RE = re.compile(
     re.IGNORECASE,
 )
 _SEPARATE_FOLLOWUP_RE = re.compile(
-    r"\b(?:follow[- ]?up|separate(?:ly)?|other|second|next|another|subsequent)\b",
+    r"\b(?:follow[- ]?up|separate(?:ly)?|"
+    r"(?:other|second|next|another|subsequent)\s+(?:mr|merge\s+request|pr|pull\s+request|fix|patch|change|commit|issue|ticket|follow[- ]?up))\b",
     re.IGNORECASE,
 )
 
