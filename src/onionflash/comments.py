@@ -1254,25 +1254,32 @@ def _candidates(store, source, observed, key):
     select = f"SELECT {columns} FROM items i LEFT JOIN comment_cache c ON c.item_id=i.id WHERE i.source_id=? AND " + due + unlocked
     args = (source["id"], key, observed)
     # Serve explicit requests and unpublished retry backoffs; CROSS JOIN keeps comment_cache outer.
-    not_dead_standalone = (
-        " AND NOT ("
-        "i.story_id IS NULL AND i.status IN ('skipped','ignored','rejected') "
-        "AND EXISTS(SELECT 1 FROM decision_log d WHERE d.item_id=i.id) "
-        "AND NOT EXISTS("
+    cited_by_story = (
+        "EXISTS("
         "  SELECT 1 FROM stories s WHERE typeof(s.payload)='text' AND ("
         "    instr(s.payload, i.id) > 0 OR instr(s.payload, i.url) > 0 "
         "    OR instr(s.payload, replace(i.url, '/-/work_items/', '/-/issues/')) > 0 "
         "    OR instr(s.payload, replace(i.url, '/-/issues/', '/-/work_items/')) > 0"
         "  )"
         ")"
-        ")"
+    )
+    dead_standalone = (
+        "i.story_id IS NULL AND i.status IN ('skipped','ignored','rejected') "
+        f"AND EXISTS(SELECT 1 FROM decision_log d WHERE d.item_id=i.id) AND NOT {cited_by_story}"
+    )
+    rejected_standalone = (
+        "i.story_id IS NULL AND i.status='rejected' "
+        f"AND EXISTS(SELECT 1 FROM decision_log d WHERE d.item_id=i.id) AND NOT {cited_by_story}"
     )
     raw_requested = store.db.execute(
-        f"SELECT {columns},i.status AS _status,i.story_id AS _story_id,i.url AS _url "
+        f"SELECT {columns},i.status AS _status,i.story_id AS _story_id,i.url AS _url,i.last_seen AS _last_seen "
         f"FROM comment_cache c CROSS JOIN items i ON i.id=c.item_id WHERE c.next_fetch_at<=? AND i.source_id=?"
-        " AND (c.next_fetch_at<=c.checked_at OR (c.failures>0 AND i.story_id IS NULL))"
-        + unlocked + not_dead_standalone +
-        " ORDER BY i.status<>'pending',c.next_fetch_at,i.id LIMIT ?", (observed, source["id"], limit)).fetchall()
+        f" AND (c.next_fetch_at<=c.checked_at OR (c.failures>0 AND i.story_id IS NULL AND NOT ({dead_standalone})))"
+        f" AND NOT ({rejected_standalone})"
+        + unlocked +
+        " ORDER BY i.status<>'pending',c.next_fetch_at,i.id LIMIT ?",
+        (observed, source["id"], max(limit * 4, 100)),
+    ).fetchall()
     requested = []
     for req_row in raw_requested:
         entry = {k: req_row[k] for k in ("id", "content_hash", "payload")}
@@ -1281,10 +1288,20 @@ def _candidates(store, source, observed, key):
             and req_row["_status"] in {"skipped", "ignored", "rejected"}
             and not _is_cited_by_any_story(store.db, req_row["id"], req_row["_url"])
             and (parsed_req := saved_object(req_row["payload"])) is not None
-            and is_housekeeping_item(parsed_req) is not None
+            and _is_suppressed_dead_item(
+                store.db,
+                req_row["id"],
+                req_row["_status"],
+                req_row["_last_seen"],
+                parsed_req,
+                parsed_req,
+                observed,
+            )
         ):
             continue
         requested.append(entry)
+        if len(requested) >= limit:
+            break
     recent = store.db.execute(select + " AND i.status='pending' AND i.last_seen>=? ORDER BY i.priority_score DESC,i.last_seen DESC,i.id LIMIT ?",
                              (*args, after(-CANDIDATE_DAYS * 86400, observed), limit)).fetchall()
     developing_expr = (

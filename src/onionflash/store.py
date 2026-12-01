@@ -331,7 +331,8 @@ _CONFIRMED_FIX_RE = re.compile(
     r"|\b(?:https://\S+/-/merge_requests/\d+|fix\s+(?:mr|merge\s+request|patch))\s+(?:was|has\s+been)?\s*merged\b"
     r"|\bmerged\s+(?:the\s+)?fix\b"
     r"|\bclos(?:ed|ing)\b[^.!?\n]{0,60}\bas\s+fixed\b"
-    r"|\bprivate\s+fix\s+(?:mr|merge\s+request|patch)\b"
+    r"|\b(?:addressed|fixed|resolved|closed|merged|landed|applied)\s+(?:via|in|with|through|by)\s+(?:a\s+|the\s+)?private\s+fix\s+(?:mr|merge\s+request|patch)\b"
+    r"|\bprivate\s+fix\s+(?:mr|merge\s+request|patch)\s+(?:was|has\s+been|is\s+now)?\s*(?:merged|landed|applied)\b"
     r"|\b(?:fixed|merged)\s+in\s+(?:a\s+)?private\b"
     r")",
     re.IGNORECASE,

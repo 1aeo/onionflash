@@ -109,6 +109,15 @@ def test_w11_housekeeping_broadening_and_false_positive_guards():
             title="cargo-semver-checks reports public API breaking change",
             content="Requires major version bump due to public API removal.",
         ),
+        # Build/feature fixups with runtime fixes and netdoc parser bug reports must NEVER skip.
+        _item(
+            title="Fixup cargo features",
+            content="Fixes a connection timeout when feature X is enabled.",
+        ),
+        _item(
+            title="parse2 rejects valid netdoc elements",
+            content="Valid documents are rejected after upgrade.",
+        ),
     ]
     for entry in must_protect:
         assert is_housekeeping_item(entry) is None, entry["title"]
@@ -220,6 +229,23 @@ def test_w11_skipped_requeue_cooldown_housekeeping_and_escalations(tmp_path):
             assert store.ingest(escalated, day3) is True, label
             assert item_row(store, base["id"])["status"] == "pending", label
 
+        # 4) Cooldown prefers decided_at when last_seen is older (item collected 10d before being skipped).
+        delayed = _item(
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/9930",
+            title="Delayed skip evaluation",
+            content="Collected earlier.",
+            published_at=DATE,
+            updated_at=DATE,
+        )
+        assert store.ingest(delayed, DATE) is True
+        decided_d10 = after(10 * 86400, DATE)
+        with store.db:
+            store.db.execute("UPDATE items SET status='ignored' WHERE id=?", (delayed["id"],))
+            decisions.record(store.db, delayed["id"], "skipped.review.news_value", decided_d10)
+        day11 = after(11 * 86400, DATE)
+        assert store.ingest({**delayed, "content": "Minor tweak 1d after skip.", "updated_at": day11}, day11) is False
+        assert item_row(store, delayed["id"])["status"] == "ignored"
+
 
 def test_w11_excludes_dead_non_story_items_from_comment_polling(tmp_path):
     """Stop polling standalone skipped/ignored/rejected items while keeping pending, story-linked, and story-cited items active."""
@@ -284,6 +310,14 @@ def test_w11_excludes_dead_non_story_items_from_comment_polling(tmp_path):
         assert "4147304" in seen_iids
         assert "4147305" in seen_iids
 
+        # Once the 7-day cooldown elapses, an updated_at bump re-schedules and polls the requested item.
+        seen_iids.clear()
+        day8 = after(8 * 86400, DATE)
+        comments.merge_cached_comments(store, {**it_ignored, "updated_at": day8}, src, day8)
+        enrich_with_client(cfg, store, _TrackingClient(), day8)
+        assert "4147301" in seen_iids
+        assert "4147302" not in seen_iids
+
 
 def test_w11_refresh_reserved_slice_runs_when_pending_hits_budget(tmp_path, monkeypatch):
     """Reserve a bounded refresh slice when budget >= 120 and due refreshes exist, running refresh even if budget_reached."""
@@ -325,20 +359,27 @@ def test_w11_refresh_reserved_slice_runs_when_pending_hits_budget(tmp_path, monk
         monkeypatch.setattr(cli.time, "monotonic", lambda: clock_val[0])
         monkeypatch.setattr(cli, "now_iso", lambda: LATER)
         monkeypatch.setattr(cli, "build", lambda *_a: {})
-        monkeypatch.setattr(cli, "Analyzer", lambda _cfg, deadline=None: contextlib.nullcontext(Writer()))
-        monkeypatch.setattr(cli, "Reviewer", lambda _cfg, deadline=None: contextlib.nullcontext(Reviewer()))
+        def _wrap_client(factory, deadline=None):
+            client = factory()
+            client.deadline = deadline
+            return contextlib.nullcontext(client)
+
+        monkeypatch.setattr(cli, "Analyzer", lambda _cfg, deadline=None: _wrap_client(Writer, deadline))
+        monkeypatch.setattr(cli, "Reviewer", lambda _cfg, deadline=None: _wrap_client(Reviewer, deadline))
 
         processed_items = []
+        item_deadlines = []
 
-        def _fake_process(_cfg, _store, row, *_a, **_kw):
+        def _fake_process(_cfg, _store, row, analyzer_obj, reviewer_obj, *_a, **_kw):
             processed_items.append(row["id"])
+            item_deadlines.append((analyzer_obj.deadline, reviewer_obj.deadline))
             clock_val[0] = 265.0
             return {"status": "published", "cache_hit": False}
 
         refresh_calls = []
 
         def _fake_refresh(config, st, reviewer, observed, **kwargs):
-            refresh_calls.append(kwargs.get("deadline"))
+            refresh_calls.append((kwargs.get("deadline"), reviewer.deadline))
             return {"attempted": 1, "refreshed": 1, "held": 0, "skipped": 0, "calls": 2, "endpoint_failures": 0, "budget_reached": False}
 
         monkeypatch.setattr(cli, "process_item", _fake_process)
@@ -346,8 +387,9 @@ def test_w11_refresh_reserved_slice_runs_when_pending_hits_budget(tmp_path, monk
 
         report = cli.run(cfg, store)
         assert len(processed_items) == 1
+        assert item_deadlines == [(260.0, 260.0)]
         assert report["budget_reached"] is True
-        assert refresh_calls == [300.0]
+        assert refresh_calls == [(300.0, 300.0)]
         assert report["model_calls"] >= 2
 
 
@@ -462,14 +504,28 @@ def test_w11_reconcile_story_states_private_fixes_and_merged_without_mr(tmp_path
             key="m-bang",
         )
 
+        # Incomplete private-fix review statement stays resolved (not marked fixed).
+        s_priv_review = seed_story(
+            store,
+            _item(
+                url="https://gitlab.torproject.org/tpo/core/arti/-/work_items/9809",
+                upstream_state="closed",
+                title="Private fix MR under review",
+                content="The private fix MR is still under review.",
+            ),
+            analysis(title="Private fix MR under review", summary="Ticket closed.", state="developing", evidence=["private fix MR under review"]),
+            key="priv-review",
+        )
+
         res = reconcile_story_states(store.db, LATER)
-        assert res["updated"] == 7
+        assert res["updated"] == 8
         by_id = {s["id"]: s["state"] for s in store.stories()}
         assert by_id[s_closed_as_fixed["id"]] == "fixed"
         assert by_id[s_closed_span["id"]] == "fixed"
         assert by_id[s_priv_mr["id"]] == "fixed"
         assert by_id[s_fixed_in_priv["id"]] == "fixed"
         assert by_id[s_neg_priv["id"]] == "resolved"
+        assert by_id[s_priv_review["id"]] == "resolved"
         assert by_id[s_merged_no_mr["id"]] == "fixed"
         assert by_id[s_merged_patched["id"]] == "fixed"
         assert by_id[s_merged_with_mr["id"]] == "merged"

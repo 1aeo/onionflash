@@ -14,7 +14,7 @@ from onionflash.collect import collect_source
 from onionflash.config import DEFAULTS
 from onionflash.source_packet import build_packet, source_fingerprint
 from onionflash.store import item_hash
-from onionflash.util import after
+from onionflash.util import after, now_iso
 
 ISSUES = "https://gitlab.torproject.org/tpo/core/tor/-/work_items/"
 COLLECTED = "2026-11-11T15:00:00Z"
@@ -189,7 +189,7 @@ def test_an_update_of_an_existing_story_still_reaches_review_and_a_locked_story_
     assert len(writer.calls) == 1 and decision_codes(store)[-1] == "skipped.review.news_value"
     editorial_act(editorial.correct, store, story_id, {"why_it_matters": "Operator-reviewed wording."},
                   reason="Corrected wording.", observed=COLLECTED)
-    later = after(8 * 86400, COLLECTED)
+    later = after(8 * 86400, max(COLLECTED, now_iso()))
     store.ingest(item(kind="feed", url="https://example.org/old-post", title=title, content="Old post, edited.",
                       published_at="2026-09-01T00:00:00Z", updated_at=later), later)
     with store.db:
@@ -209,7 +209,7 @@ def test_an_operator_retry_lets_that_exact_old_revision_reach_review(context):
     _process(cfg, store, writer, Reviewer(verdict("skip", criterion="news_value")))
     assert len(writer.calls) == 1
     assert decision_codes(store) == [SKIPPED, "operator.reconsidered", "skipped.review.news_value"]
-    later = after(8 * 86400, COLLECTED)
+    later = after(8 * 86400, max(COLLECTED, now_iso()))
     edited = {**copy.deepcopy(CROSS_CANCELLATION), "content": CROSS_CANCELLATION["content"] + " Typo fix.",
               "updated_at": later}
     assert store.ingest(edited, later)

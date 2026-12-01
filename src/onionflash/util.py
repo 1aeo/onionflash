@@ -1800,6 +1800,10 @@ _NETDOC_CLEANUP_CHORE_RE = re.compile(
     r"(?:\bparse2\b[^.!?\n]{0,40}\bnetdoc\s+elements?\b|\bnetdoc\s+elements?\b[^.!?\n]{0,40}\bparse2\b)",
     re.I,
 )
+_NETDOC_CLEANUP_INTENT_RE = re.compile(
+    r"\b(?:clean\s*up|cleanup|refactor\w*|reorganiz\w*|convert\w*|migrat\w*|track(?:ing)?|meta[- ]?issue|umbrella|todos?|remaining)\b",
+    re.I,
+)
 _FUZZ_OR_CI_SCAN_CHORE_RE = re.compile(
     r"^(?:(?:(?:merged\s+)?(?:arti|tor|torspec|snowflake|webtunnel|lyrebird|obfs4)\s+"
     r"(?:(?:merge\s+request|mr|pr|change)\s+)?(?:for\s+)?)|[a-z0-9_./-]+:\s+)?"
@@ -2090,7 +2094,13 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         return "skipped.gate.housekeeping", "Routine non-security dependency update"
     if not has_fuzz_vuln and not has_behavior_change and not has_material_signal and _CI_PIPELINE_CHORE_RE.search(cleaned_title):
         return "skipped.gate.housekeeping", "Routine CI or build pipeline housekeeping item"
-    if not has_fuzz_vuln and not has_behavior_change and not has_material_signal and _BUILD_FIXUP_CHORE_RE.search(cleaned_title):
+    if (
+        not has_fuzz_vuln
+        and not has_behavior_change
+        and not has_material_signal
+        and not has_runtime_fix
+        and _BUILD_FIXUP_CHORE_RE.search(cleaned_title)
+    ):
         return "skipped.gate.housekeeping", "Routine CI or build pipeline housekeeping item"
     if (
         not has_behavior_change
@@ -2118,6 +2128,7 @@ def is_housekeeping_item(item: dict) -> tuple[str, str] | None:
         and not has_runtime_fix
         and not has_fuzz_vuln
         and _NETDOC_CLEANUP_CHORE_RE.search(cleaned_title)
+        and _NETDOC_CLEANUP_INTENT_RE.search(full_text)
     ):
         return "skipped.gate.housekeeping", "Routine internal refactor or TODO cleanup item"
     if (
@@ -2223,11 +2234,12 @@ def _requeue_transition_evidence(item: dict) -> tuple[set[str], set[str], set[st
 
 
 def is_within_skipped_cooldown(decided_at: str | None, last_seen: str | None, observed: str) -> bool:
-    """Return whether `observed` falls within the 7-day cooldown window anchored by `min(decided_at, last_seen)`."""
-    candidates = [ts for ts in (decided_at, last_seen) if isinstance(ts, str) and ts]
-    if not candidates:
+    """Return whether `observed` falls within the 7-day cooldown window anchored by `decided_at` (or `last_seen`)."""
+    anchor = decided_at if (isinstance(decided_at, str) and decided_at) else (
+        last_seen if (isinstance(last_seen, str) and last_seen) else None
+    )
+    if anchor is None:
         return False
-    anchor = min(candidates)
     try:
         return observed < after(REQUEUE_SKIPPED_COOLDOWN_SECONDS, anchor)
     except ValueError:

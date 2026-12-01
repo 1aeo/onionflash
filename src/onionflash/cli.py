@@ -939,10 +939,11 @@ def run(config: dict, store: Store) -> dict:
         prefetched_calls = 0
         review_workers: list[Reviewer] = []
         review_workers_lock = threading.Lock()
+        active_deadline = [run_deadline]
 
         def _reviewer_factory():
             """Construct an isolated `Reviewer` for concurrent verification calls."""
-            worker = Reviewer(run_config, deadline=run_deadline)
+            worker = Reviewer(run_config, deadline=active_deadline[0])
             with review_workers_lock:
                 review_workers.append(worker)
             return worker
@@ -987,6 +988,11 @@ def run(config: dict, store: Store) -> dict:
                     else 0.0
                 )
                 item_deadline = max(time.monotonic(), run_deadline - refresh_reserved) if refresh_reserved > 0 else run_deadline
+                active_deadline[0] = item_deadline
+                if hasattr(analyzer, "deadline"):
+                    analyzer.deadline = item_deadline
+                if hasattr(reviewer, "deadline"):
+                    reviewer.deadline = item_deadline
                 use_parallel = (
                     Analyzer is _ORIG_ANALYZER
                     and Reviewer is _ORIG_REVIEWER
@@ -1027,6 +1033,11 @@ def run(config: dict, store: Store) -> dict:
                         if hit_budget:
                             break
                 reconcile_story_states(store.db, observed)
+                active_deadline[0] = run_deadline
+                if hasattr(analyzer, "deadline"):
+                    analyzer.deadline = run_deadline
+                if hasattr(reviewer, "deadline"):
+                    reviewer.deadline = run_deadline
                 refresh_calls = 0
                 if (
                     endpoint_failures < 2
