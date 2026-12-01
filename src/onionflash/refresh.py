@@ -276,11 +276,12 @@ def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) ->
     for key in ("title", "summary", "why_it_matters"):
         if cleaned[key]:
             cleaned[key] = llm_mod.shorten_commit_hashes(cleaned[key])
+    advisory_sources = _advisory_source_texts(story_payload, packet)
     if cleaned["title"]:
         cleaned["title"] = llm_mod.strip_title_backticks(cleaned["title"])
         cleaned["title"] = llm_mod.bind_advisory_id_in_title(
             cleaned["title"],
-            _advisory_source_texts(story_payload, packet),
+            advisory_sources,
             max_len=REFRESH_SCHEMA["properties"]["title"]["maxLength"],
         )
     if not cleaned["title"]:
@@ -312,7 +313,16 @@ def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) ->
     orig_ids = {m.upper() for m in _ADVISORY_ID_RE.findall(str(story_payload.get("title") or ""))}
     new_ids = {m.upper() for m in _ADVISORY_ID_RE.findall(cleaned["title"])}
     if orig_ids - new_ids:
-        raise AnalysisError("Refresh dropped advisory identifier from title", code="refresh.dropped_advisory_id")
+        err = AnalysisError("Refresh dropped advisory identifier from title", code="refresh.dropped_advisory_id")
+        err.draft = dict(cleaned)
+        raise err
+    if llm_mod.has_unbound_advisory_id(cleaned["title"], advisory_sources):
+        err = AnalysisError(
+            "Refresh title uses bare TROVE/CVE label without canonical advisory ID",
+            code="refresh.generic_advisory_id",
+        )
+        err.draft = dict(cleaned)
+        raise err
 
     story_confidence = str(story_payload.get("confidence") or "reported")
     if cleaned["why_it_matters"]:
@@ -574,23 +584,38 @@ def refresh_story(
         try:
             refreshed_fields = refresher.synthesize(story_payload, packet)
         except AnalysisError as exc:
-            if exc.retryable or exc.code != "refresh.deictic_relative_time" or not _within_repair_budget():
+            if (
+                exc.retryable
+                or exc.code not in {"refresh.deictic_relative_time", "refresh.generic_advisory_id", "refresh.dropped_advisory_id"}
+                or not _within_repair_budget()
+            ):
                 raise
             draft_for_repair = getattr(exc, "draft", None) or {
                 "title": title or "",
                 "summary": story_payload.get("summary") or "",
                 "why_it_matters": story_payload.get("why_it_matters") or "",
             }
-            synthetic_timing_review = {
-                "criteria": {
-                    "scope_timing": {
-                        "outcome": "fail",
-                        "reason": "Replace deictic relative-time wording (yesterday, tomorrow, today's, this/last/next week, this month) with explicit dates or timeless phrasing.",
-                        "source_refs": [],
+            if exc.code in {"refresh.generic_advisory_id", "refresh.dropped_advisory_id"}:
+                synthetic_repair_review = {
+                    "criteria": {
+                        "technical_details": {
+                            "outcome": "fail",
+                            "reason": "Shorten title if needed and include the full canonical TROVE-YYYY-NNN or CVE-YYYY-NNNN identifier within 110 characters.",
+                            "source_refs": [],
+                        }
                     }
                 }
-            }
-            refreshed_fields = refresher.repair(story_payload, draft_for_repair, synthetic_timing_review, packet)
+            else:
+                synthetic_repair_review = {
+                    "criteria": {
+                        "scope_timing": {
+                            "outcome": "fail",
+                            "reason": "Replace deictic relative-time wording (yesterday, tomorrow, today's, this/last/next week, this month) with explicit dates or timeless phrasing.",
+                            "source_refs": [],
+                        }
+                    }
+                }
+            refreshed_fields = refresher.repair(story_payload, draft_for_repair, synthetic_repair_review, packet)
         candidate_raw = {**copy.deepcopy(story_payload), **refreshed_fields}
         refreshed_public = render.prepare_story(
             candidate_raw,
@@ -829,12 +854,7 @@ def refresh_story(
                         "status": f"fail: Final check rejected {', '.join(inline_holds)}; remove unstated completed-action verbs, shouting caps, or ungrounded claims."
                     }
                 else:
-                    reason_text = (
-                        verdict.get("reason").strip()
-                        if isinstance(verdict, dict) and isinstance(verdict.get("reason"), str) and verdict["reason"].strip()
-                        else f"Verification returned {verdict_name} without usable prose repair."
-                    )
-                    repair_criteria = {"source_support": f"fail: {reason_text}"}
+                    return _record_verdict_rejection(verdict, refreshed_public)
             repaired_public, repair_err = _attempt_repair(repair_criteria)
             if repair_err is not None:
                 return repair_err

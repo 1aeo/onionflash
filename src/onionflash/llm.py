@@ -518,6 +518,11 @@ _REPORTED_IMPACT_HEDGE_RE = re.compile(
     r"\b(?:may|might|could|can(?!['’]t\b)|reported(?:ly)?|plausibly|possibly|potentially|suspected|alleged(?:ly)?|if|when|unless)\b",
     re.IGNORECASE,
 )
+_MAIN_CLAUSE_SPLIT_RE = re.compile(
+    r"[.!?](?:\s+|$)|;\s*|,\s+(?:although|though|while|whereas|even\s+though|however|but|yet|and)\b"
+    r"|\s+(?:although|though|whereas|even\s+though)\b",
+    re.IGNORECASE,
+)
 _GENERIC_TROVE_RE = re.compile(r"\b(?:TROVE|Trove)\b(?!-\d)")
 _GENERIC_CVE_RE = re.compile(r"\b(?:CVE|Cve)\b(?!-\d)")
 _QUOTED_SPAN_RE = re.compile(
@@ -558,12 +563,30 @@ def strip_meta_impact_opener(text: str, *, confidence: str = "confirmed") -> str
     rest = match.group("rest").strip()
     if not rest:
         return text
-    if confidence != "confirmed" and not _REPORTED_IMPACT_HEDGE_RE.search(rest):
-        return text
+    if confidence != "confirmed":
+        main_clause = _MAIN_CLAUSE_SPLIT_RE.split(rest, maxsplit=1)[0]
+        if not _REPORTED_IMPACT_HEDGE_RE.search(main_clause):
+            return text
     candidate = capitalize_title_lead(rest)
     if not is_complete_sentence(candidate):
         return text
     return candidate
+
+
+def has_unbound_advisory_id(title: str, source_texts: Iterable[str]) -> bool:
+    """Return whether `title` still uses bare `TROVE`/`CVE` while `source_texts` supplies a unique canonical ID."""
+    if not isinstance(title, str) or not title.strip():
+        return False
+    texts = [t for t in source_texts if isinstance(t, str) and t]
+    if not texts:
+        return False
+    joined = "\n".join(texts)
+    troves = list(dict.fromkeys(m.upper() for m in TROVE_RE.findall(joined)))
+    cves = list(dict.fromkeys(m.upper() for m in CVE_RE.findall(joined)))
+    return (
+        (len(troves) == 1 and not TROVE_RE.search(title) and bool(_GENERIC_TROVE_RE.search(title)))
+        or (len(cves) == 1 and not CVE_RE.search(title) and bool(_GENERIC_CVE_RE.search(title)))
+    )
 
 
 def bind_advisory_id_in_title(title: str, source_texts: Iterable[str], *, max_len: int = 110) -> str:

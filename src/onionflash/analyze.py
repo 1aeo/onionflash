@@ -1160,29 +1160,41 @@ def _normalize_priority_label(result: dict, source: dict, schema: dict) -> None:
         result["priority"] = calibrated
 
 
-_MR_REF_RE = re.compile(r"(?:^|[\s(\[,:])!\d+\b|/merge_requests/", re.IGNORECASE)
+_MR_REF_RE = re.compile(r"(?:^|[\s(\[,:`*_])!\d+\b|/merge_requests/", re.IGNORECASE)
 _FIXED_VERSION_CITE_RE = re.compile(
     r"\b(?:fixed\s+in|fix(?:es)?\s+reported\s+in)\b",
     re.IGNORECASE,
 )
 _NEGATED_FIXED_VERSION_PREFIX_RE = re.compile(
-    r"\b(?:not|never|no|yet\s+to\s+be|will\s+be|to\s+be|would\s+be|may\s+be|might\s+be|could\s+be)\s+$"
-    r"|\bn['’]t\s+$",
+    r"(?:"
+    r"\b(?:not(?:\s+yet)?|never|no|pending)\s+(?:(?:be|been)\s+)?"
+    r"|\b(?:yet|expected|scheduled)\s+to\s+be\s+"
+    r"|\b(?:will|to|would|may|might|could|should|cannot)\s+(?:(?:not|never)\s+)?(?:yet\s+)?(?:be|been)\s+"
+    r"|\b(?:is|are|was|were|has|have|had|did|does)\s+(?:not|never)(?:\s+yet)?(?:\s+been)?\s+"
+    r"|\bn['’]t\s+(?:(?:yet|be|been)\s+)*"
+    r")$",
     re.IGNORECASE,
 )
 _CLOSED_AS_FIXED_RE = re.compile(
-    r"\bclosed\b[^.!?\n]{0,60}\bas\s+fixed\b|\bprivate\s+fix\s+mr\b",
+    r"\bclosed\b[^.!?\n]{0,60}\bas\s+fixed\b"
+    r"|\b(?:closed|fixed|resolved|merged|landed|patched|addressed)\b[^.!?\n]{0,60}\bprivate\s+fix\s+mr\b"
+    r"|\bprivate\s+fix\s+mr\b[^.!?\n]{0,40}\b(?:merged|landed|shipped|applied)\b",
     re.IGNORECASE,
 )
 _NEGATED_CLOSED_PREFIX_RE = re.compile(
     r"\b(?:not|never|n['’]t)\s+$",
     re.IGNORECASE,
 )
+_INCOMPLETE_PRIVATE_MR_RE = re.compile(
+    r"\b(?:under\s+review|in\s+review|pending|open|opened|draft|wip|awaiting|planned|proposed|"
+    r"not\s+(?:yet\s+)?(?:merged|landed|fixed|closed))\b",
+    re.IGNORECASE,
+)
 
 
 def _has_affirmative_fixed_version_cite(text: str) -> bool:
     for match in _FIXED_VERSION_CITE_RE.finditer(text):
-        prefix = text[max(0, match.start() - 32) : match.start()]
+        prefix = text[max(0, match.start() - 40) : match.start()]
         if not _NEGATED_FIXED_VERSION_PREFIX_RE.search(prefix):
             return True
     return False
@@ -1195,6 +1207,12 @@ def _has_closed_as_fixed(text: str) -> bool:
             continue
         if re.search(r"\bas\s+not\s+fixed\b", match.group(0), re.IGNORECASE):
             continue
+        if "private" in match.group(0).lower():
+            sent_start = max((text.rfind(sep, 0, match.start()) + 1 for sep in (".", "!", "?", "\n")), default=0)
+            sent_end_candidates = [pos for sep in (".", "!", "?", "\n") if (pos := text.find(sep, match.end())) != -1]
+            sent_end = min(sent_end_candidates) if sent_end_candidates else len(text)
+            if _INCOMPLETE_PRIVATE_MR_RE.search(text[sent_start:sent_end]):
+                continue
         return True
     return False
 

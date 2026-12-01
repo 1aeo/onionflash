@@ -149,6 +149,8 @@ def test_meta_impact_opener_detection_and_stripping():
     assert strip_meta_impact_opener(unhedged_issue, confidence="reported") == unhedged_issue
     unhedged_cant = "The report says relays can't connect."
     assert strip_meta_impact_opener(unhedged_cant, confidence="reported") == unhedged_cant
+    unhedged_sub_hedge = "The report says relays crash under load, although clients may recover."
+    assert strip_meta_impact_opener(unhedged_sub_hedge, confidence="reported") == unhedged_sub_hedge
 
 
 def test_bind_advisory_id_in_title_and_wiring(monkeypatch):
@@ -233,6 +235,20 @@ def test_bind_advisory_id_in_title_and_wiring(monkeypatch):
     assert refreshed["title"] == "Arti TROVE-2026-046: Malformed onion descriptor panic resolved"
     assert refreshed["why_it_matters"] == "arti-relay nodes can crash on malformed descriptors."
 
+    # Long bare TROVE title that cannot expand within 110 chars fails closed in refresh validation.
+    story_without_id = {**story_payload, "title": "Arti malformed onion descriptor panic"}
+    with pytest.raises(AnalysisError, match="canonical advisory ID") as err_generic:
+        refresh.validate_refreshed_prose(
+            {
+                "title": long_generic,
+                "summary": "Consolidated updates cover TROVE-2026-046 resolution.",
+                "why_it_matters": "",
+            },
+            story_without_id,
+            packet,
+        )
+    assert err_generic.value.code == "refresh.generic_advisory_id"
+
 
 def test_normalize_editorial_state_precision(monkeypatch):
     """Reject merged state on non-MR version-fix items and promote closed-as-fixed issues."""
@@ -267,18 +283,37 @@ def test_normalize_editorial_state_precision(monkeypatch):
     analyze._normalize_editorial_labels(cand, issue_ver, no_fixed_schema)
     assert cand["state"] == "developing"
 
-    # Keeps "merged" when MR ref (!123 or /merge_requests/) is present.
-    issue_with_mr = item(
+    # Keeps "merged" when MR ref (!123, `!1234`, or /merge_requests/) is present.
+    for mr_ref in ("Merged in !1234 and fixed in Tor 0.4.9.16.", "Merged in `!1234` and fixed in Tor 0.4.9.16."):
+        issue_with_mr = item(
+            kind="gitlab_issue",
+            upstream_state="closed",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44002",
+            title="Relay bug fixed",
+            content=mr_ref,
+            labels=[],
+        )
+        cand_mr = copy.deepcopy(draft_merged)
+        analyze._normalize_editorial_labels(cand_mr, issue_with_mr, analyze.SCHEMA)
+        assert cand_mr["state"] == "merged"
+
+    # Negated/pending fixed-in wording ("not yet fixed in ...") does not coerce to "fixed".
+    pending_fix_issue = item(
         kind="gitlab_issue",
-        upstream_state="closed",
-        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44002",
-        title="Relay bug fixed in !1234",
-        content="Merged in !1234 and fixed in Tor 0.4.9.16.",
+        upstream_state="opened",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44005",
+        title="Relay descriptor bug",
+        content="The bug is not yet fixed in Tor 0.4.9.16.",
         labels=[],
     )
-    cand_mr = copy.deepcopy(draft_merged)
-    analyze._normalize_editorial_labels(cand_mr, issue_with_mr, analyze.SCHEMA)
-    assert cand_mr["state"] == "merged"
+    cand_pending = analysis(
+        title="Tor descriptor bug",
+        summary="The bug is not yet fixed in Tor 0.4.9.16.",
+        why_it_matters="",
+        state="merged",
+    )
+    analyze._normalize_editorial_labels(cand_pending, pending_fix_issue, analyze.SCHEMA)
+    assert cand_pending["state"] == "merged"
 
     # 2. Closed gitlab_issue citing "closed as fixed" or "private fix MR" -> resolved becomes fixed.
     closed_fixed = item(
@@ -300,18 +335,22 @@ def test_normalize_editorial_state_precision(monkeypatch):
     w2.client = FakeLLM(draft_resolved)
     assert w2.analyze(closed_fixed)["state"] == "fixed"
 
-    # Closed duplicate / non-fix stays resolved.
-    closed_dup = item(
-        kind="gitlab_issue",
-        upstream_state="closed",
-        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44004",
-        title="Duplicate crash report",
-        content="Closed as duplicate of #44003.",
-        labels=[],
-    )
-    cand_dup = analysis(state="resolved")
-    analyze._normalize_editorial_labels(cand_dup, closed_dup, analyze.SCHEMA)
-    assert cand_dup["state"] == "resolved"
+    # Closed duplicate / non-fix or under-review private fix MR stays resolved.
+    for non_fix_content in (
+        "Closed as duplicate of #44003.",
+        "Closed as duplicate. A private fix MR is still under review.",
+    ):
+        closed_dup = item(
+            kind="gitlab_issue",
+            upstream_state="closed",
+            url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/44004",
+            title="Duplicate crash report",
+            content=non_fix_content,
+            labels=[],
+        )
+        cand_dup = analysis(state="resolved")
+        analyze._normalize_editorial_labels(cand_dup, closed_dup, analyze.SCHEMA)
+        assert cand_dup["state"] == "resolved"
 
 
 def test_tracker_summary_openers_deictic_time_and_analyze_wiring(monkeypatch):
@@ -550,18 +589,13 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert rev_mixed.calls == 2
         assert len(ref_mixed.client.bodies) == 2
 
-        # 5. Round 1 `hold` with empty criteria uses verdict reason fallback -> Round 2 fails -> held.refresh.review_rejected.
-        c_reason_fb = _seed_refreshable(store, slug="reason-fallback")
-        ref_reason_fb = refresh.StoryRefresher(cfg)
-        ref_reason_fb.client = FakeLLM(
+        # 5. Round 1 `hold` with empty failed criteria fails closed without invoking repair.
+        c_no_criteria = _seed_refreshable(store, slug="no-failed-criteria")
+        ref_no_criteria = refresh.StoryRefresher(cfg)
+        ref_no_criteria.client = FakeLLM(
             {
-                "title": "Arti reason-fallback stall",
+                "title": "Arti no-failed-criteria stall",
                 "summary": "Initial summary.",
-                "why_it_matters": "",
-            },
-            {
-                "title": "Arti reason-fallback stall",
-                "summary": "Repaired summary attempt.",
                 "why_it_matters": "",
             },
         )
@@ -577,13 +611,31 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
                         for c in review.CRITERIA
                     },
                     "verdict": "hold",
-                    "reason": "Summary omits milestone qualifier.",
                     "same_story": None,
                     "repair": None,
                 }
 
         rev_fb = _EmptyCriteriaHold()
-        out_fb = refresh.refresh_story(store, c_reason_fb, ref_reason_fb, rev_fb, LATER, policy_hash=policy)
-        assert out_fb == {"story_id": c_reason_fb["story_id"], "status": "held", "reason": "review_hold"}
-        assert rev_fb.calls == 2
-        assert len(ref_reason_fb.client.bodies) == 2
+        out_fb = refresh.refresh_story(store, c_no_criteria, ref_no_criteria, rev_fb, LATER, policy_hash=policy)
+        assert out_fb == {"story_id": c_no_criteria["story_id"], "status": "held", "reason": "review_hold"}
+        assert rev_fb.calls == 1
+        assert len(ref_no_criteria.client.bodies) == 1
+
+        # 6. Long generic TROVE headline in refresh triggers 1-shot repair before verification.
+        c_trove = _seed_refreshable(store, slug="trove-long", title="Arti TROVE-2026-046: Malformed descriptor panic")
+        ref_trove = refresh.StoryRefresher(cfg)
+        ref_trove.client = FakeLLM(
+            {
+                "title": "Arti TROVE: " + "x" * 95,
+                "summary": "Consolidated updates cover TROVE-2026-046 resolution.",
+                "why_it_matters": "",
+            },
+            {
+                "title": "Arti TROVE-2026-046: Malformed descriptor panic triaged",
+                "summary": "Consolidated updates cover TROVE-2026-046 triage.",
+                "why_it_matters": "",
+            },
+        )
+        out_trove = refresh.refresh_story(store, c_trove, ref_trove, ApprovingReviewer(), LATER, policy_hash=policy)
+        assert out_trove["status"] == "refreshed"
+        assert len(ref_trove.client.bodies) == 2
