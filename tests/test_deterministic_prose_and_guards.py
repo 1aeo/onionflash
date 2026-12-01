@@ -972,6 +972,14 @@ def test_edge_case_guards_labels_prose_repair_and_reconciliation():
     }
     assert "ungrounded_delivery" in final_holds(tb_delivery_cand, {"packet": tb_neg_pkt, "mode": "story"}, tb_neg_pkt)
 
+    tb_contrast_pkt = {
+        "sources": [{
+            **tb_issue_pkt["sources"][0],
+            "passages": [{"id": "S1:P1", "text": "Tor Browser users, not relay operators, will receive the fix."}],
+        }]
+    }
+    assert "ungrounded_delivery" not in final_holds(tb_delivery_cand, {"packet": tb_contrast_pkt, "mode": "story"}, tb_contrast_pkt)
+
     question_issue = {
         "kind": "gitlab_issue",
         "upstream_state": "closed",

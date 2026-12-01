@@ -581,7 +581,10 @@ _BROWSER_DELIVERY_NEG_RE = re.compile(
     re.IGNORECASE,
 )
 _BROWSER_DELIVERY_INNER_NEG_RE = re.compile(
-    r"\b(?:not|never|neither|nor|won['’]?t|doesn['’]?t|didn['’]?t|isn['’]?t|aren['’]?t)\b",
+    r"\b(?:(?:will|would|could|should|may|might|does|did|is|are|was|were)\s+(?:not|never)"
+    r"|won['’]?t|doesn['’]?t|didn['’]?t|isn['’]?t|aren['’]?t"
+    r"|never\s+(?:receiv|get|ship|includ|bundl|deliver)\w*"
+    r"|not\s+(?:yet\s+|(?:be|been)\s+)?(?:receiv|get|ship|includ|bundl|deliver)\w*)\b",
     re.IGNORECASE,
 )
 _BROWSER_DELIVERY_SENT_REJECT_RE = re.compile(

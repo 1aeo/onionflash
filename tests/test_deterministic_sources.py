@@ -1955,5 +1955,7 @@ def test_source_passage_dedup_proposals_refs_and_tails_speculative_guards():
     assert tails_advisory_target_version(speculative_tails) is None
     speculative_explicit_tails = {**speculative_tails, "content": "This issue may be fixed in Tails 6.8."}
     assert tails_advisory_target_version(speculative_explicit_tails) is None
+    mixed_shipped_tails = {**speculative_tails, "content": "This issue was fixed in Tails 6.8 and will be fixed in Tails 6.7.1."}
+    assert tails_advisory_target_version(mixed_shipped_tails) == "6.8"
     affirmative_tails = {**speculative_tails, "content": "Fixed in Tails 6.8."}
     assert tails_advisory_target_version(affirmative_tails) == "6.8"
