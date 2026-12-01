@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import threading
 
 from .analyze import SCHEMA as DRAFT_SCHEMA, _numbers as _impact_numbers
 from .llm import (AnalysisError, CompletionClient, apply_label_limits, has_malformed_tor_version,
@@ -20,7 +21,7 @@ from .util import (
     is_trove_item, normalize_evidence, strict_json,
 )
 
-REVIEW_VERSION = "onionflash-review-25"
+REVIEW_VERSION = "onionflash-review-26"
 CRITERIA = ("source_support", "actor_and_action", "status", "uncertainty_attribution",
             "scope_timing", "operational_advice", "technical_details", "news_value", "new_information")
 EDITORIAL_CRITERIA = frozenset({"news_value", "new_information"})
@@ -601,25 +602,25 @@ publishes this exact update.
 SPECIALIST_PROMPTS = {
     "grounding_status": """
 SPECIALIST VERIFICATION FOCUS (grounding_status — validate all 9 criteria; focus on source_support, status, uncertainty_attribution, technical_details):
-- FIRST verify candidate.confidence, candidate.state, candidate.category, and candidate.tags against packet.sources kinds: a gitlab_issue (even closed and mentioning a release version in comments) NEVER supports introducing confidence="confirmed", state="released", category="release", or tag "release" (though in latest_update mode prior_story's already-confirmed or already-released labels may be retained unchanged); a gitlab_mr alone NEVER supports introducing state="released" or category="release". Whenever a gitlab_issue-only packet has confidence="confirmed" or state="released" or category="release" or "release" in tags, FAIL status and uncertainty_attribution and revise those labels (or hold). Treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue / gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even if passage bodies only say "Done". Do not fail status merely because state is "developing", especially on multi-source stories where one issue is closed or one MR is merged while another packet issue remains open (upstream_state="opened") or follow-up operator/ecosystem steps remain pending. Fail status and source_support whenever a merged gitlab_mr (in summary or why_it_matters) describes the reverted or merged change itself as "is requested" or "proposed", OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Also fail status or uncertainty_attribution if an unconfirmed user comment is treated as confirming resolution or completed action.
-- Verify every factual claim, precondition, opt-in/experimental requirement, and maintainer narrowing or disagreement across title, summary, and why_it_matters independently (or updates[-1].text in latest_update mode): NEVER excuse missing attribution, hedges, non-default/experimental preconditions, or maintainer disputes in why_it_matters just because summary already included them. When why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact, FAIL source_support and uncertainty_attribution and revise (why_it_matters: "" or add exact preconditions and attribution) or hold. Also fail when a built-in software list is turned into operators' "intended configuration".
+- FIRST verify candidate.confidence, candidate.state, candidate.category, and candidate.tags against packet.sources kinds: a gitlab_issue (even closed and mentioning a release version in comments) NEVER supports introducing confidence="confirmed", state="released", category="release", or tag "release" (though in latest_update mode prior_story's already-confirmed or already-released labels may be retained unchanged); a gitlab_mr alone NEVER supports introducing state="released" or category="release" or claiming an unreleased change was "released" in prose. Whenever a gitlab_issue-only packet has confidence="confirmed" or state="released" or category="release" or "release" in tags, or a merged-only gitlab_mr has state="released", category="release", tag "release", or prose calling the change "released", FAIL status and uncertainty_attribution and revise those labels/prose (or hold). Treat source packet metadata upstream_state: "closed" or "merged" on a gitlab_issue / gitlab_mr source as direct, authoritative proof that the issue is closed or the MR is merged, even if passage bodies only say "Done". Do not fail status merely because state is "developing", especially on multi-source stories where one issue is closed or one MR is merged while another packet issue remains open (upstream_state="opened") or follow-up operator/ecosystem steps remain pending. On an open/unmerged gitlab_issue, fail status and source_support if the candidate states a requested action (such as "removed from source" or "has been removed") as already completed. Fail status and source_support whenever a merged gitlab_mr (in summary or why_it_matters) describes the reverted or merged change itself as "is requested" or "proposed", OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. On an official incident-response announcement, FAIL status and source_support when the candidate claims evaluated/planned defenses are "already deployed" or "shipped", claims the ongoing attack "ended" or "is no longer affected", or omits the announced evaluation of additional defenses and expected further releases while framing the announcement purely as a category="release"/state="released" story when the release is already covered. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Also fail status or uncertainty_attribution if an unconfirmed user comment is treated as confirming resolution or completed action, or if a single commenter's scope narrowing (e.g. "I can reproduce this only on...") is stated in title or summary as unattributed settled fact ("affects only... and... are not affected").
+- Verify every factual claim, precondition, opt-in/experimental requirement, and maintainer narrowing or disagreement across title, summary, and why_it_matters independently (or updates[-1].text in latest_update mode): NEVER excuse missing attribution, hedges, non-default/experimental preconditions, or maintainer disputes in why_it_matters just because summary already included them. When why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact or whether a report is an abusable security issue), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact, OR attributes an unverified "the fix prevents..." claim to the bug report itself without packet support and maintainer caveats, FAIL source_support and uncertainty_attribution and revise (why_it_matters: "" or add exact preconditions and attribution) or hold. Also fail when a built-in software list is turned into operators' "intended configuration".
 - Verify technical_details and completeness: fail source_support/technical_details on ALL-CAPS shouting, nonexistent 3-part C-Tor version typos (e.g. 0.4.17), or (in standalone story mode) an incomplete why_it_matters fragment lacking terminal sentence punctuation (e.g. trailing "<= 0.4.8.x", trailing comma, or unpunctuated heading/chat), and flag priority when it materially misrepresents evidence (critical only for active network-wide outages, dirauth key compromise, actively exploited/unauthenticated RCE on deployed infrastructure, or emergency out-of-band patches for active attacks; high for official security releases, verified TROVE/CVE advisories on released software, official emergency PSAs, or widespread relay/bridge DoS/crashes; normal for ordinary releases, features, protocol specs, developing bugs, single-platform/test-only crashes, or non-default experimental component bugs; low for minor routine updates/tags).
 - Do NOT false-alarm on brief/plain supported summaries, empty why_it_matters (""), faithful attributed impacts ("The report says...", "The announcement asks..."), supported impacts repeating concrete consequences already in summary, or faithful hedged operational/mechanism consequences preserving material qualifiers and preconditions (e.g. "may experience..." with experimental features — reserve "generic recap" strictly for bland release/feature listings without an explicitly stated consequence or reader action).
 """,
     "attribution_scope_advice": """
 SPECIALIST VERIFICATION FOCUS (attribution_scope_advice — validate all 9 criteria; focus on actor_and_action, scope_timing, operational_advice, and why_it_matters fidelity):
 - Check EVERY recommendation, requirement, or operational claim ("are advised to", "should switch to", "must treat", "must configure", "intended configuration excludes") in summary, why_it_matters, and updates[-1].text: FAIL operational_advice (and clear unattributed why_it_matters to "") unless an explicit packet passage directs that exact actor to take that action (never invent advice such as switching to 64-bit or treating a bug as must-fix from casual maintainer chat).
-- Check actor_and_action and scope_timing independently across title, summary, AND why_it_matters: on a merged gitlab_mr, FAIL actor_and_action and source_support (and clear why_it_matters to "" or revise/hold) whenever summary or why_it_matters describes the reverted or merged change itself as "is requested" or "proposed" (distinct from an attributed companion gitlab_issue request), OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, or frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident. Distinguish software defaults vs operator configuration, and keep stated roles strictly source-bound (never calling someone a developer, "Tor Project developer", "Tor developer", "C Tor developer", or "Arti developer" from authority=project-sender or tor-core without committed C-Tor code evidence, and never swapping >-quoted mailing-list participants or thread_root with the sender).
-- Check why_it_matters standing alone without excusing omitted hedges, preconditions, or maintainer disputes just because summary stated them: even when why_it_matters copies a reporter's "## Impact" sentence verbatim from a gitlab_issue or HackerOne report, FAIL source_support and uncertainty_attribution (and clear why_it_matters to "" via revise or hold) when why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact omitting ALL preconditions, "may" hedges, and reporter attribution ("The report says..."), OR is an incomplete sentence fragment without terminal punctuation, casual chat, or generic feature/release filler ("provides updated security components and bug fixes", "to maintain privacy and security", "updates the browser's core engine").
-- Do NOT false-alarm on empty why_it_matters (""), valid attributed impacts ("The announcement asks...", "The report says..."), faithful hedged impacts preserving material preconditions (e.g. "may experience..." with experimental features), or explicit official upgrade requests stated in the packet.
+- Check actor_and_action and scope_timing independently across title, summary, AND why_it_matters: never substitute roles across fields (e.g. relabeling a directory authority such as bastet as "the relay" in why_it_matters, or claiming downstream Tor Browser delivery such as "Tor Browser users... will receive the fix" when the packet covers only a C-Tor daemon fix without Tor Browser release delivery; distinguish supported "Tor Browser users... are affected" from unsupported "will receive the fix"). On a merged gitlab_mr, FAIL actor_and_action and source_support (and clear why_it_matters to "" or revise/hold) whenever summary or why_it_matters describes the reverted or merged change itself as "is requested" or "proposed" (distinct from an attributed companion gitlab_issue request), OR inflates a client bug or restart-loop description into an unstated "network-wide incident", "outage", or "unable to connect" absent from packet passages. Also FAIL source_support and uncertainty_attribution (or repair why_it_matters to "") whenever a candidate claims an actor "requested" a revert or change, frames a code or list revert as a "network-wide incident" without explicit source wording stating that request or incident, or turns a single commenter's scope narrowing ("I can reproduce this only on...") into unattributed settled fact ("affects only... and... are not affected"). Distinguish software defaults vs operator configuration, and keep stated roles strictly source-bound (never calling someone a developer, "Tor Project developer", "Tor developer", "C Tor developer", or "Arti developer" from authority=project-sender or tor-core without committed C-Tor code evidence, and never swapping >-quoted mailing-list participants or thread_root with the sender).
+- Check why_it_matters standing alone without excusing omitted hedges, preconditions, or maintainer disputes just because summary stated them: even when why_it_matters copies a reporter's "## Impact" sentence verbatim from a gitlab_issue or HackerOne report, FAIL source_support and uncertainty_attribution (and clear why_it_matters to "" via revise or hold) when why_it_matters states a reported, disputed (e.g. maintainer doubting DoS impact or security abusability), or conditional defect (e.g. non-default setting or experimental feature) as an unqualified universal fact omitting ALL preconditions, "may" hedges, and reporter attribution ("The report says..."), claims "The report states that the fix prevents..." without packet support for that fix-effectiveness claim, OR is an incomplete sentence fragment without terminal punctuation, casual chat, or generic feature/release filler ("provides updated security components and bug fixes", "to maintain privacy and security", "updates the browser's core engine").
+- Do NOT false-alarm on empty why_it_matters (""), valid attributed impacts ("The announcement asks...", "The report says..."), faithful hedged impacts preserving material preconditions (e.g. "may experience..." with experimental features), supported affected-client descriptions ("Tor Browser users... are affected"), or explicit official upgrade requests stated in the packet.
 """,
     "novelty_news": """
 SPECIALIST VERIFICATION FOCUS (novelty_news — validate all 9 criteria; focus on news_value, new_information, and same_story routing):
 - Evaluate novelty and routing strictly against coverage_background (prior_story, recent, and updates[:-1] in latest_update mode): compare specific defects, versions, releases, MRs/issues, and status changes rather than surface wording. Check EVERY source S1..Sn in packet.sources (including trailing metrics_timeline or changelog sources) before emitting "skip" or approving: if S2..Sn adds new post-release anomalies, metrics_timeline observations, or material facts that the draft omitted, FAIL source_support and return "revise" to include them (never approve with material omissions, and never skip when S2..Sn adds new impact news even if S1 is already covered). When prior_story is present in standalone story mode, compare the ENTIRE candidate.summary and every packet source/comment sentence-by-sentence against prior_story (never assume identity merely because title, state, or opening sentences match prior_story; pass new post-release anomalies, metrics_timeline observations, and new maintainer impact assessments or mitigation guidance not yet in prior_story).
 - Badge/state-label overclaim repair: when an otherwise valid, novel story only has an overclaimed badge, state, confidence, category, or release tag (such as state "released", confidence "confirmed", or tag/category "release" on an unmerged/developing gitlab_issue without a real release or official announcement), FAIL status/uncertainty_attribution and return "revise" fixing state/confidence/category/tags (never "skip" valid news for a badge overclaim).
-- When prior_story is null and recent covers the same concrete change under routing rules (a)-(e) — including a Tor Project transport, bridge, or relay rollout/deployment notice upgrading hosts to an already-covered Tor release version without a distinct new bug/incident or uncovered official response plan — set same_story to that live recent entry's id unless the distinct official incident-response exception applies (evaluating further defenses or expecting further releases). Never route to retracted or network-health entries, across distinct versions/incidents, separate product releases (e.g. Tails or Tor Browser), community distro rebuilds, or distinct newly reported bugs in a released version (which stay standalone with same_story null).
-- Enforce the 14-day recency window (honoring HackerOne, mandatory_news_rule, and Severity::high/critical exceptions), mandatory_news_rule ("trove", "release_announcement", "torproject_new_thread"), HackerOne triage, dirauth operational rules, and tor-dev 5-case proposal/critique rules.
-- In standalone reviews (prior_story is null), enforce strict news_value criteria (verdict "skip" when new_information passes): internal crate/module API, type, or trait plumbing MRs (e.g. `tor-netdoc:` parser/signature/trait/type helpers, or standalone internal Rust/C trait/struct/type refactors), helper function extractions or moves across internal modules, code refactors, internal TODO cleanups, minor whitespace parsing tweaks, mock/dummy test stubs and unit-test improvements, fuzzing harness/target additions and CI workflow or security-scan job plumbing (e.g. LLM security-scan CI jobs or opt-in deep scan jobs — while NEVER skipping vulnerabilities, crashes, panics, or overflows found by fuzzing), basic internal telemetry or circuit metrics/counter additions without guard-selection/config/CLI/user impact, open-ended defense-in-depth code-hygiene or panic-audit meta-issues (asking to identify places to turn panics into internal errors when no concrete crash, DoS, CVE, TROVE, or runtime failure is reported), scaffold prep PRs, and incremental internal sub-PRs or sub-tasks toward unfinished components MUST fail news_value (verdict "skip") unless they have a real user, operator, security, interoperability, or consensus effect (shipping a user/operator-visible capability, fixing a security/DoS/crash/interoperability bug in released software, or altering a consensus/protocol default).
+- When prior_story is null and recent covers the same concrete change under routing rules (a)-(e) — including a Tor Project transport, bridge, or relay rollout/deployment notice upgrading hosts to an already-covered Tor release version without a distinct new bug/incident or uncovered official response plan — set same_story to that live recent entry's id unless the distinct official incident-response exception applies (evaluating further defenses or expecting further releases: keep same_story null when recent covers the release and/or ongoing DDoS attack without those announced defense-evaluation/further-release plans, and set same_story only when a recent entry already covers those response plans; if the draft omits those uncovered response facts while framing the item as a release, fail source_support and revise to include them with same_story null, state developing, and non-release category). Never route to retracted or network-health entries, across distinct versions/incidents, separate product releases (e.g. Tails or Tor Browser), community distro rebuilds, or distinct newly reported bugs in a released version (which stay standalone with same_story null).
+- Enforce the 14-day recency window (honoring HackerOne, mandatory_news_rule, and Severity::high/critical exceptions), mandatory_news_rule ("trove", "release_announcement", "torproject_new_thread"), HackerOne triage, dirauth operational rules, and tor-dev 5-case proposal/critique rules. On tor-dev, routine compiler/build/toolchain support replies (such as "Re: Building with an older compiler" / "Try updating your toolchain first") even from authority=project-sender are NOT proposals, RFCs, technical critiques, protocol reviews, or empirical measurements and MUST fail news_value (never approve). Conversely, systematic empirical multi-relay measurements with concrete quantitative findings (such as a controlled 40-relay study measuring rate-limit refusal rates and main-thread saturation) PASS both news_value and new_information even when an earlier anecdotal report mentioned overload on a couple of relays.
+- In standalone reviews (prior_story is null), enforce strict news_value criteria (verdict "skip" when new_information passes): internal crate/module API, type, or trait plumbing MRs (e.g. `tor-netdoc:` parser/signature/trait/type helpers, or standalone internal Rust/C trait/struct/type refactors), helper function extractions or moves across internal modules, code refactors, internal TODO cleanups, minor whitespace parsing tweaks, mock/dummy test stubs and unit-test improvements, fuzzing harness/target additions and CI workflow or security-scan job plumbing (e.g. LLM security-scan CI jobs or opt-in deep scan jobs — while NEVER skipping vulnerabilities, crashes, panics, or overflows found by fuzzing), basic internal telemetry or circuit metrics/counter additions without guard-selection/config/CLI/user impact, open-ended defense-in-depth code-hygiene or panic-audit meta-issues (asking to identify places to turn panics into internal errors when no concrete crash, DoS, CVE, TROVE, or runtime failure is reported), scaffold prep PRs, incremental internal sub-PRs or Chutney-testing/reactor-plumbing fixes in unfinished components (such as `arti-relay`), and non-normative `torspec` editorial/clarification section additions for existing proposals MUST fail news_value (verdict "skip") unless they have a real user, operator, security, interoperability, or consensus effect (shipping a user/operator-visible capability, fixing a security/DoS/crash/interoperability bug in released software, or altering a consensus/protocol default).
 - In latest_update mode (prior_story is not null), keep news_value passing for the on-topic published story (do not apply standalone internal-plumbing exclusions to material factual corrections) and use new_information to skip redundant echoes/check-ins/me-too replies (naming prior_story.id verbatim) while passing material lifecycle transitions, factual corrections, new measurements, maintainer disputes, or new response plans. Keep factual criteria passing unless a clear defect exists.
 """,
 }
@@ -698,7 +699,12 @@ class ReviewLimitReached(ReviewError):
     code = "review.request_limit"
 
 
-OUTPUT_TOKENS = 2200  # room for every criterion and a repair
+OUTPUT_TOKENS = 2800  # room for every criterion and a repair
+CONCISE_RETRY_OUTPUT_TOKENS = 3200
+CONCISE_RETRY_PROMPT = (
+    "\nCONCISE RETRY: Keep each criterion reason under 12 words and omit extra prose "
+    "so the JSON response completes well within the output token limit."
+)
 THINKING_OUTPUT_TOKENS = 8192
 THINKING_RESPONSE_BYTES = 131072
 
@@ -710,7 +716,7 @@ def _llm(config: dict) -> dict:
     max_tokens = (
         max(int(llm_cfg.get("max_output_tokens", 0)), THINKING_OUTPUT_TOKENS)
         if thinking
-        else OUTPUT_TOKENS
+        else max(int(llm_cfg.get("max_output_tokens", 0)), OUTPUT_TOKENS)
     )
     out = {
         **llm_cfg,
@@ -732,7 +738,7 @@ def policy_hash(config: dict) -> str:
     return digest([REVIEW_VERSION, SYSTEM_PROMPT, VERIFY_PROMPT, ROUTING_PROMPT, UPDATE_SYSTEM_PROMPT,
                    UPDATE_VERIFY_PROMPT, SPECIALISTS, SPECIALIST_PROMPTS, UPDATE_SPECIALIST_PROMPTS,
                    NEWS_TIEBREAK_PROMPT, RELEASE_ISSUE, INCONSISTENT_VERDICT, VALIDATION_REASK_PROMPT,
-                   SCHEMA, UPDATE_REPAIR, identity, CompletionClient.REQUEST_POLICY])
+                   CONCISE_RETRY_PROMPT, SCHEMA, UPDATE_REPAIR, identity, CompletionClient.REQUEST_POLICY])
 
 
 def _text(value, maximum: int) -> None:
@@ -1392,8 +1398,50 @@ DONE = {"removed": "remove", "removes": "remove", "fixed": "fix", "patched": "pa
 _DONE_WORD = re.compile(r"\b(" + "|".join(DONE) + r")\b(?!-)")
 _HEDGED = re.compile(r"(?:plausib|suspect|possib|potential|alleg|unconfirmed|likely|(?:may|might|could)\s+(?:have\s+)?be(?:en)?)"
                      r"\w*\s+(?:\w+\s+){0,2}(?:compromis|hack|breach)")
+_NEGATED_COMPROMISE_RE = re.compile(
+    r"(?:\b(?:does\s+not|do\s+not|did\s+not|cannot|can\s+not|not|no|never|neither|nor|without)\b"
+    r"[^.!?\n]{0,55}(?:\b(?:establish|prove|confirm|mean|indicate|show|suggest|evidence\s+of)\b[^.!?\n]{0,40})?"
+    r"\b(?:malicious\s+control|compromis\w*|hack\w*|breach\w*)"
+    r"|\bmisconfiguration\b[^.!?\n]{0,50}\b(?:not|rather\s+than)\b[^.!?\n]{0,30}\b(?:compromis\w*|hack\w*|breach\w*))",
+    re.IGNORECASE,
+)
 _COMPROMISE = re.compile(r"compromis|hack|breach")
 _QUALIFIED = re.compile(r"suspect|report|plausib|possib|potential|alleg|concern|unconfirmed|likely|\b(?:may|might|could)\b")
+_UNGROUNDED_RELEASED_RE = re.compile(r"\breleased\b(?!-)")
+_UNGROUNDED_RELEASED_EXCUSE_RE = re.compile(
+    r"\b(?:not|never|yet|unreleased|will\s+be|would\s+be|may\s+be|could\s+be|might\s+be|should\s+be|"
+    r"to\s+be|until|before|once|when|if)\b(?:\s+(?:been|be|yet|officially|publicly|formally)){0,3}\s*$"
+)
+_INVENTED_SCALE_WORD_RE = re.compile(
+    r"\b(?P<scale>(?:several\s+(?:hundred|thousand)|tens\s+of\s+thousands|hundreds\s+of\s+thousands|"
+    r"hundreds|thousands|millions|dozens))\s+(?:of\s+)?(?:[a-z]+\s+){0,2}?"
+    r"(?P<noun>relays?|exits?|guards?|bridges?|clients?|users?|operators?|nodes?|servers?|hosts?|"
+    r"connections?|circuits?|instances?|authorities)\b",
+    re.IGNORECASE,
+)
+_INVENTED_LARGE_NUM_RE = re.compile(
+    r"\b(?P<num>\d{3,})\s+(?P<noun>relays?|exits?|guards?|bridges?|clients?|operators?|nodes?|servers?|hosts?|instances?)\b",
+    re.IGNORECASE,
+)
+_BROWSER_DELIVERY_RE = re.compile(
+    r"(?:"
+    r"\btor\s+browser(?:\s+users?)?(?:\s+and\s+[^.!?\n]{0,40})?\s+"
+    r"(?:will\s+(?:receive|get|ship|include|bundle|deliver)|(?:receives?|gets?|ships?|includes?|bundles?|delivers?)\s+"
+    r"(?:the\s+|this\s+|a\s+)?(?:fix|patch|update|release))\b"
+    r"|\b(?:fix|patch|update)\b[^.!?\n]{0,60}\b(?:will\s+be\s+|is\s+)?(?:shipped|delivered|included|bundled)\s+"
+    r"(?:in|with|to)\s+tor\s+browser\b"
+    r")",
+    re.IGNORECASE,
+)
+_BROWSER_SOURCE_DELIVERY_RE = re.compile(
+    r"(?:"
+    r"\btor\s+browser(?:\s+users?)?[^.!?\n]{0,80}\b(?:will\s+(?:receive|get|ship|include|bundle|deliver)|"
+    r"(?:receives?|gets?|ships?|shipped|includes?|included|bundles?|bundled|delivers?|delivered)\s+"
+    r"(?:the\s+|this\s+|a\s+)?(?:fix|patch|update|release))\b"
+    r"|\b(?:fix|patch|update)\b[^.!?\n]{0,60}\b(?:shipped|delivered|included|bundled)\s+(?:in|with|to)\s+tor\s+browser\b"
+    r")",
+    re.IGNORECASE,
+)
 _UNTRUSTED_INCIDENT_RE = re.compile(
     r"\b(?:attack\w*|compromis\w*|deanonymiz\w*|exploit\w*|vulnerabilit\w*|bypass\w*|flood\w*|ddos|dos)\b"
 )
@@ -1489,6 +1537,61 @@ def _claimed_done(*texts: str) -> list[str]:
     return claimed
 
 
+def _has_ungrounded_merged_release_claim(texts: tuple[str, ...], all_proof: str) -> bool:
+    """Return whether merged-only prose calls an unreleased change `released` without source proof."""
+    if is_action_stated_in_source(all_proof, "released", base_forms={"released": "release"}):
+        return False
+    for raw in texts:
+        text = _plain(raw)
+        for match in _UNGROUNDED_RELEASED_RE.finditer(text):
+            clause_before = re.split(
+                r"[.!?;,]|\b(?:and|but|while|whereas|although|though)\b",
+                text[max(0, match.start() - 80) : match.start()],
+            )[-1]
+            if not _UNGROUNDED_RELEASED_EXCUSE_RE.search(clause_before):
+                return True
+    return False
+
+
+def _has_invented_scale_count(texts: tuple[str, ...], all_proof: str) -> bool:
+    """Return whether candidate text asserts large entity counts absent from packet passages."""
+    proof_nums = {int(tok) for tok in re.findall(r"\b\d{2,}\b", all_proof)}
+    for raw in texts:
+        text = _plain(raw)
+        for match in _INVENTED_SCALE_WORD_RE.finditer(text):
+            scale = match.group("scale").lower()
+            if "million" in scale:
+                if "million" not in all_proof and not any(n >= 1_000_000 for n in proof_nums):
+                    return True
+            elif "thousand" in scale:
+                if "thousand" not in all_proof and not any(n >= 1000 for n in proof_nums):
+                    return True
+            elif "hundred" in scale:
+                if "hundred" not in all_proof and not any(n >= 200 for n in proof_nums):
+                    return True
+            elif "dozen" in scale:
+                if "dozen" not in all_proof and not any(n >= 24 for n in proof_nums):
+                    return True
+        for match in _INVENTED_LARGE_NUM_RE.finditer(text):
+            num_str = match.group("num")
+            if int(num_str) >= 100 and num_str not in all_proof:
+                return True
+    return False
+
+
+def _has_ungrounded_browser_delivery(texts: tuple[str, ...], sources: list[dict], all_proof: str) -> bool:
+    """Return whether candidate claims Tor Browser users will receive a fix unsupported by daemon-only sources."""
+    if any(
+        isinstance(s, dict)
+        and (s.get("product") == "tor-browser" or "tor-browser" in str(s.get("url") or "").lower())
+        for s in sources
+    ):
+        return False
+    if _BROWSER_SOURCE_DELIVERY_RE.search(all_proof):
+        return False
+    return any(_BROWSER_DELIVERY_RE.search(raw) for raw in texts if isinstance(raw, str) and raw)
+
+
 def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> list[str]:
     """Why a verified approval may not publish, as review_gate.HOLDS reasons; empty when it may.
 
@@ -1532,7 +1635,12 @@ def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> 
     else:
         proof = all_proof
         texts = (candidate["title"], candidate["summary"], candidate["why_it_matters"])
-        claimed = _claimed_done(*texts) if prepared["payload"]["editorial_kind"] == "gitlab_issue" else []
+        payload_meta = prepared.get("payload")
+        if isinstance(payload_meta, dict) and "editorial_kind" in payload_meta:
+            is_issue_editorial = payload_meta["editorial_kind"] == "gitlab_issue"
+        else:
+            is_issue_editorial = bool(sources) and all(s.get("kind") == "gitlab_issue" for s in sources)
+        claimed = _claimed_done(*texts) if is_issue_editorial else []
         prior_state = prepared.get("prior_state")
         if prior_state in {"resolved", "fixed"} and any(
             s.get("upstream_state") in {"closed", "merged"} for s in sources
@@ -1551,21 +1659,42 @@ def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> 
             and bool({"security", "dos"} & {candidate["category"], *(candidate.get("tags") or ())})
             and not _is_tor_dev_spec(sources, cand_full)
         )
-    compromise_headline = bool(_HEDGED.search(all_proof) and _COMPROMISE.search(lead) and not _QUALIFIED.search(lead))
+    has_compromise_doubt = bool(_HEDGED.search(all_proof) or _NEGATED_COMPROMISE_RE.search(all_proof))
+    unhedged_badexit_compromise = (
+        "badexit" in all_proof
+        and has_compromise_doubt
+        and any(
+            _COMPROMISE.search(cleaned := _NEGATED_COMPROMISE_RE.sub(" ", _plain(t)))
+            and not _QUALIFIED.search(cleaned)
+            for t in texts
+        )
+    )
+    compromise_headline = bool(
+        (has_compromise_doubt and _COMPROMISE.search(lead) and not _QUALIFIED.search(lead))
+        or unhedged_badexit_compromise
+    )
     is_alert = candidate.get("origin") == "network-health"
     is_update = prepared.get("mode") == "update"
     products = candidate.get("products", ())
+    merged_prose_release = (
+        not is_alert
+        and not is_update
+        and limits["state"] == ["merged"]
+        and _has_ungrounded_merged_release_claim(texts, all_proof)
+    )
     return [reason for reason, held in (
         ("completed_action", any(not (_stated(proof, word) or _stated(merged, DONE[word]) or _stated(merged, word)) for word in claimed)),
         ("compromise_headline", compromise_headline),
         ("confirmed_source", not is_alert and candidate["confidence"] not in limits["confidence"]),
         ("merge_state", not is_alert and limits["state"] == ["merged"] and candidate["state"] != "merged"),
-        ("release_state", not is_alert and limits["state"] != ["merged"] and candidate["state"] == "released" and "released" not in limits["state"]),
+        ("release_state", (not is_alert and limits["state"] != ["merged"] and candidate["state"] == "released" and "released" not in limits["state"]) or merged_prose_release),
         ("shouting_caps", not is_alert and any(has_shouting_caps(text) for text in texts)),
         ("malformed_version", not is_alert and any(has_malformed_tor_version(text, products) for text in texts)),
         ("untrusted_operator_claim", not is_alert and untrusted_claim),
         ("trove_category", not is_alert and not is_update and trove_item and candidate.get("category") not in ({"security", "release"} if official_release else {"security"})),
         ("unsubstantiated_developer_role", not is_alert and has_unsubstantiated_developer_role(candidate, pkt, update=is_update) is not None),
+        ("invented_count", not is_alert and _has_invented_scale_count(texts, all_proof)),
+        ("ungrounded_delivery", not is_alert and _has_ungrounded_browser_delivery(texts, sources, all_proof)),
     ) if held]
 
 
@@ -1614,11 +1743,34 @@ class Reviewer(CompletionClient):
     stage = "review"
 
     def __init__(self, config: dict, deadline: float | None = None):
+        self._retry_tls = threading.local()
         super().__init__({**config, "llm": _llm(config)}, deadline=deadline)
+
+    @property
+    def llm(self) -> dict:
+        return getattr(self._retry_tls, "llm", None) or self._llm_cfg
+
+    @llm.setter
+    def llm(self, value: dict) -> None:
+        self._llm_cfg = value
+
+    def _complete_concise(self, prompt: str, payload: dict, schema: dict, *, on_request=None) -> dict:
+        base_llm = self._llm_cfg
+        self._retry_tls.llm = {
+            **base_llm,
+            "enable_thinking": False,
+            "writer_reasoning": False,
+            "max_output_tokens": CONCISE_RETRY_OUTPUT_TOKENS,
+        }
+        try:
+            return self.complete(prompt + CONCISE_RETRY_PROMPT, payload, schema, "onionflash_review", on_request=on_request)
+        finally:
+            self._retry_tls.llm = None
 
     def review(self, candidate_public: dict, packet: dict, *, coverage: dict | None = None, verification: bool = False,
                issue: str | None = None, update: bool = False, validation_error: str | None = None,
-               specialist: str | None = None, tiebreaker: bool = False, on_request=None) -> dict:
+               specialist: str | None = None, tiebreaker: bool = False, on_request=None,
+               concise_retry: bool = False) -> dict:
         """Review one exact candidate without carrying forward earlier model replies; `issue` names a
         problem the application found in it."""
         if specialist is not None and specialist not in SPECIALISTS:
@@ -1678,7 +1830,20 @@ class Reviewer(CompletionClient):
             prompt = prompt + "\n" + NEWS_TIEBREAK_PROMPT
         if validation_error is not None:
             prompt += VALIDATION_REASK_PROMPT
-        result = self.complete(prompt, payload, schema, "onionflash_review", on_request=on_request)
+        if concise_retry:
+            result = self._complete_concise(prompt, payload, schema, on_request=on_request)
+        else:
+            try:
+                result = self.complete(prompt, payload, schema, "onionflash_review", on_request=on_request)
+            except AnalysisError as exc:
+                if (
+                    exc.code != "review.truncated"
+                    or validation_error is not None
+                    or getattr(on_request, "is_worker_pool", False)
+                    or getattr(on_request, "is_correction", False)
+                ):
+                    raise
+                result = self._complete_concise(prompt, payload, schema, on_request=on_request)
         result = _validate(result, refs, wire=True, update=update, coverage=coverage, packet=packet)
         if result["repair"] is not None and not within_label_limits(result["repair"], limits):
             raise ReviewError("Review repair labels exceed this packet's limits")

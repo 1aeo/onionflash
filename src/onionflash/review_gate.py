@@ -72,6 +72,8 @@ HOLDS = {
     "untrusted_operator_claim": "an uncorroborated mailing-list incident claim needs a trusted source",
     "unsubstantiated_developer_role": "the candidate invents a developer title unsupported by the packet",
     "trove_category": "a verified TROVE advisory must be categorized as security",
+    "invented_count": "the candidate states a large scale count absent from its sources",
+    "ungrounded_delivery": "the candidate claims downstream product delivery unsupported by its sources",
 }
 
 
@@ -893,6 +895,7 @@ class ReviewRequests:
             """Track durable request slot reservations and transport outcomes for one call."""
 
             previous = None
+            is_correction = bool(correction)
 
             def __call__(self, delta):
                 state = requests.state
@@ -1679,10 +1682,12 @@ _PURE_ACK_RE = re.compile(
     r"(?:many\s+|hi[,.]?\s*)?(?:thanks?(?:\s+(?:a\s+lot|very\s+much|everyone|all))?|"
     r"thank\s+you(?:\s+(?:very\s+much|all))?|\+1|lgtm|ack|bumped?|ping|me\s+too|"
     r"same\s+here|agreed|works\s+for\s+me|verified|done|ok(?:ay)?|looks\s+good(?:\s+to\s+me)?|"
-    r"no\s+(?:news|changes?|updates?|issues?)(?:\s+here)?|following|subscribed|bump|"
+    r"no\s+(?:news|changes?|updates?|issues?)(?:\s+here)?|"
+    r"(?:following|watching)(?:\s+(?:this|along|the)(?:\s+(?:issue|thread|ticket|bug|progress))?)?|"
+    r"subscrib(?:ed|ing(?:\s+(?:here\s+)?to\s+follow(?:\s+progress)?)?)|bump|"
     r"test(?:ing)?(?:\s+post)?(?:\s*,?\s*please\s+ignore)?)"
     r"\s*[,!.:;)]*\s*"
-    r")+(?:for\s+(?:the\s+)?(?:update|report|info|feedback|reply|testing)[!.,]*)?$",
+    r")+(?:for\s+(?:the\s+)?(?:update|report|info|feedback|reply|filing(?:\s+this\s+report)?|testing)[!.,]*)?$",
     re.I,
 )
 _PROTECTED_LABELS = frozenset({"security", "regression", "critical", "severity::high", "severity::critical"})
@@ -1764,11 +1769,312 @@ def _security_disclosure(item: dict) -> bool:
     return "security" in labels and bool(labels & HIGH_SECURITY_SEVERITIES)
 
 
+_STALE_RELEASE_FIXED_RE = re.compile(
+    r"(?:"
+    r"\b(?:fixed|listed\s+as\s+(?:being\s+)?fixed|resolved|addressed|closed)\b[^.!?\n]{0,60}?\b(v?(?:0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+))\b"
+    r"|\b(v?(?:0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+))\s+release\b"
+    r")",
+    re.I,
+)
+_STALE_RELEASE_REOPEN_RE = re.compile(
+    r"\b(?:reopened|re-opened|regression\s+in|still\s+(?:affected|broken)\s+in|not\s+fixed\s+in\s+v?\d+\.\d+)\b",
+    re.I,
+)
+_ALL_POINT_VERSION_RE = re.compile(r"(?<!\d\.)\bv?(0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+)\b(?!\.\d)")
+_LOW_SIGNAL_SECURITY_GUARD_RE = re.compile(
+    r"\b(?:"
+    r"security|vulnerabilit\w*|exploit\w*|deanonymiz\w*|out[- ]of[- ]bounds|use[- ]after[- ]free|"
+    r"buffer\s+overflow|remote\s+code|auth(?:entication|orization)[- ]bypass\w*|dos|ddos|"
+    r"denial[- ]of[- ]service|breaking\s+change|api\s+break|"
+    r"by\s+default|new\s+default|(?:chang|switch|alter)\w*\s+(?:the\s+)?default|"
+    r"(?:user|operator)[- ]visible|cli\s+flag|command[- ]line|torrc|config(?:uration)?\s+option"
+    r")\b",
+    re.I,
+)
+_LOW_SIGNAL_ARTI_CHUTNEY_RE = re.compile(r"\bchutney\s+testing\b", re.I)
+_LOW_SIGNAL_ARTI_REACTOR_RE = re.compile(r"\b(?:arti[- ]?relay|reactor|waker|todo!\(\))\b", re.I)
+_LOW_SIGNAL_ARTI_RELAY_TITLE_RE = re.compile(r"^(?:arti[- ]?relay|relay)\s*:", re.I)
+_LOW_SIGNAL_ARTI_WIP_RE = re.compile(r"\b(?:part\s+of\s+arti#\d+|todos?\b|reactor\b|for\s+now\s+this\s+just)\b", re.I)
+_LOW_SIGNAL_TORSPEC_NORM_RE = re.compile(
+    r"\b(?:merg(?:e|es|ed|ing)\s+prop(?:osal)?\s*#?\d+|add(?:s|ed|ing)?\s+proposal\s*#?\d+|"
+    r"new\s+proposal|wire\s+format|cell\s+format|"
+    r"remove(?:s|d)?\s+[a-z0-9_-]+\s+(?:field|descriptor|cell|message)|deprecat\w+)\b",
+    re.I,
+)
+_LOW_SIGNAL_TORSPEC_TITLE_RE = re.compile(
+    r"^(?:specification\s+for|spec\s*:|reorganiz\w*|clarif\w*|editorial\s*:|docs?\s*:)|\b(?:section|specification)\b",
+    re.I,
+)
+_LOW_SIGNAL_TORSPEC_BODY_RE = re.compile(
+    r"\b(?:clarification\w*|clarity\s+issues?|address(?:es|ing)?\s+questions?|reorganiz\w*|editorial|non[- ]normative|typo\w*)\b",
+    re.I,
+)
+_LATEST_COMMENT_PREFIX_RE = re.compile(r"^the\s+latest\s+comment\s+says\s*:\s*", re.I)
+_UPDATE_SYNONYMS = {
+    "assessing": "evaluating",
+    "anticipates": "expects",
+    "shortly": "soon",
+    "continuing": "ongoing",
+    "more": "additional",
+    "further": "additional",
+    "swamped": "overwhelming",
+}
+_UPDATE_STOPWORDS = frozenset({
+    *_GENERIC_WORDS,
+    "says", "said", "states", "stated", "notes", "noted", "reports", "also", "been", "into", "that", "this",
+    "with", "from", "will", "have", "being", "about", "there", "which", "would", "could", "should", "they",
+    "their", "only", "still", "already", "promptly", "needed", "after", "main", "issue", "story", "latest",
+})
+
+
+def _parse_point_version(raw: str, product: str) -> tuple[int, ...] | None:
+    cleaned = raw.lstrip("vV")
+    parts = [int(p) for p in cleaned.split(".")]
+    if product == "tor" and len(parts) == 3 and parts[0] in (3, 4):
+        parts = [0, *parts]
+    return tuple(parts) if len(parts) >= 3 else None
+
+
+def _covered_release_versions(db, coverage: dict | None, product: str) -> set[tuple[int, ...]]:
+    versions: set[tuple[int, ...]] = set()
+    entries: list[tuple[str, dict]] = []
+    if isinstance(coverage, dict):
+        if isinstance(prior := coverage.get("prior_story"), dict) and not prior.get("retracted"):
+            entries.append((str(prior.get("cluster_key") or ""), prior))
+        for entry in coverage.get("recent") or ():
+            if isinstance(entry, dict) and not entry.get("retracted"):
+                entries.append((str(entry.get("cluster_key") or ""), entry))
+    if db is not None:
+        rows = db.execute(
+            "SELECT s.cluster_key, CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload "
+            "FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id WHERE COALESCE(e.retracted,0)=0"
+        ).fetchall()
+        for r in rows:
+            if (obj := saved_object(r["payload"])) is not None:
+                entries.append((str(r["cluster_key"] or ""), obj))
+    prefix = f"release:{product}:"
+    for ckey, story in entries:
+        prods = set(story.get("products") or ())
+        is_release = (
+            ckey.startswith(prefix)
+            or (
+                (not prods or product in prods)
+                and (story.get("state") in {"released", "tagged"} or story.get("category") == "release")
+            )
+        )
+        if not is_release:
+            continue
+        if ckey.startswith(prefix):
+            if parsed := _parse_point_version(ckey[len(prefix) :], product):
+                versions.add(parsed)
+        blob = f"{story.get('title') or ''} {story.get('summary') or ''}"
+        for m in _ALL_POINT_VERSION_RE.finditer(blob):
+            if parsed := _parse_point_version(m.group(1), product):
+                versions.add(parsed)
+    return versions
+
+
+def stale_release_issue_skip(db, item: dict, *, coverage: dict | None = None) -> tuple[str, str] | None:
+    """Skip closed GitLab issues fixed in an older point release already superseded in coverage."""
+    if not isinstance(item, dict) or item.get("kind") != "gitlab_issue" or item.get("upstream_state") != "closed":
+        return None
+    labels = folded_labels(item)
+    if (
+        is_hackerone_item(item)
+        or is_trove_item(item)
+        or cve_ids(item)
+        or trove_ids(item)
+        or mandatory_news_rule(item) is not None
+        or bool(labels & HIGH_SECURITY_SEVERITIES)
+        or "critical" in labels
+    ):
+        return None
+    body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
+    comments_text = "\n".join(str(n.get("body") or "") for n in (item.get("public_comments") or ()) if isinstance(n, dict))
+    full_text = f"{item.get('title') or ''}\n{body}\n{comments_text}"
+    if _STALE_RELEASE_REOPEN_RE.search(full_text):
+        return None
+    product = str(item.get("product") or "tor")
+    fixed_vers = {
+        parsed
+        for m in _STALE_RELEASE_FIXED_RE.finditer(full_text)
+        if (raw := m.group(1) or m.group(2)) and (parsed := _parse_point_version(raw, product)) is not None
+    }
+    if not fixed_vers:
+        return None
+    all_vers = {
+        parsed
+        for m in _ALL_POINT_VERSION_RE.finditer(full_text)
+        if (parsed := _parse_point_version(m.group(1), product)) is not None
+    }
+    max_fixed = max(fixed_vers)
+    if any(v > max_fixed for v in all_vers):
+        return None
+    covered = _covered_release_versions(db, coverage, product)
+    if any(len(cov) == len(max_fixed) and cov[:-1] == max_fixed[:-1] and cov[-1] > max_fixed[-1] for cov in covered):
+        ver_str = ".".join(str(p) for p in max_fixed)
+        return "skipped.gate.not_recent", f"Stale issue fixed in superseded {product} release {ver_str}"
+    return None
+
+
+def low_signal_mr_or_spec_skip(item: dict) -> tuple[str, str] | None:
+    """Skip incremental internal arti-relay/test-only MRs and non-normative torspec clarification MRs."""
+    if not isinstance(item, dict) or item.get("kind") != "gitlab_mr" or item.get("public_comments"):
+        return None
+    labels = folded_labels(item)
+    if (
+        (labels & _PROTECTED_LABELS)
+        or any(lbl.startswith("severity::") for lbl in labels)
+        or is_hackerone_item(item)
+        or is_trove_item(item)
+        or cve_ids(item)
+        or trove_ids(item)
+        or mandatory_news_rule(item) is not None
+    ):
+        return None
+    title = str(item.get("title") or "")
+    body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
+    full_text = f"{title}\n{body}"
+    if _LOW_SIGNAL_SECURITY_GUARD_RE.search(full_text):
+        return None
+    url_low = str(item.get("url") or "").lower()
+    is_arti = item.get("product") == "arti" or "/tpo/core/arti/" in url_low
+    if is_arti and not re.search(r"\b(?:production|released)\b", full_text, re.I):
+        is_chutney_reactor = bool(
+            _LOW_SIGNAL_ARTI_CHUTNEY_RE.search(full_text) and _LOW_SIGNAL_ARTI_REACTOR_RE.search(full_text)
+        )
+        is_wip_arti_relay = bool(
+            _LOW_SIGNAL_ARTI_RELAY_TITLE_RE.match(title.strip()) and _LOW_SIGNAL_ARTI_WIP_RE.search(full_text)
+        )
+        if is_chutney_reactor or is_wip_arti_relay:
+            return "skipped.gate.housekeeping", "Routine incremental internal arti-relay or test-only plumbing MR"
+    is_torspec = item.get("product") == "torspec" or "/tpo/core/torspec/" in url_low
+    if is_torspec and not _LOW_SIGNAL_TORSPEC_NORM_RE.search(full_text):
+        if _LOW_SIGNAL_TORSPEC_TITLE_RE.search(title.strip()) and _LOW_SIGNAL_TORSPEC_BODY_RE.search(body):
+            return "skipped.gate.housekeeping", "Non-normative torspec editorial or specification clarification MR"
+    return None
+
+
+def _norm_update_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in _SPECIFIC_WORD.findall(text.casefold()):
+        tok = _UPDATE_SYNONYMS.get(raw, raw)
+        if tok not in _UPDATE_STOPWORDS:
+            tokens.append(tok)
+    return tokens
+
+
+def repeats_covered_update(
+    item: dict,
+    prior_story: dict | None,
+    *,
+    candidate: dict | None = None,
+) -> tuple[str, str] | None:
+    """Skip updates that repeat covered facts or pure acknowledgments without new status, version, or measurement."""
+    if not isinstance(item, dict) or not isinstance(prior_story, dict) or prior_story.get("retracted"):
+        return None
+    prior_state = str(prior_story.get("state") or "")
+    kind = item.get("kind") or ""
+    if kind == "tag":
+        if prior_state not in {"tagged", "released"} or item.get("tag_enriched") is True:
+            return None
+    elif kind == "gitlab_mr" and item.get("upstream_state") == "merged":
+        if prior_state not in {"merged", "fixed", "resolved", "released"}:
+            return None
+    elif kind == "gitlab_issue" and item.get("upstream_state") == "closed":
+        if prior_state not in {"fixed", "resolved", "merged", "released"}:
+            return None
+
+    prior_text = _story_text(prior_story)
+    prior_low = prior_text.casefold()
+    prior_toks = set(_norm_update_tokens(prior_text))
+    prior_vers = {m.casefold() for m in _VERSION_TOKEN.findall(prior_text)}
+    prior_props = {m.casefold() for m in _PROPOSAL_TOKEN.findall(prior_text)}
+    prior_nums = set(re.findall(r"\b\d+(?:\.\d+)?%?\b", prior_low))
+    prior_refs = _story_gitlab_refs(prior_story)
+
+    raw_body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
+    url = str(item.get("url") or "")
+    unquoted = unquoted_mail_text(raw_body) if is_quoted_list_post(url, raw_body) else raw_body
+    comments = [str(n.get("body") or "") for n in (item.get("public_comments") or ()) if isinstance(n, dict)]
+    all_parts = [unquoted, *comments]
+    cand_upd = ""
+    if isinstance(candidate, dict) and isinstance(candidate.get("updates"), list) and candidate["updates"]:
+        last_upd = candidate["updates"][-1]
+        if isinstance(last_upd, dict) and isinstance(last_upd.get("text"), str):
+            cand_upd = last_upd["text"].strip()
+
+    probe_text = "\n".join([*all_parts, cand_upd])
+    if ({m.casefold() for m in _VERSION_TOKEN.findall(probe_text)} - prior_vers):
+        return None
+    if ({m.casefold() for m in _PROPOSAL_TOKEN.findall(probe_text)} - prior_props):
+        return None
+    if (set(re.findall(r"\b\d+(?:\.\d+)?%?\b", probe_text.casefold())) - prior_nums):
+        return None
+    if any(ref not in prior_refs for ref in (set().union(*gitlab_refs(item)) if prior_refs else ())):
+        return None
+
+    non_ack_sents: list[str] = []
+    saw_ack = False
+    for part in all_parts:
+        for raw_sent in re.split(r"(?<=[.!?])\s+|\n+", part):
+            sent = raw_sent.strip()
+            if not sent:
+                continue
+            stripped = _LATEST_COMMENT_PREFIX_RE.sub("", sent).strip()
+            norm_s = re.sub(r"\s+", " ", stripped).strip()
+            if norm_s and len(norm_s) <= 120 and _PURE_ACK_RE.fullmatch(norm_s):
+                saw_ack = True
+                continue
+            non_ack_sents.append(sent)
+
+    if (
+        kind == "gitlab_issue"
+        and item.get("upstream_state") != "closed"
+        and prior_state == "developing"
+        and saw_ack
+    ):
+        rem_toks = _norm_update_tokens(" ".join(non_ack_sents))
+        if not rem_toks or sum(t in prior_toks for t in rem_toks) / len(rem_toks) >= 0.80:
+            return "skipped.gate.no_new_content", "Existing story update adds only routine acknowledgment or unchanged facts"
+
+    if cand_upd:
+        upd_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", cand_upd) if s.strip()]
+        upd_toks = _norm_update_tokens(cand_upd)
+        if len(upd_toks) >= 4 and upd_sents:
+            if all(
+                (stoks := _norm_update_tokens(s))
+                and sum(t in prior_toks for t in stoks) / len(stoks) >= 0.80
+                for s in upd_sents
+            ):
+                return "skipped.gate.no_new_content", "Candidate update repeats facts already covered by prior story"
+
+    item_toks = _norm_update_tokens(" ".join(non_ack_sents))
+    if len(item_toks) >= 6 and non_ack_sents:
+        overall = sum(t in prior_toks for t in item_toks) / len(item_toks)
+        if overall >= 0.85 and all(
+            not (stoks := _norm_update_tokens(s))
+            or sum(t in prior_toks for t in stoks) / len(stoks) >= 0.70
+            for s in non_ack_sents
+        ):
+            return "skipped.gate.no_new_content", "Existing story update repeats already-covered facts"
+    return None
+
+
 def _eval_deterministic_skip(
     db, item: dict, existing: dict | None, *, row: dict | None = None, dirauth_users=None, tor_core_users=None
 ) -> tuple[str, str] | None:
     if item.get("kind") == "tag" or item.get("origin") == "network-health" or _has_operator_retry(db, row):
         return None
+    if existing is None:
+        if stale_hit := stale_release_issue_skip(db, item):
+            return stale_hit
+    elif not (existing.get("id") and editorial.is_locked(db, existing["id"])):
+        prior_obj = saved_object(
+            existing["payload"].encode("utf-8") if isinstance(existing["payload"], str) else existing["payload"]
+        )
+        if repeat_hit := repeats_covered_update(item, prior_obj):
+            return repeat_hit
     body = item.get("source_content") if isinstance(item.get("source_content"), str) else (item.get("content") or "")
     url = str(item.get("url") or "")
     quoted_list = is_quoted_list_post(url, body)
@@ -1823,6 +2129,9 @@ def _eval_deterministic_skip(
         and not (existing is not None and item.get("upstream_state") == "closed")
     ):
         return "skipped.gate.housekeeping", "Routine acknowledgment or no-content reply"
+    if existing is None:
+        if low_sig := low_signal_mr_or_spec_skip(item):
+            return low_sig
     if (
         existing is None
         and not item.get("public_comments")
@@ -2008,6 +2317,8 @@ def _not_recent(config, store, row, item, observed, *, existing=candidate_mod._U
 
 class _WorkerRequestObserver(RequestObserver):
     """Thread-safe in-memory request observer backed by a pre-reserved pool."""
+
+    is_worker_pool = True
 
     def __init__(self, lock: threading.Lock, shared_used: list[int], max_pool: int):
         self._lock = lock
@@ -2453,12 +2764,78 @@ def _resume_specialist_reask(reviewer_factory, reviewer, candidate, prepared, re
     )
 
 
+def _concise_worker_retry(
+    reviewer_factory,
+    reviewer,
+    candidate,
+    prepared,
+    requests,
+    *,
+    is_verify: bool,
+    specialist: str | None = None,
+):
+    """Run one durable concise retry on the main thread when a parallel worker truncated."""
+    use_factory = reviewer_factory is not None
+    rev = reviewer_factory() if use_factory else reviewer
+    if rev is None or not _supports_kwarg(rev.review, "concise_retry"):
+        if use_factory and hasattr(rev, "close"):
+            rev.close()
+        return None, None
+    if specialist is not None:
+        _require_specialist_support(rev)
+    kwargs = {
+        "coverage": copy.deepcopy(prepared["coverage"]),
+        "verification": is_verify,
+        "on_request": requests.callback(),
+        "concise_retry": True,
+        **({"update": True} if prepared.get("mode") == "update" else {}),
+    }
+    if specialist is not None:
+        kwargs["specialist"] = specialist
+    issue = _issue_for_review("verify" if is_verify else "review", candidate, prepared)
+    if issue is not None and _supports_kwarg(rev.review, "issue"):
+        kwargs["issue"] = issue
+
+    def _invoke():
+        return rev.review(copy.deepcopy(candidate), copy.deepcopy(prepared["packet"]), **kwargs)
+
+    try:
+        if use_factory and hasattr(rev, "__enter__") and hasattr(rev, "__exit__"):
+            with rev:
+                return _invoke(), None
+        try:
+            return _invoke(), None
+        finally:
+            if use_factory and hasattr(rev, "close"):
+                rev.close()
+    except Exception as exc:
+        return None, exc
+
+
 def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, prepared, record, requests,
                              *, base_offset: int, cand_hash: str, ctx: dict, waiting=None,
                              on_non_inconsistent=None, reviewer_factory=None, reviewer=None):
-    results, excs = zip(*spec_outcomes)
+    outcomes = list(spec_outcomes)
+    results = [r for r, _ in outcomes]
+    excs = [e for _, e in outcomes]
     non_inconsistent = [(idx, exc) for idx, exc in enumerate(excs)
                         if exc is not None and not isinstance(exc, review.InconsistentReview)]
+    spec_req_overrides: dict[int, int] = {}
+    if non_inconsistent and all(getattr(exc, "code", None) == "review.truncated" for _, exc in non_inconsistent):
+        for idx, orig_exc in list(non_inconsistent):
+            if requests.state["reserved"] >= requests.max_requests:
+                break
+            retry_res, retry_exc = _concise_worker_retry(
+                reviewer_factory, reviewer, candidate, prepared, requests,
+                is_verify=True, specialist=review.SPECIALISTS[idx],
+            )
+            if retry_res is None and retry_exc is None:
+                break
+            results[idx] = retry_res
+            excs[idx] = retry_exc
+            spec_req_overrides[idx] = requests.state["reserved"]
+        non_inconsistent = [(idx, exc) for idx, exc in enumerate(excs)
+                            if exc is not None and not isinstance(exc, review.InconsistentReview)]
     if non_inconsistent:
         if on_non_inconsistent is not None:
             on_non_inconsistent()
@@ -2474,7 +2851,8 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
         max_req = requests.state["reserved"]
         for idx, (spec, used, res) in enumerate(zip(review.SPECIALISTS, s_used_list, results)):
             running += used
-            by_spec[spec] = (max(1, min(max_req, running)), res)
+            req_num = spec_req_overrides.get(idx, max(1, min(max_req, running)))
+            by_spec[spec] = (req_num, res)
         return _finish_specialist_wave(
             by_spec, candidate, prepared, record, cand_hash, max_req, ctx, waiting, reasked=False,
         )
@@ -2661,21 +3039,33 @@ def _parallel_initial_review(reviewer_factory, candidate, prepared, record, requ
         s_used_list = [obs.used for obs in obs_specs]
         total_s_used = sum(s_used_list)
         requests.actual += r_used + total_s_used - total_slots
+        requests.state["reserved"] = base_reserved + r_used + total_s_used
+        rev_req = base_reserved + r_used
+        rev_retried = False
+        if (
+            rev_exc is not None
+            and getattr(rev_exc, "code", None) == "review.truncated"
+            and requests.state["reserved"] < requests.max_requests
+        ):
+            retry_res, retry_exc = _concise_worker_retry(
+                reviewer_factory, reviewer, candidate, prepared, requests, is_verify=False,
+            )
+            if retry_res is not None or retry_exc is not None:
+                rev_res, rev_exc = retry_res, retry_exc
+                rev_req = requests.state["reserved"]
+                rev_retried = True
         if rev_exc is not None:
             if isinstance(rev_exc, review.InconsistentReview) and r_used > 0:
-                requests.state["reserved"] = base_reserved + total_s_used + r_used
                 step = _handle_inconsistent_review(
                     "review", candidate, prepared, record, requests, rev_exc,
                     _seen_candidates(record, candidate, prepared), None, correction=False,
                 )
                 return ("review", candidate) if step[0] == "reask" else step
-            requests.state["reserved"] = base_reserved + r_used + total_s_used
             requests.persist()
             raise rev_exc
 
-        requests.state["reserved"] = base_reserved + r_used + total_s_used
         rev_entry = {"stage": "review", "candidate_hash": cand_hash,
-                     "request": base_reserved + r_used, "result": rev_res, **ctx}
+                     "request": rev_req, "result": rev_res, **ctx}
         record["reviews"].append(rev_entry)
         seen = _seen_candidates(record, candidate, prepared)
         action, value = _next_step(record["reviews"], candidate, prepared, specialists=specialists)
@@ -2686,6 +3076,8 @@ def _parallel_initial_review(reviewer_factory, candidate, prepared, record, requ
             return action, value
 
         on_verify()
+        if rev_retried:
+            return "verify", value
         return _resolve_specialist_wave(
             spec_outcomes, s_used_list, candidate, prepared, record, requests,
             base_offset=base_reserved + r_used, cand_hash=cand_hash, ctx=ctx,
@@ -2705,21 +3097,33 @@ def _parallel_initial_review(reviewer_factory, candidate, prepared, record, requ
 
     r_used, v_used = obs_rev.used, obs_ver.used
     requests.actual += r_used + v_used - 2
+    requests.state["reserved"] = base_reserved + r_used + v_used
+    rev_req = base_reserved + r_used
+    rev_retried = False
+    if (
+        rev_exc is not None
+        and getattr(rev_exc, "code", None) == "review.truncated"
+        and requests.state["reserved"] < requests.max_requests
+    ):
+        retry_res, retry_exc = _concise_worker_retry(
+            reviewer_factory, reviewer, candidate, prepared, requests, is_verify=False,
+        )
+        if retry_res is not None or retry_exc is not None:
+            rev_res, rev_exc = retry_res, retry_exc
+            rev_req = requests.state["reserved"]
+            rev_retried = True
     if rev_exc is not None:
         if isinstance(rev_exc, review.InconsistentReview) and r_used > 0:
-            requests.state["reserved"] = base_reserved + v_used + r_used
             step = _handle_inconsistent_review(
                 "review", candidate, prepared, record, requests, rev_exc,
                 _seen_candidates(record, candidate, prepared), None, correction=False,
             )
             return ("review", candidate) if step[0] == "reask" else step
-        requests.state["reserved"] = base_reserved + r_used + v_used
         requests.persist()
         raise rev_exc
 
-    requests.state["reserved"] = base_reserved + r_used + v_used
     rev_entry = {"stage": "review", "candidate_hash": cand_hash,
-                 "request": base_reserved + r_used, "result": rev_res, **ctx}
+                 "request": rev_req, "result": rev_res, **ctx}
     record["reviews"].append(rev_entry)
     seen = _seen_candidates(record, candidate, prepared)
     action, value = _next_step(record["reviews"], candidate, prepared, specialists=specialists)
@@ -2730,6 +3134,20 @@ def _parallel_initial_review(reviewer_factory, candidate, prepared, record, requ
         return action, value
 
     on_verify()
+    if rev_retried:
+        return "verify", value
+    ver_req = base_reserved + r_used + v_used
+    if (
+        ver_exc is not None
+        and getattr(ver_exc, "code", None) == "review.truncated"
+        and requests.state["reserved"] < requests.max_requests
+    ):
+        retry_res, retry_exc = _concise_worker_retry(
+            reviewer_factory, reviewer, candidate, prepared, requests, is_verify=True,
+        )
+        if retry_res is not None or retry_exc is not None:
+            ver_res, ver_exc = retry_res, retry_exc
+            ver_req = requests.state["reserved"]
     if ver_exc is not None:
         if isinstance(ver_exc, review.InconsistentReview) and v_used > 0:
             step = _handle_inconsistent_review(
@@ -2741,7 +3159,7 @@ def _parallel_initial_review(reviewer_factory, candidate, prepared, record, requ
         raise ver_exc
 
     ver_entry = {"stage": "verification", "candidate_hash": cand_hash,
-                 "request": base_reserved + r_used + v_used, "result": ver_res, **ctx}
+                 "request": ver_req, "result": ver_res, **ctx}
     record["reviews"].append(ver_entry)
     action, value = _next_step(record["reviews"], candidate, prepared, specialists=specialists)
     if action in {"verify", "repair"} and digest(value) != cand_hash and digest(value) in _seen_candidates(record, candidate, prepared):
