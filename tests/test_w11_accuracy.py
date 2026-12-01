@@ -819,6 +819,31 @@ def test_invented_count_ignores_years_and_handles_comma_formatting():
     prepared_id = {"mode": "story", "payload": witem, "packet": id_prefixed_pkt}
     assert "invented_count" in review.final_holds(ec["candidate"], prepared_id, id_prefixed_pkt)
 
+    # Multiplier hierarchy: lower proof cannot ground higher scale claim, equal/lower claims pass.
+    inflated_cand = {
+        **ec["candidate"],
+        "title": "Hundreds of thousands of relays affected",
+        "summary": "Hundreds of thousands of relays suffered connection timeouts.",
+    }
+    thousands_pkt = copy.deepcopy(ec["packet"])
+    thousands_pkt["sources"][0]["passages"][1]["text"] = "Thousands of relays experienced connection timeouts."
+    assert "invented_count" in review.final_holds(
+        inflated_cand, {"mode": "story", "payload": witem, "packet": thousands_pkt}, thousands_pkt
+    )
+    assert "invented_count" in review.final_holds(
+        inflated_cand, prepared_comma, comma_pkt
+    )
+    assert "invented_count" not in review.final_holds(
+        ec["candidate"], {"mode": "story", "payload": witem, "packet": thousands_pkt}, thousands_pkt
+    )
+    hundred_thousands_pkt = copy.deepcopy(ec["packet"])
+    hundred_thousands_pkt["sources"][0]["passages"][1]["text"] = "Hundreds of thousands of relays were affected."
+    assert "invented_count" not in review.final_holds(
+        ec["candidate"],
+        {"mode": "story", "payload": witem, "packet": hundred_thousands_pkt},
+        hundred_thousands_pkt,
+    )
+
 
 def test_compromise_headline_allows_negated_lead():
     ec_bad, w_bad = CASES["badexit-as-hacked"]

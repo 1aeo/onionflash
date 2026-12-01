@@ -1575,12 +1575,44 @@ def _norm_scale_noun(noun: str) -> str:
     return low[:-1] if low.endswith("s") else low
 
 
+_SCALE_RANKS = (
+    "dozen",
+    "hundred",
+    "several_hundred",
+    "thousand",
+    "several_thousand",
+    "ten_thousand",
+    "hundred_thousand",
+    "million",
+)
+_SCALE_RANK_IDX = {kind: idx for idx, kind in enumerate(_SCALE_RANKS)}
+_SCALE_THRESHOLDS = {
+    "dozen": 24,
+    "hundred": 200,
+    "several_hundred": 300,
+    "thousand": 1000,
+    "several_thousand": 3000,
+    "ten_thousand": 20_000,
+    "hundred_thousand": 200_000,
+    "million": 1_000_000,
+}
+
+
 def _scale_word_kind(raw_scale: str) -> str:
-    low = raw_scale.lower()
-    for kind in ("million", "thousand", "hundred", "dozen"):
-        if kind in low:
+    tokens = raw_scale.lower().split()
+    joined = " ".join(tokens)
+    for phrase, kind in (
+        ("hundreds of thousands", "hundred_thousand"),
+        ("tens of thousands", "ten_thousand"),
+        ("several thousand", "several_thousand"),
+        ("several hundred", "several_hundred"),
+    ):
+        if phrase in joined:
             return kind
-    return low
+    for kind in ("million", "thousand", "hundred", "dozen"):
+        if kind in joined:
+            return kind
+    return joined
 
 
 def _has_invented_scale_count(texts: tuple[str, ...], all_proof: str) -> bool:
@@ -1595,17 +1627,20 @@ def _has_invented_scale_count(texts: tuple[str, ...], all_proof: str) -> bool:
         (_scale_word_kind(m.group("scale")), _norm_scale_noun(m.group("noun")))
         for m in _INVENTED_SCALE_WORD_RE.finditer(norm_proof)
     }
-    scale_thresholds = {"million": 1_000_000, "thousand": 1000, "hundred": 200, "dozen": 24}
     for raw in texts:
         text = _plain(raw)
         for match in _INVENTED_SCALE_WORD_RE.finditer(text):
             kind = _scale_word_kind(match.group("scale"))
             cand_noun = _norm_scale_noun(match.group("noun"))
-            threshold = scale_thresholds.get(kind)
-            if threshold is not None:
-                if (kind, cand_noun) not in proof_scale_pairs and not any(
-                    n >= threshold and pnoun == cand_noun for n, pnoun in proof_entity_pairs
-                ):
+            threshold = _SCALE_THRESHOLDS.get(kind)
+            cand_rank = _SCALE_RANK_IDX.get(kind)
+            if threshold is not None and cand_rank is not None:
+                grounded_scale = any(
+                    pnoun == cand_noun and _SCALE_RANK_IDX.get(pkind, -1) >= cand_rank
+                    for pkind, pnoun in proof_scale_pairs
+                )
+                grounded_num = any(n >= threshold and pnoun == cand_noun for n, pnoun in proof_entity_pairs)
+                if not (grounded_scale or grounded_num):
                     return True
         for match in _INVENTED_LARGE_NUM_RE.finditer(text):
             if _SCALE_ID_PREFIX_RE.search(text[max(0, match.start() - 24) : match.start()]):
