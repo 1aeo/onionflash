@@ -1568,31 +1568,50 @@ def _has_ungrounded_merged_release_claim(texts: tuple[str, ...], all_proof: str)
     return False
 
 
+def _norm_scale_noun(noun: str) -> str:
+    low = noun.lower()
+    if low == "authorities":
+        return "authority"
+    return low[:-1] if low.endswith("s") else low
+
+
+def _scale_word_kind(raw_scale: str) -> str:
+    low = raw_scale.lower()
+    for kind in ("million", "thousand", "hundred", "dozen"):
+        if kind in low:
+            return kind
+    return low
+
+
 def _has_invented_scale_count(texts: tuple[str, ...], all_proof: str) -> bool:
     """Return whether candidate text asserts large entity counts absent from packet passages."""
     norm_proof = re.sub(r"(?<=\d),(?=\d{3}\b)", "", all_proof)
-    proof_entity_nums = {int(m.group("num")) for m in _PROOF_ENTITY_NUM_RE.finditer(norm_proof)}
+    proof_entity_pairs = {
+        (int(m.group("num")), _norm_scale_noun(m.group("noun")))
+        for m in _PROOF_ENTITY_NUM_RE.finditer(norm_proof)
+    }
+    proof_scale_pairs = {
+        (_scale_word_kind(m.group("scale")), _norm_scale_noun(m.group("noun")))
+        for m in _INVENTED_SCALE_WORD_RE.finditer(norm_proof)
+    }
+    scale_thresholds = {"million": 1_000_000, "thousand": 1000, "hundred": 200, "dozen": 24}
     for raw in texts:
         text = _plain(raw)
         for match in _INVENTED_SCALE_WORD_RE.finditer(text):
-            scale = match.group("scale").lower()
-            if "million" in scale:
-                if "million" not in norm_proof and not any(n >= 1_000_000 for n in proof_entity_nums):
-                    return True
-            elif "thousand" in scale:
-                if "thousand" not in norm_proof and not any(n >= 1000 for n in proof_entity_nums):
-                    return True
-            elif "hundred" in scale:
-                if "hundred" not in norm_proof and not any(n >= 200 for n in proof_entity_nums):
-                    return True
-            elif "dozen" in scale:
-                if "dozen" not in norm_proof and not any(n >= 24 for n in proof_entity_nums):
+            kind = _scale_word_kind(match.group("scale"))
+            cand_noun = _norm_scale_noun(match.group("noun"))
+            threshold = scale_thresholds.get(kind)
+            if threshold is not None:
+                if (kind, cand_noun) not in proof_scale_pairs and not any(
+                    n >= threshold and pnoun == cand_noun for n, pnoun in proof_entity_pairs
+                ):
                     return True
         for match in _INVENTED_LARGE_NUM_RE.finditer(text):
             if _SCALE_ID_PREFIX_RE.search(text[max(0, match.start() - 24) : match.start()]):
                 continue
             num_val = int(match.group("num").replace(",", ""))
-            if num_val >= 100 and num_val not in proof_entity_nums:
+            cand_noun = _norm_scale_noun(match.group("noun"))
+            if num_val >= 100 and (num_val, cand_noun) not in proof_entity_pairs:
                 return True
     return False
 

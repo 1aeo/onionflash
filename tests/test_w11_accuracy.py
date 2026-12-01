@@ -602,6 +602,24 @@ def test_prerelease_cluster_key_does_not_raise_or_supersede():
     assert review_gate._parse_point_version("0.4.9.1-alpha", "tor") is None
     assert review_gate.stale_release_issue_skip(None, witem, coverage=cov_alpha) is None
 
+    cov_04915 = {
+        "recent": [{
+            "cluster_key": "release:tor:0.4.9.15",
+            "products": ["tor"],
+            "state": "released",
+            "category": "release",
+            "title": "Tor 0.4.9.15 released",
+        }]
+    }
+    prerelease_repro = item(
+        kind="gitlab_issue",
+        upstream_state="closed",
+        title="Relay crash in 0.4.9.14",
+        content="Fixed in Tor 0.4.9.14, though a user notes it reproduces in Tor 0.4.9.16-alpha.",
+        labels=[],
+    )
+    assert review_gate.stale_release_issue_skip(None, prerelease_repro, coverage=cov_04915) is None
+
 
 def test_low_signal_spec_skip_preserves_rfc2119_normative_clarifications():
     normative_must = item(
@@ -620,16 +638,27 @@ def test_low_signal_spec_skip_preserves_rfc2119_normative_clarifications():
         product="torspec",
         url="https://gitlab.torproject.org/tpo/core/torspec/-/merge_requests/511",
         title="Clarify padding cell guidance",
-        content="Clarification: relays SHOULD send padding cells and this behavior is RECOMMENDED.",
+        content="Clarification: relays SHOULD send padding cells on idle circuits.",
         labels=[],
         upstream_state="merged",
     )
     assert review_gate.low_signal_mr_or_spec_skip(normative_should) is None
 
-    editorial_only = item(
+    normative_recommended = item(
         kind="gitlab_mr",
         product="torspec",
         url="https://gitlab.torproject.org/tpo/core/torspec/-/merge_requests/512",
+        title="Clarify padding cell guidance",
+        content="Clarification: this relay padding behavior is RECOMMENDED.",
+        labels=[],
+        upstream_state="merged",
+    )
+    assert review_gate.low_signal_mr_or_spec_skip(normative_recommended) is None
+
+    editorial_only = item(
+        kind="gitlab_mr",
+        product="torspec",
+        url="https://gitlab.torproject.org/tpo/core/torspec/-/merge_requests/513",
         title="Clarify padding section headings",
         content="Editorial reorganization fixing typos so readers should find section titles clearer.",
         labels=[],
@@ -664,6 +693,18 @@ def test_repeats_covered_update_preserves_negations_and_reopenings():
         content="Follow-up testing shows component X is vulnerable to malformed input.",
     )
     assert review_gate.repeats_covered_update(reversal_update, prior_neg) is None
+
+    prior_bridge_neg = {
+        **prior,
+        "title": "Bridge connection behavior",
+        "summary": "The bridge connection mechanism is not experiencing packet losses.",
+    }
+    bridge_reversal = item(
+        url="https://example.org/x",
+        title="Bridge connection behavior",
+        content="The bridge connection mechanism is experiencing packet losses.",
+    )
+    assert review_gate.repeats_covered_update(bridge_reversal, prior_bridge_neg) is None
 
     new_title_update = item(
         url="https://example.org/x",
@@ -757,6 +798,12 @@ def test_invented_count_ignores_years_and_handles_comma_formatting():
     prop_ec, prop_w = CASES["tordev-numbered-proposal-news"]
     prop_prep = {"mode": "story", "payload": prop_w, "packet": prop_ec["packet"]}
     assert "invented_count" not in review.final_holds(prop_ec["candidate"], prop_prep, prop_ec["packet"])
+
+    mismatched_noun_pkt = copy.deepcopy(ec["packet"])
+    mismatched_noun_pkt["sources"][0]["passages"][1]["text"] = "1,000 users reported connection issues."
+    prepared_mismatched = {"mode": "story", "payload": witem, "packet": mismatched_noun_pkt}
+    assert "invented_count" in review.final_holds(ec["candidate"], prepared_mismatched, mismatched_noun_pkt)
+    assert "invented_count" in review.final_holds(cand_plain_num, prepared_mismatched, mismatched_noun_pkt)
 
 
 def test_compromise_headline_allows_negated_lead():

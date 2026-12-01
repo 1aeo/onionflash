@@ -1785,6 +1785,10 @@ _ALL_POINT_VERSION_RE = re.compile(
     r"(?!\.\d|-(?:alpha|beta|rc|pre|dev|nightly)\d*\b)",
     re.I,
 )
+_ISSUE_POINT_VERSION_RE = re.compile(
+    r"(?<!\d\.)\bv?(0\.[34]\.\d+\.\d+|[34]\.\d+\.\d+|\d+\.\d+\.\d+)\b(?!\.\d)",
+    re.I,
+)
 _LOW_SIGNAL_SECURITY_GUARD_RE = re.compile(
     r"\b(?:"
     r"security|vulnerabilit\w*|exploit\w*|deanonymiz\w*|out[- ]of[- ]bounds|use[- ]after[- ]free|"
@@ -1816,6 +1820,13 @@ _LOW_SIGNAL_TORSPEC_BODY_RE = re.compile(
 _LOW_SIGNAL_TORSPEC_RFC2119_RE = re.compile(
     r"\b(?:MUST(?:\s+NOT)?|SHALL(?:\s+NOT)?|REQUIRED|SHOULD(?:\s+NOT)?|(?:NOT\s+)?RECOMMENDED)\b"
 )
+_UPDATE_NEG_MARKERS = frozenset({
+    "not", "no", "never", "neither", "nor", "cannot", "can't", "can’t",
+    "isn't", "isn’t", "aren't", "aren’t", "wasn't", "wasn’t", "weren't", "weren’t",
+    "doesn't", "doesn’t", "don't", "don’t", "didn't", "didn’t", "won't", "won’t",
+    "unaffected", "dispute", "disputed", "disputes", "incorrect", "false",
+    "revert", "reverted", "reverts", "reopen", "reopened", "reopens",
+})
 _UPDATE_POLARITY_RE = re.compile(
     r"\b(?:not|no|never|neither|nor|cannot|can['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|"
     r"doesn['’]?t|don['’]?t|didn['’]?t|won['’]?t|unaffected|dispute[ds]?|incorrect|false|"
@@ -1931,7 +1942,7 @@ def stale_release_issue_skip(db, item: dict, *, coverage: dict | None = None) ->
         return None
     all_vers = {
         parsed
-        for m in _ALL_POINT_VERSION_RE.finditer(full_text)
+        for m in _ISSUE_POINT_VERSION_RE.finditer(full_text)
         if (parsed := _parse_point_version(m.group(1), product)) is not None
     }
     max_fixed = max(fixed_vers)
@@ -2026,6 +2037,7 @@ def repeats_covered_update(
 
     prior_updates = [e for e in (prior_story.get("updates") or ()) if isinstance(e, dict) and isinstance(e.get("text"), str)]
     prior_latest_text = prior_updates[-1]["text"] if prior_updates else str(prior_story.get("summary") or "")
+    prior_latest_neg = {m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(prior_latest_text)} & _UPDATE_NEG_MARKERS
     prior_neg_preds = {m.group("pred").casefold() for m in _UPDATE_NEGATED_PRED_RE.finditer(prior_latest_text)}
 
     raw_title = str(item.get("title") or "").strip()
@@ -2041,7 +2053,10 @@ def repeats_covered_update(
             cand_upd = last_upd["text"].strip()
 
     probe_text = "\n".join([raw_title, *all_parts, cand_upd])
-    if ({m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(probe_text)} - prior_polarity):
+    probe_polarity = {m.group(0).casefold() for m in _UPDATE_POLARITY_RE.finditer(probe_text)}
+    if probe_polarity - prior_polarity:
+        return None
+    if prior_latest_neg - (probe_polarity & _UPDATE_NEG_MARKERS):
         return None
     if prior_neg_preds:
         probe_neg_preds = {m.group("pred").casefold() for m in _UPDATE_NEGATED_PRED_RE.finditer(probe_text)}
