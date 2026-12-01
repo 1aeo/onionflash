@@ -721,7 +721,7 @@ def test_repeats_covered_update_preserves_negations_and_reopenings():
         url="https://example.org/x",
         title="Component X vulnerability reported",
         content="Maintainer clarified component X is not vulnerable to malformed input.",
-        public_comments=[{"author": "maintainer", "body": "Correction: testing shows component X is vulnerable."}],
+        public_comments=[{"author": "maintainer", "body": "Component X is vulnerable to malformed input."}],
     )
     assert review_gate.repeats_covered_update(neg_body_pos_comment, prior_neg) is None
 
