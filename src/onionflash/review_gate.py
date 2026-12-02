@@ -2927,8 +2927,7 @@ def process_item(config, store, row, writer, reviewer, observed=None, *, allow_n
                 report["review_calls"] = requests.actual
             if action == "route":
                 record["candidate"] = candidate
-                route_stage = record["reviews"][-1]["stage"] if record["reviews"] else "verification"
-                status_out = _route(store, row, draft, writer_key, record, observed, value, route_stage)
+                status_out = _route(store, row, draft, writer_key, record, observed, value)
                 return {**report, "status": status_out}
             if action == "hold":
                 if value == ("verification", "specialist_budget") and (waiting := pending_proposal(record)) is not None:

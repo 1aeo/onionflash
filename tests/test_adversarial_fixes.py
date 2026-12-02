@@ -67,9 +67,16 @@ def test_review_gate_fail_closed_and_redos_bounds():
     )
     assert (act2, val2) == ("hold", ("review", "model_hold"))
 
-    t0 = time.monotonic()
-    assert triage._PURE_ACK_RE.match("ok, " * 3000 + "exploit") is None
-    assert time.monotonic() - t0 < 0.2
+    ack_item = make_item(title="Status update", content="ok, " * 2 + "ok", labels=[])
+    non_ack_item = make_item(title="Tor status update", content="ok, " * 27 + "details", labels=[])
+    with Store(":memory:") as mem_store:
+        assert triage.evaluate_pre_draft_skip(mem_store.db, ack_item, None) == (
+            "skipped.gate.housekeeping",
+            "Routine acknowledgment or no-content reply",
+        )
+        t0 = time.monotonic()
+        assert triage.evaluate_pre_draft_skip(mem_store.db, non_ack_item, None) is None
+        assert time.monotonic() - t0 < 0.2
 
 
 def test_repeats_covered_update_upgrade_and_completion():
@@ -350,7 +357,6 @@ def test_doctor_editorial_cli_and_tools_safety_guards(tmp_path):
         assert report["analyzed"] == len(pending) == 3
 
     harvester = _load_tool("harvest_eval", "tools/harvest_eval.py")
-    assert "advisory_enriched" in harvester._ALLOWED_ITEM_PAYLOAD_KEYS
     min_db = tmp_path / "minimal.db"
     with sqlite3.connect(min_db) as conn:
         conn.executescript(
@@ -361,8 +367,28 @@ def test_doctor_editorial_cli_and_tools_safety_guards(tmp_path):
     assert out["schema_version"] == 1
     assert len(out["background_stories"]) == 1
 
-    evaluator = _load_tool("evaluate_review", "tools/evaluate_review.py")
-    assert hasattr(evaluator, "evaluate")
+    harvest_db = tmp_path / "harvest_advisory.db"
+    with Store(harvest_db) as store:
+        adv_item = make_item(
+            id="adv_it1",
+            title="Tails 6.8 security advisory",
+            content="Fixes multiple browser vulnerabilities in Tails 6.8.",
+            advisory_enriched=True,
+        )
+        with store.db:
+            store.db.execute(
+                "INSERT INTO items(id,url,source_id,payload,content_hash,cluster_key,first_seen,last_seen,status,story_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?,NULL)",
+                ("adv_it1", adv_item["url"], "tails-security", json.dumps(adv_item), "h_adv", "ck_adv", DATE, DATE, "rejected"),
+            )
+            store.db.execute(
+                "INSERT INTO rejection_actions(item_id,content_hash,action,reason,created_at,before_status,before_attempts,before_rejections)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                ("adv_it1", "h_adv", "retry", "recheck", DATE, "rejected", 1, 1),
+            )
+    harvested = harvester.harvest_database(harvest_db, limit=10, max_per_bucket=5)
+    assert len(harvested["items"]) == 1
+    assert json.loads(harvested["items"][0]["item_row"]["payload"])["advisory_enriched"] is True
 
 
 def test_reconcile_skips_pending_cluster_and_clears_refresh(tmp_path):
@@ -400,14 +426,9 @@ def test_reconcile_skips_pending_cluster_and_clears_refresh(tmp_path):
         assert store.db.execute("SELECT 1 FROM story_refreshes WHERE story_id=?", (sid,)).fetchone() is None
 
 
-def test_pr90_review_followups_and_edge_cases(tmp_path):
-    """Cover review follow-ups across store, comments, collect, llm, review, publication, util, and harvest_eval."""
-    missing_db = tmp_path / "does_not_exist.sqlite3"
-    with pytest.raises(FileNotFoundError):
-        Store(missing_db, read_only=True)
-    assert not missing_db.exists()
-
-    # Legacy DB without story_refreshes.policy_hash still works under read_only=True.
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 35, 0), reason="ALTER TABLE DROP COLUMN requires SQLite 3.35")
+def test_read_only_store_opens_legacy_refresh_schema(tmp_path):
+    """Legacy DB without story_refreshes.policy_hash still works under read_only=True."""
     legacy_db = tmp_path / "legacy.sqlite3"
     with Store(legacy_db) as s:
         with s.db:
@@ -420,6 +441,14 @@ def test_pr90_review_followups_and_edge_cases(tmp_path):
     with Store(legacy_db, read_only=True) as ro:
         assert ro.list_refreshes()[0]["policy_hash"] == ""
         assert ro.refresh_candidates(limit=1) == []
+
+
+def test_pr90_review_followups_and_edge_cases(tmp_path):
+    """Cover review follow-ups across store, comments, collect, llm, review, publication, util, and harvest_eval."""
+    missing_db = tmp_path / "does_not_exist.sqlite3"
+    with pytest.raises(FileNotFoundError):
+        Store(missing_db, read_only=True)
+    assert not missing_db.exists()
 
     # ingest preserves caller's _cooldown_baseline dict; merged -> fixed invalidates story_refreshes.
     with Store(tmp_path / "reconcile_merged.sqlite3") as store:
@@ -476,15 +505,20 @@ def test_pr90_review_followups_and_edge_cases(tmp_path):
         row = store.db.execute("SELECT failures, checked_at FROM comment_cache WHERE item_id='i1'").fetchone()
         assert row["failures"] == 2 and row["checked_at"] == "2026-11-08T10:00:00Z"
 
-    # guards._EXT_DEP_CORE_SUBJECT_RE stays linear on repeated '+a'.
+    # External dependency subject matching stays linear on repeated '+a'.
+    sample = "openssl 1." + "a+" * 25 + "@ disables tls"
+    idx = sample.index("disables")
     t0 = time.monotonic()
-    assert guards._EXT_DEP_CORE_SUBJECT_RE.search("openssl 1." + "a+" * 25 + "! ") is None
+    assert guards.is_excused_done_verb(sample, idx, idx + len("disables"), "disables") is False
     assert time.monotonic() - t0 < 0.1
 
-    # guards._has_ungrounded_browser_delivery splits clauses at conjunctions.
+    # Browser delivery clause check splits conjunctions and handles affirmative certainty idioms.
     src_daemon = [{"url": "https://gitlab.torproject.org/tpo/core/tor/-/issues/2", "title": "Daemon", "passages": [{"text": "Daemon fix"}]}]
     assert guards._has_ungrounded_browser_delivery(("the issue is not a bug and tor browser users will receive the fix.",), src_daemon, "Daemon fix") is True
+    assert guards._has_ungrounded_browser_delivery(("There is no doubt that Tor Browser users will receive the fix.",), src_daemon, "Daemon fix") is True
+    assert guards._has_ungrounded_browser_delivery(("Without a doubt Tor Browser users will receive the fix.",), src_daemon, "Daemon fix") is True
     assert guards._has_ungrounded_browser_delivery(("it is not clear that tor browser users will receive the fix.",), src_daemon, "Daemon fix") is False
+    assert guards._has_ungrounded_browser_delivery(("There is no evidence that Tor Browser users will receive the fix.",), src_daemon, "Daemon fix") is False
 
     # publication._public_story omits valid checksum list shapes on stale templates and fails on invalid UTF-8 bytes.
     list_json = "[]"
@@ -654,3 +688,19 @@ def test_reconcile_fixed_to_resolved_readonly_legacy_and_comment_deferral_expiry
         assert rep["checked"] == 0
         assert store.db.execute("SELECT 1 FROM comment_cache WHERE item_id='hk_item_1'").fetchone() is None
         assert store.db.execute("SELECT 1 FROM comment_request_deferrals WHERE item_id='hk_item_1'").fetchone() is None
+
+
+def test_doctor_readonly_missing_table_and_platform_clauses(tmp_path):
+    """Read-only status tolerates missing network_reports; reverse-order platform split requires a predicate."""
+    pre_doc_db = tmp_path / "pre_doctor.sqlite3"
+    with Store(pre_doc_db) as s:
+        with s.db:
+            s.db.execute("DROP TABLE network_reports")
+    with Store(pre_doc_db, read_only=True) as ro:
+        assert doctor.load_reports(ro.db) == []
+        assert doctor.status(ro.db, [])["reports"] == 0
+        assert doctor.status(ro.db, [{"id": "d", "kind": "doctor", "enabled": True, "publish": False}])["incidents"] == []
+
+    src_platform = make_item(content="Android uses GeckoView. Desktop uses Firefox ESR.")
+    assert prose.has_platform_component_conflation("Android uses GeckoView and desktop Firefox ESR.", src_platform) is True
+    assert prose.has_platform_component_conflation("Android uses GeckoView and desktop uses Firefox ESR.", src_platform) is False

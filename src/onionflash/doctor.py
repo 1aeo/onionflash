@@ -201,8 +201,14 @@ def ingest(db, source: dict, items: list[dict], observed: str, limit: int = 2000
     return added, rejected
 
 
+def _has_table(db, name: str) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
 def load_reports(db) -> list[dict]:
     """Load and validate all persisted DocTor consensus-health reports in chronological order."""
+    if not _has_table(db, "network_reports"):
+        return []
     reports = []
     for row in db.execute("SELECT url,stamp,CAST(report AS BLOB) AS report FROM network_reports ORDER BY stamp,url").fetchall():
         if (body := saved_object(row["report"])) is None:
@@ -1104,6 +1110,11 @@ def status(db, sources: list[dict]) -> dict:
     network_since, site_since = store_mod.get_meta(db, "network_publish_since"), store_mod.get_meta(db, "publish_since")
     publish_since = network_since if store_mod.get_meta(db, "network_ever_enabled") == "1" else network_since or (site_since if mode == "publish" else None)
     target_table = source_target_table(active_sources[0]) if active_sources else "network_reports"
+    if not _has_table(db, "network_reports"):
+        return {
+            "mode": mode, "publish_since": publish_since, "target_table": target_table,
+            "reports": 0, "last_report_at": None, "incidents": [],
+        }
     count, last_report_at = db.execute("SELECT COUNT(*), MAX(stamp) FROM network_reports").fetchone()
     if not active_sources and not count:
         return {

@@ -593,8 +593,8 @@ _BROWSER_DELIVERY_SENT_REJECT_RE = re.compile(
     re.IGNORECASE,
 )
 _CAND_BROWSER_DELIVERY_NEG_RE = re.compile(
-    r"\b(?:not|never|no|won['’]?t|will\s+not|doesn['’]?t|does\s+not|cannot|can['’]?t|"
-    r"unlikely\s+to|without|neither|nor)\b(?:\s+\w+){0,4}\s*$",
+    r"\b(?:not|never|no(?!\s+(?:doubt|wonder|question)\b)|won['’]?t|will\s+not|doesn['’]?t|does\s+not|cannot|can['’]?t|"
+    r"unlikely\s+to|without(?!\s+(?:a\s+)?doubt\b)|neither|nor)\b(?:\s+\w+){0,4}\s*$",
     re.IGNORECASE,
 )
 

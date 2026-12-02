@@ -787,6 +787,10 @@ _PLATFORM_CLAUSE_SPLIT_RE = re.compile(
     r"(?:updates?|brings?|adds?|ships?|uses?|switches?|migrates?|adopts?|replaces?|drops?|includes?|receives?|gets?|moves?|bases?)\b)",
     re.IGNORECASE,
 )
+_PLATFORM_CLAUSE_PRED_RE = re.compile(
+    r"\b(?:updates?|brings?|adds?|ships?|uses?|switches?|migrates?|adopts?|replaces?|drops?|includes?|receives?|gets?|moves?|bases?|runs?|targets?)\b",
+    re.IGNORECASE,
+)
 _AND_SPLIT_RE = re.compile(r"(,?\s+(?:and|alongside)\s+)", re.IGNORECASE)
 
 
@@ -816,6 +820,7 @@ def _split_platform_clauses(text: str) -> list[str]:
                             and _ANDROID_ONLY_COMPONENT_RE.search(rebuilt[-1])
                             and _DESKTOP_PLATFORM_RE.search(part)
                             and _FIREFOX_ESR_RE.search(part)
+                            and _PLATFORM_CLAUSE_PRED_RE.search(part)
                             and not _ANDROID_RE.search(part)
                         )
                     ):
