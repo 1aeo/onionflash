@@ -13,7 +13,7 @@ import pytest
 from helpers import (
     DATE, LATER, TOR_WORK_ITEM_URL, FakeClient, FakeLLM, Reviewer, Writer, analysis, completion, damage_item,
     decision_codes, decision_rows, editorial_act, enrich_with_client, gitlab_source, gql_note,
-    gql_notes_response, invoke_cli, item, make_config, patch_cli_pipeline, pending, queued_row,
+    gql_notes_response, invoke_cli, item, item_row, make_config, patch_cli_pipeline, pending, queued_row,
     raise_once, run_gate as run, seed_ignored, seed_legacy, seed_rejected, seed_story, tag, verdict, write_toml,
 )
 from onionflash import analyze, candidate, cli, comments, decisions, editorial, rejection, review, review_gate
@@ -181,7 +181,7 @@ def test_decision_rows_roll_back_with_their_outcome(context):
         store.defer(failing["id"], "Model returned invalid JSON", cfg["llm"], DATE, terminal=True, code="writer.invalid_json")
     store.db.execute("CREATE TRIGGER no_log BEFORE INSERT ON decision_log BEGIN SELECT RAISE(ABORT,'log unavailable'); END")
     store.db.commit()
-    rows = {inc["id"]: dict(store.db.execute("SELECT * FROM items WHERE id=?", (inc["id"],)).fetchone()) for inc in (struck, held, approved)}
+    rows = {inc["id"]: item_row(store, inc["id"]) for inc in (struck, held, approved)}
     for attempt in (lambda: run(cfg, store, rows[held["id"]], Writer(), Reviewer(verdict("hold"))),
                     lambda: run(cfg, store, rows[approved["id"]], Writer(), Reviewer(verdict())),
                     lambda: store.defer(failing["id"], "Model returned invalid JSON", cfg["llm"], DATE, terminal=True),

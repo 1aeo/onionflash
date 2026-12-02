@@ -6,12 +6,11 @@ import pytest
 
 from helpers import (
     DATE, LATER, STORY, Reviewer, Writer, analysis, editorial_act, insert_approval, item, make_note,
-    pending, queued_row, run_gate, seed_source_story, story_payload, update_analysis, verdict,
+    mapped_item, pending, queued_row, run_gate, seed_source_story, story_payload, update_analysis, verdict,
     wire_reviewer,
 )
 from onionflash import candidate, editorial, rejection, review, review_gate, source_packet
 from onionflash.analyze import tag_notice
-from onionflash.config import DEFAULTS
 from onionflash.render import prepare_story
 from onionflash.util import (
     cve_ids, digest, duplicate_issue_refs, duplicate_target_refs, gitlab_refs, item_cluster,
@@ -314,9 +313,7 @@ def test_tag_explicit_mapping_and_retirement_alias_preserve_existing_lifecycle(s
     tag = item(kind="tag", authority="official", title="tor-0.4.9.17", content="",
                url="https://example.org/tag17")
     row = pending(store, tag)
-    with store.db:
-        store.db.execute("UPDATE items SET story_id=? WHERE id=?", (prior["id"], row["id"]))
-    mapped = {**row, "story_id": prior["id"]}
+    mapped = mapped_item(store, row, prior["id"])
     assert candidate.associate(store.db, mapped)[0]["id"] == prior["id"]
     with store.db:
         store.db.execute("UPDATE items SET story_id=NULL WHERE id=?", (row["id"],))
@@ -527,10 +524,7 @@ def test_relations_tag_citation_locked_hold_upgrade_and_update(context):
                               confidence="confirmed", state="released",
                               evidence=["Official Tor 0.4.9.20 release announcement with security fixes."])
     # This downstream confidence-update check starts from a previously mapped source.
-    ann_row = pending(store, official_ann)
-    with store.db:
-        store.db.execute("UPDATE items SET story_id=? WHERE id=?", (release_id, ann_row["id"]))
-    ann_row["story_id"] = release_id
+    ann_row = pending(store, official_ann, target=release_id)
     assert run_gate(cfg, store, ann_row,
                     Writer(ann_upd), Reviewer(verdict(update=True)))["status"] == "published"
     after_ann = store.stories()[0]
@@ -728,9 +722,7 @@ def test_same_story_routing_overlap_guards_and_cite_on_skip(context):
     ):
         row_rel = pending(store, inc)
         if routed:
-            with store.db:
-                store.db.execute("UPDATE items SET story_id=? WHERE id=?", (rel_story["id"], row_rel["id"]))
-            row_rel = queued_row(store, row_rel["id"], LATER)
+            row_rel = mapped_item(store, row_rel, rel_story["id"])
         assert run_gate(cfg, store, row_rel, Writer(update_analysis(evidence=[quote])), Reviewer(skip_reply))["status"] == "ignored"
         after_rel = story_payload(store, rel_story["id"])
         assert len(after_rel["sources"]) == 2 and after_rel["updated_at"] == before_updated

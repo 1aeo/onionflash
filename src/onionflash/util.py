@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import inspect
 import ipaddress
 import json
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
+from typing import NamedTuple
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
-from .schema import PRODUCTS, SOFTWARE
+from .schema import PRODUCTS, SHA256_RE, SOFTWARE
 
 UTC = timezone.utc
 
@@ -126,12 +128,66 @@ def digest(value: object) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
+_INVALID_TEXT_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+_CONTROL_STRIP_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+_HORIZ_SPACE_RE = re.compile(r"[ \t]+")
+_PARTIAL_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9_-]*")
+_HIDDEN_TAG_PREFIX_RE = re.compile(r"</?(?:script|style|noscript|template)\b", re.I)
+_HIDDEN_TAGS = frozenset({"script", "style", "noscript", "template"})
+_BLOCK_TAGS = frozenset({"p", "div", "li", "pre", "blockquote"})
+_BAD_URL_CHAR_RE = re.compile(r"[\x00-\x20\x7f\\\ufffe\uffff]")
+_NUMERIC_HOST_PART_RE = re.compile(r"(?:0x[0-9a-f]+|[0-9]+)")
+_SINGLE_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+ADVISORY_ID_RE = re.compile(r"\b(?:TROVE|CVE)-\d{4}-\d+\b", re.I)
+
+
+def is_sha256(value: object) -> bool:
+    """Return whether `value` is a lowercase 64-character hex SHA-256 string."""
+    return isinstance(value, str) and bool(SHA256_RE.fullmatch(value))
+
+
+def sig_params(target: object) -> Mapping[str, inspect.Parameter]:
+    """Return callable signature parameters, or `{}` when introspection is unavailable."""
+    try:
+        return inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return {}
+
+
+def supports_kwarg(fn: object, name: str) -> bool:
+    """Return whether `fn` accepts keyword argument `name` explicitly or via `**kwargs`."""
+    params = sig_params(fn)
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def filter_kwargs(fn: object, kwargs: dict) -> dict:
+    """Filter `kwargs` to parameters accepted by `fn`, preserving all when `**kwargs` exists."""
+    params = sig_params(fn)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def header_ci(headers: Mapping[str, str] | None, name: str) -> str | None:
+    """Return a header value matching `name` case-insensitively, or None."""
+    if not headers:
+        return None
+    target = name.lower()
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == target:
+            return str(value)
+    return None
+
+
+def advisory_ids(text: object) -> set[str]:
+    """Extract uppercase `TROVE-YYYY-NNNN` and `CVE-YYYY-NNNN` identifiers from text."""
+    return {m.upper() for m in ADVISORY_ID_RE.findall(text)} if isinstance(text, str) else set()
+
+
 def has_invalid_text_chars(value: str) -> bool:
     """Reject ASCII control characters (other than tab/newline), DEL, surrogates, and XML noncharacters."""
-    return any(
-        (ord(c) < 32 and c not in "\n\t") or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF or c in "\ufffe\uffff"
-        for c in value
-    )
+    return bool(_INVALID_TEXT_CHAR_RE.search(value))
 
 
 DOMAIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
@@ -330,25 +386,25 @@ class _TextParser(HTMLParser):
             self.line_start = part.endswith(("\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"))
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
-        if tag in {"script", "style", "noscript", "template"}:
+        if tag in _HIDDEN_TAGS:
             self.hidden += 1
         elif self.mark_blockquotes and self.hidden:
             return
         elif tag == "blockquote" and self.mark_blockquotes:
             self._append("\n")
             self.quote_depth += 1
-        elif tag in {"p", "br", "div", "li", "h1", "h2", "h3", "pre", "blockquote"}:
+        elif tag in _BLOCK_TAGS or tag in {"br", "h1", "h2", "h3"}:
             self._append("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in {"script", "style", "noscript", "template"}:
+        if tag in _HIDDEN_TAGS:
             self.hidden = max(0, self.hidden - 1)
         elif self.mark_blockquotes and self.hidden:
             return
         elif tag == "blockquote" and self.mark_blockquotes:
             self._append("\n")
             self.quote_depth = max(0, self.quote_depth - 1)
-        elif tag in {"p", "div", "li", "pre", "blockquote"}:
+        elif tag in _BLOCK_TAGS:
             self._append("\n")
 
     def handle_data(self, data: str) -> None:
@@ -370,10 +426,7 @@ def plain_text(value: object, limit: int, *, html: bool = True, mark_blockquotes
         if pending.startswith("<"):
             if not truncated_raw and (
                 pending in {"<", "</"}
-                or (
-                    re.fullmatch(r"</?[A-Za-z][A-Za-z0-9_-]*", pending)
-                    and not re.match(r"</?(?:script|style|noscript|template)\b", pending, re.I)
-                )
+                or (_PARTIAL_TAG_RE.fullmatch(pending) and not _HIDDEN_TAG_PREFIX_RE.match(pending))
             ):
                 literal_tail = pending
             parser.rawdata = ""
@@ -382,64 +435,128 @@ def plain_text(value: object, limit: int, *, html: bool = True, mark_blockquotes
             parser.handle_data(literal_tail)
         text = "".join(parser.parts)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = _SURROGATE_RE.sub("\ufffd", text)
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]", "", text)
-    return re.sub(r"[ \t]+", " ", re.sub(r"\n{3,}", "\n\n", text)).strip()[:limit]
+    text = _CONTROL_STRIP_RE.sub("", _SURROGATE_RE.sub("\ufffd", text))
+    return _HORIZ_SPACE_RE.sub(" ", _MULTI_BLANK_RE.sub("\n\n", text)).strip()[:limit]
+
+
+class _UrlError(ValueError):
+    """Structured internal URL validation error mapped to caller-specific exception messages."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class _ValidatedUrl(NamedTuple):
+    parsed: object
+    httpx_url: object
+    raw_host: str
+    clean_host: str
+    port: int | None
+
+
+def validate_url_parts(
+    value: object,
+    *,
+    allow_http: bool = False,
+    max_len: int | None = None,
+    allow_local: bool = False,
+    address_policy=None,
+    check_ip_special: bool = False,
+    include_path_query: bool = False,
+) -> _ValidatedUrl:
+    """Validate URL syntax, IDNA host, and IP/domain policy, returning normalized components."""
+    if not isinstance(value, str) or (max_len is not None and len(value) > max_len) or _BAD_URL_CHAR_RE.search(value):
+        raise _UrlError("syntax")
+    try:
+        value.encode("utf-8")
+        parsed = urlsplit(value)
+        port = parsed.port
+    except (UnicodeError, ValueError):
+        raise _UrlError("syntax") from None
+    raw_split_host = parsed.hostname or ""
+    allowed_schemes = {"http", "https"} if allow_http else {"https"}
+    if (
+        parsed.scheme not in allowed_schemes
+        or not raw_split_host
+        or "%" in raw_split_host
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise _UrlError("scheme")
+    if port is not None and not 1 <= port <= 65535:
+        raise _UrlError("port")
+    import httpx
+
+    probe = (
+        urlunsplit((parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, ""))
+        if include_path_query
+        else urlunsplit((parsed.scheme, parsed.netloc, "/", "", ""))
+    )
+    try:
+        httpx_url = httpx.URL(probe)
+        raw_host = httpx_url.raw_host.decode("ascii").lower()
+    except (httpx.InvalidURL, UnicodeError, ValueError):
+        raise _UrlError("syntax") from None
+    if not raw_host or "%" in raw_host or raw_host.endswith(".."):
+        raise _UrlError("syntax")
+    clean_host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if not clean_host:
+        raise _UrlError("syntax")
+    try:
+        address = ipaddress.ip_address(clean_host)
+    except ValueError:
+        if not allow_local and (
+            clean_host == "localhost" or clean_host.endswith((".localhost", ".local", ".internal"))
+        ):
+            raise _UrlError("local") from None
+        if all(_NUMERIC_HOST_PART_RE.fullmatch(part) for part in clean_host.split(".")):
+            raise _UrlError("numeric") from None
+        if "." not in clean_host:
+            if not allow_local:
+                raise _UrlError("local") from None
+            if not _SINGLE_LABEL_RE.fullmatch(clean_host):
+                raise _UrlError("syntax") from None
+        elif not is_valid_domain(clean_host):
+            raise _UrlError("syntax") from None
+    else:
+        if clean_host != raw_host:
+            raise _UrlError("ip_dot") from None
+        if check_ip_special and (
+            address.is_unspecified
+            or address.is_multicast
+            or (isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None)
+        ):
+            raise _UrlError("private") from None
+        if address_policy is not None:
+            if not address_policy.permits(address):
+                raise _UrlError("private") from None
+        elif not allow_local:
+            from . import transport
+
+            if not transport.PUBLIC_ADDRESS_POLICY.permits(address):
+                raise _UrlError("private") from None
+    return _ValidatedUrl(parsed, httpx_url, raw_host, clean_host, port)
+
+
+_CANONICAL_URL_ERRORS = {
+    "syntax": "Invalid source URL",
+    "ip_dot": "Invalid source URL",
+    "scheme": "Source URLs must be public HTTPS URLs without credentials",
+    "port": "Invalid URL port",
+    "local": "Local source URL is not allowed",
+    "numeric": "Ambiguous numeric source host is not allowed",
+    "private": "Private source URL is not allowed",
+}
 
 
 def canonical_url(value: str) -> str:
     """Validate public citation syntax, and unify known GitLab issue aliases."""
-    if (
-        not isinstance(value, str)
-        or len(value) > 4096
-        or "\\" in value
-        or any(ord(c) < 33 or ord(c) == 127 or c in "\ufffe\uffff" for c in value)
-    ):
-        raise ValueError("Invalid source URL")
-    value.encode("utf-8")
-    parsed = urlsplit(value)
-    raw_host = parsed.hostname or ""
-    if (
-        parsed.scheme != "https"
-        or not raw_host
-        or "%" in raw_host
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
-        raise ValueError("Source URLs must be public HTTPS URLs without credentials")
     try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("Invalid URL port") from exc
-    if port is not None and not 1 <= port <= 65535:
-        raise ValueError("Invalid URL port")
-    import httpx
-
-    try:
-        decoded_host = httpx.URL(urlunsplit(("https", parsed.netloc, "/", "", ""))).raw_host.decode("ascii").lower()
-    except (httpx.InvalidURL, UnicodeError, ValueError) as exc:
-        raise ValueError("Invalid source URL") from exc
-    if "%" in decoded_host or decoded_host.endswith(".."):
-        raise ValueError("Invalid source URL")
-    host = decoded_host[:-1] if decoded_host.endswith(".") else decoded_host
-    if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
-        raise ValueError("Local source URL is not allowed")
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        if "." not in host:
-            raise ValueError("Local source URL is not allowed")
-        if all(re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", part) for part in host.split(".")):
-            raise ValueError("Ambiguous numeric source host is not allowed")
-        if not is_valid_domain(host):
-            raise ValueError("Invalid source URL")
-    else:
-        if host != decoded_host:
-            raise ValueError("Invalid source URL")
-        from . import transport
-
-        if not transport.PUBLIC_ADDRESS_POLICY.permits(address):
-            raise ValueError("Private source URL is not allowed")
+        validated = validate_url_parts(value, allow_http=False, max_len=4096, allow_local=False)
+    except _UrlError as exc:
+        raise ValueError(_CANONICAL_URL_ERRORS[exc.code]) from None
+    parsed, _, _, host, port = validated
     authority = f"[{host}]" if ":" in host else host
     if port is not None and port != 443:
         authority += f":{port}"
@@ -536,15 +653,8 @@ def gitlab_repo_name(url: object) -> str | None:
     return path.rsplit("/", 1)[-1] if path else None
 
 
-def software_from_url(url: object) -> str | None:
-    """Map an upstream Tor Project GitLab, blog release, Tails, or Orbot URL to a software slug."""
-    path = gitlab_project_path(url)
-    if path is not None:
-        return GITLAB_SOFTWARE_PROJECTS.get(path)
-    if not isinstance(url, str):
-        return None
-    raw = url.strip()
-    if not raw:
+def _https_url_parts(url: object) -> tuple[str, str] | None:
+    if not isinstance(url, str) or not (raw := url.strip()):
         return None
     try:
         parsed = urlsplit(raw)
@@ -553,13 +663,28 @@ def software_from_url(url: object) -> str | None:
         return None
     if parsed.scheme.lower() != "https" or port is not None:
         return None
-    netloc = parsed.netloc.lower()
+    return parsed.netloc.lower(), parsed.path
+
+
+def _has_dot_segment(path: str) -> bool:
+    return any(seg in {".", ".."} for seg in unquote(path).split("/"))
+
+
+def software_from_url(url: object) -> str | None:
+    """Map an upstream Tor Project GitLab, blog release, Tails, or Orbot URL to a software slug."""
+    path = gitlab_project_path(url)
+    if path is not None:
+        return GITLAB_SOFTWARE_PROJECTS.get(path)
+    parts = _https_url_parts(url)
+    if parts is None:
+        return None
+    netloc, raw_path = parts
     if netloc in {"tails.net", "www.tails.net"}:
         return "tails"
     if netloc in {"github.com", "www.github.com"}:
-        if any(seg in {".", ".."} for seg in unquote(parsed.path).split("/")):
+        if _has_dot_segment(raw_path):
             return None
-        gh_path = parsed.path.lower()
+        gh_path = raw_path.lower()
         if gh_path.startswith((
             "/guardianproject/orbot-android/",
             "/guardianproject/orbot-apple/",
@@ -569,7 +694,7 @@ def software_from_url(url: object) -> str | None:
         return None
     if netloc != "blog.torproject.org":
         return None
-    blog_path = parsed.path.lower()
+    blog_path = raw_path.lower()
     for prefix, software in _BLOG_RELEASE_PREFIXES:
         if blog_path.startswith(prefix):
             return software
@@ -645,6 +770,10 @@ _SOFTWARE_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_SOFTWARE_SET = frozenset(SOFTWARE)
+_PRODUCT_SET = frozenset(PRODUCTS)
+
+
 def infer_story_products(
     products: Iterable[object],
     sources: Iterable[object] = (),
@@ -655,10 +784,14 @@ def infer_story_products(
 ) -> list[str]:
     """Normalize `products`, infer concrete software slugs from sources/title, and optionally drop `network`."""
     found: list[str] = []
+    has_software = False
 
     def _add(slug: object) -> None:
-        if isinstance(slug, str) and slug in PRODUCTS and slug not in found:
+        nonlocal has_software
+        if isinstance(slug, str) and slug in _PRODUCT_SET and slug not in found:
             found.append(slug)
+            if slug in _SOFTWARE_SET:
+                has_software = True
 
     for product in products or ():
         _add(product)
@@ -669,19 +802,19 @@ def infer_story_products(
         if not isinstance(entry, dict):
             continue
         _add(software_from_url(entry.get("url")))
-        if (src_prod := entry.get("product")) in SOFTWARE:
+        if isinstance(src_prod := entry.get("product"), str) and src_prod in _SOFTWARE_SET:
             _add(src_prod)
-        if (pt_family := item_pt_family(entry)) in SOFTWARE:
+        if (pt_family := item_pt_family(entry)) in _SOFTWARE_SET:
             _add(pt_family)
-    if not any(p in SOFTWARE for p in found) and isinstance(title, str) and title:
+    if not has_software and isinstance(title, str) and title:
         for slug, pattern in _SOFTWARE_TITLE_PATTERNS:
             if pattern.search(title):
                 _add(slug)
-    if not any(p in SOFTWARE for p in found) and isinstance(summary, str) and summary:
+    if not has_software and isinstance(summary, str) and summary:
         for slug, pattern in _SOFTWARE_TITLE_PATTERNS:
             if slug != "tor" and pattern.search(summary):
                 _add(slug)
-    if drop_network_fallback and any(p in SOFTWARE for p in found):
+    if drop_network_fallback and has_software:
         return [p for p in found if p != "network"]
     return found
 
@@ -711,21 +844,13 @@ _GITHUB_BASE_VERSION_RE = re.compile(r"(?<![^\W_]|\.)v?(\d+(?:\.\d+)+)", re.I)
 
 def github_release_repo_and_tag(url: object) -> tuple[str, str] | None:
     """Extract `(owner/repo, tag)` from a `https://github.com/<owner>/<repo>/releases/tag/<tag>` URL."""
-    if not isinstance(url, str):
+    parts = _https_url_parts(url)
+    if parts is None:
         return None
-    raw = url.strip()
-    if not raw:
+    netloc, path = parts
+    if netloc not in {"github.com", "www.github.com"} or _has_dot_segment(path):
         return None
-    try:
-        parsed = urlsplit(raw)
-        port = parsed.port
-    except ValueError:
-        return None
-    if parsed.scheme.lower() != "https" or port is not None or parsed.netloc.lower() not in {"github.com", "www.github.com"}:
-        return None
-    if any(seg in {".", ".."} for seg in unquote(parsed.path).split("/")):
-        return None
-    match = _GITHUB_RELEASE_TAG_RE.match(parsed.path)
+    match = _GITHUB_RELEASE_TAG_RE.match(path)
     if not match:
         return None
     owner, repo, raw_tag = match.groups()
@@ -735,41 +860,27 @@ def github_release_repo_and_tag(url: object) -> tuple[str, str] | None:
     return f"{owner}/{repo}", tag
 
 
+def _matches_prerelease(text: object, extra_re: re.Pattern[str]) -> bool:
+    if not isinstance(text, str) or not (stripped := text.strip()):
+        return False
+    return bool(
+        _PRERELEASE_VER_QUAL_RE.search(stripped)
+        or _PRERELEASE_LETTER_QUAL_RE.search(stripped)
+        or extra_re.search(stripped)
+    )
+
+
 def is_prerelease_version(text: object) -> bool:
     """Return whether `text` carries a pre-release version qualifier (`alpha`, `beta`, `rc`, `pre`, `dev`)."""
-    if not isinstance(text, str):
-        return False
-    stripped = text.strip()
-    if not stripped:
-        return False
-    return bool(
-        _PRERELEASE_VER_QUAL_RE.search(stripped)
-        or _PRERELEASE_LETTER_QUAL_RE.search(stripped)
-        or _PRERELEASE_TOKEN_RE.search(stripped)
-    )
-
-
-def _is_prerelease_title(title: str) -> bool:
-    stripped = title.strip()
-    if not stripped:
-        return False
-    return bool(
-        _PRERELEASE_VER_QUAL_RE.search(stripped)
-        or _PRERELEASE_LETTER_QUAL_RE.search(stripped)
-        or _PRERELEASE_TITLE_PHRASE_RE.search(stripped)
-    )
+    return _matches_prerelease(text, _PRERELEASE_TOKEN_RE)
 
 
 def is_github_prerelease_item(item: object) -> bool:
     """Return whether `item` is a GitHub release/tag feed entry representing a pre-release."""
-    if not isinstance(item, dict):
+    if not isinstance(item, dict) or (repo_and_tag := github_release_repo_and_tag(item.get("url"))) is None:
         return False
-    repo_and_tag = github_release_repo_and_tag(item.get("url"))
-    if repo_and_tag is None:
-        return False
-    _, tag = repo_and_tag
     title = item.get("title") if isinstance(item.get("title"), str) else ""
-    return item.get("prerelease") is True or is_prerelease_version(tag) or _is_prerelease_title(title)
+    return item.get("prerelease") is True or is_prerelease_version(repo_and_tag[1]) or _matches_prerelease(title, _PRERELEASE_TITLE_PHRASE_RE)
 
 
 def is_unenriched_github_bare_tag(item: object) -> bool:

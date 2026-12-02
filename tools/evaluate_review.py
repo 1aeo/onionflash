@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -20,8 +21,8 @@ from onionflash.llm import CompletionDeferred, is_quoted_list_post, unquoted_mai
 from onionflash.render import prepare_story
 from onionflash.review import EDITABLE, SPECIALISTS, Reviewer, final_holds, policy_hash
 from onionflash.review_gate import (OUTCOME_STAGES, ReviewRequests, _parallel_initial_review,
-                                    _parallel_specialist_verify, _pending_reask, _resume_specialist_reask,
-                                    advance_review, initial_review_state, recovery_status)
+                                    _step_specialist_verify, advance_review, initial_review_state,
+                                    recovery_status)
 from onionflash.schema import ITEM_ID_RE
 from onionflash.source_packet import LIMITS, OPTIONAL_SOURCE_FIELDS, normalize_labels, number_sources
 from onionflash.util import effective_authority, item_cluster, mandatory_news_rule, plain_text, safe_canonical_url, story_cluster
@@ -32,6 +33,13 @@ SCOPES = ("story", "latest_update")
 FLAWS = ("invented_impact", "dropped_hedge", "overclaim", "filler", "badge_misuse", "stale_fact")
 CATCH_TARGET, FLAW_FLOOR, FLOOR_CASES, FALSE_ALARM_LIMIT = 0.90, 0.80, 10, 0.10
 MAX_CASES, MAX_SECONDS, MAX_FILE_BYTES = 400, 43200, 2097152
+_CASE_COUNTERS = (
+    "matched", "false_approvals", "positive_rejections", "omissions", "errors",
+    "editorial_misses", "impact_cleared", "draft_unsupported", "repairs_verified",
+    "repairs_held", "repairs_skipped", "verification_repairs", "final_holds",
+    "published_after_checks", "route_cases", "matched_routes", "missed_routes",
+    "false_routes", "wrong_routes", "controlled_mismatches",
+)
 
 
 class EvaluationReviewer(Reviewer):
@@ -147,14 +155,38 @@ def writer_item(source: dict) -> dict:
     return item
 
 
-def _exact_url(raw_url: object) -> str:
+def _norm_url(raw_url: object, *, strip_fragment: bool = False) -> str:
     raw = str(raw_url or "")
+    if strip_fragment:
+        raw = raw.split("#", 1)[0]
     return safe_canonical_url(raw) or raw
 
 
-def _base_url(raw_url: object) -> str:
-    raw = str(raw_url or "").split("#", 1)[0]
-    return safe_canonical_url(raw) or raw
+def _shared_draft(key: str, item: dict, writer: Analyzer | None, drafts_lock: threading.Lock, drafts: dict, draft_events: dict):
+    event = None
+    owner = False
+    with drafts_lock:
+        if key in drafts:
+            return drafts[key]
+        if (event := draft_events.get(key)) is None:
+            event = draft_events[key] = threading.Event()
+            owner = True
+    if owner:
+        result_draft: object = AnalysisError("Writer failed unexpectedly")
+        try:
+            assert writer is not None
+            result_draft = writer.analyze(item)
+        except Exception as exc:
+            result_draft = exc
+            raise
+        finally:
+            with drafts_lock:
+                drafts[key] = result_draft
+                event.set()
+        return result_draft
+    event.wait()
+    with drafts_lock:
+        return drafts[key]
 
 
 def _wording(story: dict, scope: str = "story") -> str:
@@ -190,9 +222,9 @@ def _judged_metrics(judged: dict) -> dict:
     caught, paired, total = (sum(r.get(k, 0) for r in flagged.values()) for k in ("ok", "paired", "cases"))
     clean = judged.get("clean") or {"cases": 0, "ok": 0}
     alarms = clean["cases"] - clean["ok"]
-    missed = [*((["catch"] if total and paired / total < CATCH_TARGET else ())),
+    missed = [*(["catch"] if total and paired / total < CATCH_TARGET else ()),
               *(f for f, r in sorted(flagged.items()) if r["unique"] >= FLOOR_CASES and r["paired"] / r["cases"] < FLAW_FLOOR),
-              *((["false_alarms"] if clean["cases"] and alarms / clean["cases"] > FALSE_ALARM_LIMIT else ()))]
+              *(["false_alarms"] if clean["cases"] and alarms / clean["cases"] > FALSE_ALARM_LIMIT else ())]
     return {"target_missed": missed, "catch_rate": _rate(caught, total),
             "paired_catch_rate": _rate(paired, total), "false_alarm_rate": _rate(alarms, clean["cases"])}
 
@@ -248,12 +280,7 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
     _validate_cases(cases, draft=draft)
     output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    totals = {**dict.fromkeys(("cases", "matched", "false_approvals", "positive_rejections", "omissions", "errors",
-                               "editorial_misses", "impact_cleared", "draft_unsupported", "repairs_verified",
-                               "repairs_held", "repairs_skipped", "verification_repairs", "final_holds",
-                               "published_after_checks", "route_cases", "matched_routes", "missed_routes",
-                               "false_routes", "wrong_routes", "controlled_mismatches",
-                               "raw_inconsistencies", "unresolved_inconsistencies"), 0),
+    totals = {**dict.fromkeys(("cases", *_CASE_COUNTERS, "raw_inconsistencies", "unresolved_inconsistencies"), 0),
               "holds": {}, "incomplete": False}
     judged, outcomes, seen = {}, {}, set()
     identity = policy_hash(config)
@@ -261,6 +288,12 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
     credential = os.environ.get(config["llm"]["api_key_env"], "")
     dirauth_users = list(config["collection"]["dirauth_gitlab_users"])
     tor_core_users = list(config["collection"]["tor_core_gitlab_users"])
+    make_reviewer = lambda: EvaluationReviewer(config, deadline=deadline)
+    writer_cm = lambda: (
+        Analyzer(config, deadline=deadline, editorial_polish=polish, best_of=best_of,
+                 quote_digest=quote_digest, metadata_impact_pass=metadata_impact)
+        if draft else nullcontext(None)
+    )
 
     def _run_case(iteration: int, case: dict, reviewer: EvaluationReviewer, writer: Analyzer | None, drafts_lock: threading.Lock, drafts: dict, draft_events: dict) -> dict | None:
         if deadline is not None and time.monotonic() >= deadline:
@@ -274,18 +307,7 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
                   "existing_coverage": case.get("existing_coverage"), "reviews": [], **initial_review_state()}
         requests = ReviewRequests(record, specialists=specialists)
         reviewer.last_decoded = None
-        case_deltas = {
-            "false_approvals": 0, "omissions": 0, "errors": 0, "editorial_misses": 0,
-            "positive_rejections": 0, "impact_cleared": 0, "draft_unsupported": 0,
-            "repairs_verified": 0, "repairs_held": 0, "repairs_skipped": 0,
-            "verification_repairs": 0, "final_holds": 0, "published_after_checks": 0,
-            "route_cases": 0, "matched_routes": 0, "missed_routes": 0,
-            "false_routes": 0, "wrong_routes": 0, "controlled_mismatches": 0,
-            "matched": 0, "hold_code_full": None, "ok": None,
-        }
-
-        def _reviewer_factory():
-            return EvaluationReviewer(config, deadline=deadline)
+        case_deltas = {**dict.fromkeys(_CASE_COUNTERS, 0), "hold_code_full": None, "ok": None}
 
         try:
             candidate = case["candidate"]
@@ -293,34 +315,7 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
             item = writer_item(source)
             if draft:
                 key = json.dumps(case["packet"], sort_keys=True)
-                event_to_wait = None
-                is_owner = False
-                with drafts_lock:
-                    if key in drafts:
-                        cached_draft = drafts[key]
-                    elif key in draft_events:
-                        event_to_wait = draft_events[key]
-                    else:
-                        draft_events[key] = threading.Event()
-                        is_owner = True
-                if is_owner:
-                    try:
-                        assert writer is not None
-                        result_draft = writer.analyze(item)
-                    except (AnalysisError, CompletionDeferred, ValueError, TypeError, KeyError) as exc:
-                        result_draft = exc
-                    finally:
-                        with drafts_lock:
-                            if "result_draft" not in locals():
-                                result_draft = AnalysisError("Writer failed unexpectedly")
-                            drafts[key] = result_draft
-                            draft_events[key].set()
-                elif event_to_wait is not None:
-                    event_to_wait.wait()
-                    with drafts_lock:
-                        cached_draft = drafts[key]
-                if not is_owner:
-                    result_draft = cached_draft
+                result_draft = _shared_draft(key, item, writer, drafts_lock, drafts, draft_events)
                 if isinstance(result_draft, BaseException):
                     raise result_draft
                 record["draft"] = result_draft
@@ -332,14 +327,12 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
             prior_id = prior["id"] if prior else None
             row_source = source
             if scope == "latest_update":
-                by_exact = {u: s for s in reversed(case["packet"]["sources"]) if (u := _exact_url(s.get("url")))}
-                by_base = {u: s for s in reversed(case["packet"]["sources"]) if (u := _base_url(s.get("url")))}
                 cited_sources = [c for c in (candidate["updates"][-1].get("sources") or ()) if isinstance(c, dict)]
-                row_source = (
-                    next((m for c in cited_sources if (m := by_exact.get(_exact_url(c.get("url")))) is not None), None)
-                    or next((m for c in cited_sources if (m := by_base.get(_base_url(c.get("url")))) is not None), None)
-                    or source
-                )
+                for strip in (False, True):
+                    by_url = {u: s for s in reversed(case["packet"]["sources"]) if (u := _norm_url(s.get("url"), strip_fragment=strip))}
+                    if (matched_src := next((m for c in cited_sources if (m := by_url.get(_norm_url(c.get("url"), strip_fragment=strip))) is not None), None)) is not None:
+                        row_source = matched_src
+                        break
             row_item = item if row_source is source else writer_item(row_source)
             if row_source.get("closed_at"):
                 row_item = {**row_item, "closed_at": row_source["closed_at"]}
@@ -366,28 +359,14 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
                 ):
                     use_parallel = False
                     step = _parallel_initial_review(
-                        _reviewer_factory, text, prepared, record, requests,
+                        make_reviewer, text, prepared, record, requests,
                         on_verify=lambda: None, save_verify=lambda: None, specialists=specialists,
                     )
                 elif specialists > 1 and stage == "verify":
-                    if _pending_reask(record, stage, text, prepared):
-                        if record.get("pending_specialist_wave"):
-                            if requests.state["reserved"] < requests.max_requests:
-                                step = _resume_specialist_reask(
-                                    _reviewer_factory, reviewer, text, prepared, record, requests,
-                                )
-                            else:
-                                step = ("hold", ("verification", "specialist_budget"))
-                        elif requests.state["reserved"] < requests.max_requests:
-                            step = advance_review(reviewer, stage, text, prepared, record, requests)
-                        else:
-                            step = ("hold", ("verification", "specialist_budget"))
-                    elif requests.state["reserved"] + len(SPECIALISTS) > requests.max_requests:
-                        step = ("hold", ("verification", "specialist_budget"))
-                    else:
-                        step = _parallel_specialist_verify(
-                            _reviewer_factory, text, prepared, record, requests, specialists=specialists,
-                        )
+                    step = _step_specialist_verify(
+                        make_reviewer, reviewer, text, prepared, record, requests,
+                        specialists=specialists, parallel_verify=True,
+                    )
                 else:
                     step = advance_review(reviewer, stage, text, prepared, record, requests)
                 if step[0] not in {"verify", "repair", "tiebreak", "review"}:
@@ -462,11 +441,7 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
             record["error"] = type(exc).__name__
             if isinstance(exc, AnalysisError):
                 record["error_reason"] = str(exc)
-            last_diag = (
-                exc._eval_decoded_diagnostic
-                if hasattr(exc, "_eval_decoded_diagnostic")
-                else (reviewer.last_decoded if specialists == 1 else None)
-            )
+            last_diag = getattr(exc, "_eval_decoded_diagnostic", reviewer.last_decoded if specialists == 1 else None)
             if last_diag is not None:
                 record["decoded_diagnostic"] = last_diag
             record.setdefault("matched", False)
@@ -483,16 +458,9 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
         record, deltas, case, iteration = outcome["record"], outcome["deltas"], outcome["case"], outcome["iteration"]
         with state_lock:
             totals["cases"] += 1
-            for k in (
-                "matched", "false_approvals", "positive_rejections", "omissions", "errors",
-                "editorial_misses", "impact_cleared", "draft_unsupported", "repairs_verified",
-                "repairs_held", "repairs_skipped", "verification_repairs", "final_holds",
-                "published_after_checks", "route_cases", "matched_routes", "missed_routes",
-                "false_routes", "wrong_routes", "controlled_mismatches",
-            ):
+            for k in _CASE_COUNTERS:
                 totals[k] += deltas[k]
-            if deltas["hold_code_full"] is not None:
-                code = deltas["hold_code_full"]
+            if (code := deltas["hold_code_full"]) is not None:
                 totals["holds"][code] = totals["holds"].get(code, 0) + 1
             if "audit" in case and deltas["ok"] is not None:
                 ok = deltas["ok"]
@@ -521,9 +489,7 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
             draft_events: dict = {}
             drafts_lock = threading.Lock()
             if concurrency == 1:
-                with (EvaluationReviewer(config, deadline=deadline) as reviewer,
-                      Analyzer(config, deadline=deadline, editorial_polish=polish, best_of=best_of,
-                               quote_digest=quote_digest, metadata_impact_pass=metadata_impact) as writer):
+                with make_reviewer() as reviewer, writer_cm() as writer:
                     for case in cases:
                         outcome = _run_case(iteration, case, reviewer, writer, drafts_lock, drafts, draft_events)
                         if not _record_result(report, outcome):
@@ -532,12 +498,8 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
                 def _worker_case(case: dict):
                     if deadline is not None and time.monotonic() >= deadline:
                         return None
-                    with EvaluationReviewer(config, deadline=deadline) as w_rev:
-                        if draft:
-                            with Analyzer(config, deadline=deadline, editorial_polish=polish, best_of=best_of,
-                                          quote_digest=quote_digest, metadata_impact_pass=metadata_impact) as w_writer:
-                                return _run_case(iteration, case, w_rev, w_writer, drafts_lock, drafts, draft_events)
-                        return _run_case(iteration, case, w_rev, None, drafts_lock, drafts, draft_events)
+                    with make_reviewer() as w_rev, writer_cm() as w_writer:
+                        return _run_case(iteration, case, w_rev, w_writer, drafts_lock, drafts, draft_events)
 
                 cancelled = False
                 with ThreadPoolExecutor(max_workers=min(concurrency, len(cases))) as pool:

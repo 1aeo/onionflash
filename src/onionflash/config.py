@@ -13,7 +13,22 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .registry import DEFAULT_TOR_CORE_USERS
 from .schema import PRODUCTS
-from .util import DIRAUTH_GITLAB_USERS, canonical_url, is_valid_domain, is_valid_gitlab_user
+from .util import (
+    DIRAUTH_GITLAB_USERS,
+    _UrlError,
+    canonical_url,
+    is_valid_domain,
+    is_valid_gitlab_user,
+    validate_url_parts,
+)
+
+_CTL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ENV_VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+_SOURCE_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_HACKERONE_TEAM_RE = re.compile(r"[a-z0-9_-]{1,64}")
+_SOURCE_KINDS = frozenset({"feed", "tag", "gitlab_issue", "gitlab_mr", "metrics_timeline", "hackerone"})
+_SOURCE_AUTHORITIES = frozenset({"official", "community", "development", "telemetry", "hackerone"})
+_WEBSITE_LABELS = {"metrics_timeline": "Timeline", "hackerone": "HackerOne"}
 
 DEFAULT_TRUSTED_OPERATOR_DOMAINS = [
     "1aeo.com",
@@ -202,7 +217,16 @@ def _expand(value: str) -> str:
             raise ValueError(f"Required environment variable {name} is missing")
         return os.environ[name]
 
-    return re.sub(r"\$\{([A-Z_][A-Z0-9_]*)\}", sub, value)
+    return _ENV_VAR_RE.sub(sub, value)
+
+
+def _clean_ident_text(value: object, max_len: int, error: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str) or _CTL_RE.search(value):
+        raise ValueError(error)
+    stripped = value.strip()
+    if len(stripped) > max_len or (not allow_empty and not stripped):
+        raise ValueError(error)
+    return stripped
 
 
 def _dns_request_url(raw: str, canonical: str) -> str:
@@ -227,74 +251,114 @@ def _clean_endpoint_url(
     allow_local: bool = False,
     address_policy=None,
 ) -> str:
-    if not isinstance(url, str):
-        raise ValueError(error)
     try:
-        url.encode("utf-8")
-        parsed = urlsplit(url)
-        port = parsed.port
-    except (UnicodeError, ValueError):
+        validated = validate_url_parts(
+            url,
+            allow_http=allow_http,
+            allow_local=allow_local,
+            address_policy=address_policy,
+            check_ip_special=True,
+        )
+    except _UrlError:
         raise ValueError(error) from None
+    parsed = validated.parsed
     if (
-        parsed.scheme not in ({"https", "http"} if allow_http else {"https"})
-        or not parsed.hostname
-        or "%" in parsed.hostname
-        or (port is not None and not 1 <= port <= 65535)
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
+        parsed.query
         or parsed.fragment
         or (not trailing_slash and ("?" in url or "#" in url))
-        or "\\" in url
-        or any(ord(c) < 33 or ord(c) == 127 or c in "\ufffe\uffff" for c in url)
         or any(p in {".", ".."} for p in unquote(parsed.path).split("/"))
     ):
         raise ValueError(error)
-    import httpx
-
-    try:
-        parsed_url = httpx.URL(urlunsplit((parsed.scheme, parsed.netloc, "/", "", "")))
-        raw_host = parsed_url.raw_host.decode("ascii").lower()
-    except (httpx.InvalidURL, UnicodeError, ValueError):
-        raise ValueError(error) from None
-    if not raw_host or "%" in raw_host or raw_host.endswith(".."):
-        raise ValueError(error)
-    clean_host = raw_host[:-1] if raw_host.endswith(".") else raw_host
-    if not clean_host:
-        raise ValueError(error)
-    if not allow_local and (
-        clean_host == "localhost" or clean_host.endswith((".localhost", ".local", ".internal"))
-    ):
-        raise ValueError(error)
-    try:
-        ip = ipaddress.ip_address(clean_host)
-    except ValueError:
-        if all(re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", part) for part in clean_host.split(".")):
-            raise ValueError(error) from None
-        if "." in clean_host:
-            if not is_valid_domain(clean_host):
-                raise ValueError(error) from None
-        elif not (allow_local and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", clean_host)):
-            raise ValueError(error) from None
-    else:
-        if (
-            clean_host != raw_host
-            or ip.is_unspecified
-            or ip.is_multicast
-            or (isinstance(ip, ipaddress.IPv6Address) and ip.scope_id is not None)
-        ):
-            raise ValueError(error)
-        if address_policy is not None:
-            if not address_policy.permits(ip):
-                raise ValueError(error)
-        elif not allow_local:
-            from . import transport
-
-            if not transport.PUBLIC_ADDRESS_POLICY.permits(ip):
-                raise ValueError(error)
     if trailing_slash:
         return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/", "", ""))
     return url.rstrip("/")
+
+
+def _validate_source(source: dict, config: dict, ids: set[str]) -> None:
+    if not isinstance(source, dict) or set(source) - _SOURCE_KEYS:
+        raise ValueError("Invalid source keys")
+    source_id = source.get("id")
+    if not isinstance(source_id, str) or not _SOURCE_ID_RE.fullmatch(source_id) or source_id in ids:
+        raise ValueError("Source IDs must be unique short lowercase identifiers")
+    ids.add(source_id)
+    source.setdefault("name", source_id)
+    if not isinstance(source["name"], str) or _CTL_RE.search(source["name"]) or not 1 <= len(source["name"].strip()) <= 200:
+        raise ValueError("Invalid source name")
+    if source.get("kind") == "hackerone":
+        source.setdefault("authority", "hackerone")
+        source.setdefault("url", "https://hackerone.com/graphql")
+    for key, default in _SOURCE_DEFAULTS.items():
+        source.setdefault(key, copy.deepcopy(default))
+    alert_format = source.get("alert_format", "")
+    if not isinstance(alert_format, str) or alert_format not in {"", "consensus"}:
+        raise ValueError("Invalid source alert_format")
+    if "publish" in source and alert_format != "consensus":
+        raise ValueError("source.publish requires alert_format = 'consensus'")
+    if alert_format == "consensus":
+        source.setdefault("publish", False)
+        if not isinstance(source["publish"], bool):
+            raise ValueError("source.publish must be a boolean")
+        if source["kind"] != "feed":
+            raise ValueError("Consensus alert sources require kind = 'feed'")
+    for key, allowed, err in (
+        ("kind", _SOURCE_KINDS, "Unsupported source kind"),
+        ("authority", _SOURCE_AUTHORITIES, "Unsupported source authority"),
+        ("product", PRODUCTS, "Unsupported source product"),
+    ):
+        if not isinstance(source[key], str) or source[key] not in allowed:
+            raise ValueError(err)
+    if "hackerone_team" in source and source["kind"] != "hackerone":
+        raise ValueError("hackerone_team requires kind = 'hackerone'")
+    if source["kind"] == "hackerone":
+        if source["authority"] not in {"hackerone", "development"}:
+            raise ValueError("HackerOne sources require authority = 'hackerone' or 'development'")
+        team = source.get("hackerone_team")
+        if not isinstance(team, str) or not _HACKERONE_TEAM_RE.fullmatch(team):
+            raise ValueError("HackerOne sources require a valid hackerone_team")
+    if not isinstance(source["enabled"], bool) or not _check_range(source["interval_seconds"], 30, 604800):
+        raise ValueError("Invalid source enabled/interval_seconds")
+    if not isinstance(source["fallback_urls"], list) or len(source["fallback_urls"]) > 5:
+        raise ValueError("At most five fallback URLs per source")
+    if not isinstance(source.get("url"), str):
+        raise ValueError("Invalid source URL")
+    raw_url = source["url"]
+    source["url"] = canonical_url(raw_url)
+    if "website_url" in source:
+        source["website_url"] = canonical_url(source["website_url"])
+    if source["kind"] in _WEBSITE_LABELS or alert_format == "consensus":
+        label = _WEBSITE_LABELS.get(source["kind"], "Consensus")
+        if "website_url" not in source:
+            raise ValueError(f"{label} sources need website_url")
+        website = urlsplit(source["website_url"])
+        if website.query or website.fragment or not website.path.strip("/"):
+            raise ValueError(f"{label} website_url must be a clean URL")
+    raw_fallbacks = list(source["fallback_urls"])
+    source["fallback_urls"] = [canonical_url(u) for u in raw_fallbacks]
+    request_urls = {
+        canon: req
+        for raw_u, canon in ((raw_url, source["url"]), *zip(raw_fallbacks, source["fallback_urls"]))
+        if (req := _dns_request_url(raw_u, canon)) != canon
+    }
+    if request_urls:
+        source["_request_urls"] = request_urls
+    if "gitlab_project" in source:
+        if source["kind"] != "gitlab_issue":
+            raise ValueError("Comment configuration requires a GitLab issue source")
+        from .comments import CommentError, _identity
+
+        try:
+            _identity(source)
+        except (CommentError, ValueError) as exc:
+            raise ValueError("Invalid anonymous GitLab comments configuration") from exc
+    for key, global_key in (("max_pages", "max_pages"), ("max_items", "max_items_per_source")):
+        source.setdefault(key, config["collection"][global_key])
+        if not _check_range(source[key], *BOUNDS[global_key]):
+            raise ValueError(f"Invalid source {key}")
+    if "lookback_days" in source:
+        if source["kind"] == "metrics_timeline":
+            raise ValueError("metrics_timeline sources do not support lookback_days")
+        if not _check_range(source["lookback_days"], *BOUNDS["lookback_days"]):
+            raise ValueError("Invalid source lookback_days")
 
 
 def load_config(path: str | Path) -> dict:
@@ -378,149 +442,52 @@ def load_config(path: str | Path) -> dict:
         raise ValueError("Database must be outside public output")
 
     llm = config["llm"]
-    if any(ord(c) < 32 or ord(c) == 127 for c in llm["model"]) or not (llm_model := llm["model"].strip()):
-        raise ValueError("llm.model must be a valid model identifier")
-    llm["model"] = llm_model
+    llm["model"] = _clean_ident_text(llm["model"], 200, "llm.model must be a valid model identifier")
     if llm["writer_reasoning"] and not llm["send_chat_template_kwargs"]:
         raise ValueError("llm.writer_reasoning requires llm.send_chat_template_kwargs")
     if len(llm["pool_base_urls"]) > 16:
         raise ValueError("At most 16 LLM pool base URLs are supported")
-    llm["base_url"] = _expand(llm["base_url"])
-    for key in ("fallback_base_urls", "pool_base_urls"):
-        llm[key] = [_expand(u) if isinstance(u, str) else "" for u in llm[key]]
-        if any(not u.strip().rstrip("/") for u in llm[key]):
-            kind = "pool" if key == "pool_base_urls" else "fallback"
-            raise ValueError(f"Each LLM {kind} base URL must be a nonempty URL")
     for network in llm["allowed_networks"]:
         if not isinstance(network, str) or ipaddress.ip_network(network, strict=True).prefixlen == 0:
             raise ValueError("Each allowed_networks entry must be a non-default CIDR string")
-    llm_error = "Invalid LLM base URL; credentials belong in its environment variable"
     from . import transport
 
     llm_policy = transport.AddressPolicy(llm["allowed_networks"]) if llm["allowed_networks"] else transport.PUBLIC_ADDRESS_POLICY
     allow_llm_local = bool(llm["allowed_networks"])
-    if llm["base_url"]:
-        llm["base_url"] = _clean_endpoint_url(
-            llm["base_url"],
+
+    def clean_llm_url(url: str) -> str:
+        return _clean_endpoint_url(
+            url,
             allow_http=llm["allow_http"],
             trailing_slash=False,
-            error=llm_error,
+            error="Invalid LLM base URL; credentials belong in its environment variable",
             allow_local=allow_llm_local,
             address_policy=llm_policy,
         )
+
+    llm["base_url"] = _expand(llm["base_url"])
+    if llm["base_url"]:
+        llm["base_url"] = clean_llm_url(llm["base_url"])
     for key in ("fallback_base_urls", "pool_base_urls"):
-        llm[key] = [
-            _clean_endpoint_url(
-                url,
-                allow_http=llm["allow_http"],
-                trailing_slash=False,
-                error=llm_error,
-                allow_local=allow_llm_local,
-                address_policy=llm_policy,
-            )
-            for url in llm[key]
-        ]
+        expanded_urls = [_expand(u) if isinstance(u, str) else "" for u in llm[key]]
+        if any(not u.strip().rstrip("/") for u in expanded_urls):
+            kind = "pool" if key == "pool_base_urls" else "fallback"
+            raise ValueError(f"Each LLM {kind} base URL must be a nonempty URL")
+        llm[key] = [clean_llm_url(u) for u in expanded_urls]
 
     review = config["review"]
-    if not isinstance(review["model"], str) or len(review["model"]) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in review["model"]):
-        raise ValueError("review.model must be a short model identifier, or empty to inherit llm.model")
-    review["model"] = review["model"].strip()
+    review["model"] = _clean_ident_text(
+        review["model"],
+        200,
+        "review.model must be a short model identifier, or empty to inherit llm.model",
+        allow_empty=True,
+    )
 
     sources = config["sources"]
     if not isinstance(sources, list) or not 1 <= len(sources) <= 100:
         raise ValueError("Configure between 1 and 100 sources")
     ids: set[str] = set()
     for source in sources:
-        if not isinstance(source, dict) or set(source) - _SOURCE_KEYS:
-            raise ValueError("Invalid source keys")
-        source_id = source.get("id")
-        if not isinstance(source_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", source_id) or source_id in ids:
-            raise ValueError("Source IDs must be unique short lowercase identifiers")
-        ids.add(source_id)
-        source.setdefault("name", source_id)
-        if (
-            not isinstance(source["name"], str)
-            or not 1 <= len(source["name"].strip()) <= 200
-            or any(ord(c) < 32 or ord(c) == 127 for c in source["name"])
-        ):
-            raise ValueError("Invalid source name")
-        if source.get("kind") == "hackerone":
-            source.setdefault("authority", "hackerone")
-            source.setdefault("url", "https://hackerone.com/graphql")
-        for key, default in _SOURCE_DEFAULTS.items():
-            source.setdefault(key, copy.deepcopy(default))
-        alert_format = source.get("alert_format", "")
-        if not isinstance(alert_format, str) or alert_format not in {"", "consensus"}:
-            raise ValueError("Invalid source alert_format")
-        if "publish" in source and alert_format != "consensus":
-            raise ValueError("source.publish requires alert_format = 'consensus'")
-        if alert_format == "consensus":
-            source.setdefault("publish", False)
-            if not isinstance(source["publish"], bool):
-                raise ValueError("source.publish must be a boolean")
-            if source["kind"] != "feed":
-                raise ValueError("Consensus alert sources require kind = 'feed'")
-        if not isinstance(source["kind"], str) or source["kind"] not in {"feed", "tag", "gitlab_issue", "gitlab_mr", "metrics_timeline", "hackerone"}:
-            raise ValueError("Unsupported source kind")
-        if not isinstance(source["authority"], str) or source["authority"] not in {"official", "community", "development", "telemetry", "hackerone"}:
-            raise ValueError("Unsupported source authority")
-        if "hackerone_team" in source and source["kind"] != "hackerone":
-            raise ValueError("hackerone_team requires kind = 'hackerone'")
-        if source["kind"] == "hackerone":
-            if source["authority"] not in {"hackerone", "development"}:
-                raise ValueError("HackerOne sources require authority = 'hackerone' or 'development'")
-            team = source.get("hackerone_team")
-            if not isinstance(team, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", team):
-                raise ValueError("HackerOne sources require a valid hackerone_team")
-        if not isinstance(source["product"], str) or source["product"] not in PRODUCTS:
-            raise ValueError("Unsupported source product")
-        if not isinstance(source["enabled"], bool) or not _check_range(source["interval_seconds"], 30, 604800):
-            raise ValueError("Invalid source enabled/interval_seconds")
-        if not isinstance(source["fallback_urls"], list) or len(source["fallback_urls"]) > 5:
-            raise ValueError("At most five fallback URLs per source")
-        if not isinstance(source.get("url"), str):
-            raise ValueError("Invalid source URL")
-        raw_url = source["url"]
-        source["url"] = canonical_url(raw_url)
-        if "website_url" in source:
-            source["website_url"] = canonical_url(source["website_url"])
-        if source["kind"] in {"metrics_timeline", "hackerone"} or alert_format == "consensus":
-            label = (
-                "Timeline" if source["kind"] == "metrics_timeline"
-                else "HackerOne" if source["kind"] == "hackerone"
-                else "Consensus"
-            )
-            if "website_url" not in source:
-                raise ValueError(f"{label} sources need website_url")
-            website = urlsplit(source["website_url"])
-            if website.query or website.fragment or not website.path.strip("/"):
-                raise ValueError(f"{label} website_url must be a clean URL")
-        raw_fallbacks = list(source["fallback_urls"])
-        source["fallback_urls"] = [canonical_url(u) for u in raw_fallbacks]
-        request_urls = {
-            canon: req
-            for raw_u, canon in ((raw_url, source["url"]), *zip(raw_fallbacks, source["fallback_urls"]))
-            if (req := _dns_request_url(raw_u, canon)) != canon
-        }
-        if request_urls:
-            source["_request_urls"] = request_urls
-        if "gitlab_project" in source:
-            if source["kind"] != "gitlab_issue":
-                raise ValueError("Comment configuration requires a GitLab issue source")
-            from .comments import CommentError, _identity
-
-            try:
-                _identity(source)
-            except (CommentError, ValueError) as exc:
-                raise ValueError("Invalid anonymous GitLab comments configuration") from exc
-        for key, global_key in (("max_pages", "max_pages"), ("max_items", "max_items_per_source")):
-            source.setdefault(key, config["collection"][global_key])
-            if not _check_range(source[key], *BOUNDS[global_key]):
-                raise ValueError(f"Invalid source {key}")
-        if "lookback_days" in source:
-            if source["kind"] == "metrics_timeline":
-                raise ValueError("metrics_timeline sources do not support lookback_days")
-            if not _check_range(source["lookback_days"], *BOUNDS["lookback_days"]):
-                raise ValueError("Invalid source lookback_days")
+        _validate_source(source, config, ids)
     enabled_consensus_sources(sources, check_single=True)
     return config

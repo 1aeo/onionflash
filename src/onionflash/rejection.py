@@ -149,13 +149,13 @@ def _ready(row: dict) -> None:
 
 def _act(store, item_id: str, expected_hash: str, reason: str, action: str, observed: str | None) -> dict:
     reason, stamp = _request(item_id, expected_hash, reason, observed)
+    retrying = action == "retry"
     db = store.db
     with db:
-        statuses = {"rejected", "dismissed", "ignored"} if action == "retry" else {"rejected"}
-        row = _checked(db, item_id, expected_hash, statuses=statuses)
-        if action == "retry":
+        row = _checked(db, item_id, expected_hash, statuses={"rejected", "dismissed", "ignored"} if retrying else {"rejected"})
+        if retrying:
             _ready(row)
-        update = editorial.RESET_PENDING_SQL if action == "retry" else "status='dismissed',next_attempt_at=NULL"
+        update = editorial.RESET_PENDING_SQL if retrying else "status='dismissed',next_attempt_at=NULL"
         changed = db.execute(
             f"""UPDATE items SET {update}
                 WHERE id=? AND content_hash=? AND CAST(payload AS BLOB) IS ? AND status=? AND attempts=?
@@ -172,16 +172,14 @@ def _act(store, item_id: str, expected_hash: str, reason: str, action: str, obse
             (item_id, expected_hash, action, reason, stamp, row["status"], row["attempts"],
              row["rejections"], row["last_error"], row["next_attempt_at"]),
         )
-        code = "operator.dismissed" if action == "dismiss" else (
-            "operator.reconsidered" if row["status"] == "ignored" else "operator.retried"
-        )
+        code = ("operator.reconsidered" if row["status"] == "ignored" else "operator.retried") if retrying else "operator.dismissed"
         decisions.record(db, item_id, code, stamp, reason=reason, before_status=row["status"], before_error=row["last_error"])
-        if action == "retry":
+        if retrying:
             review_gate.reset_review_work(store, item_id)
         else:
             db.execute("UPDATE review_jobs SET approval_key=NULL WHERE item_id=?", (item_id,))
     return {"item_id": item_id, "content_hash": expected_hash, "action": action,
-            "status": "pending" if action == "retry" else "dismissed", "action_id": event.lastrowid}
+            "status": "pending" if retrying else "dismissed", "action_id": event.lastrowid}
 
 
 def retry_item(store, item_id: str, expected_hash: str, reason: str, observed: str | None = None) -> dict:

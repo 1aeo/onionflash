@@ -34,10 +34,10 @@ STALE_RE = re.compile(
 )
 SRV_RE = re.compile(r"(?:NOTICE|WARNING|ERROR): +Consensus is missing a current shared random value(?:\s+\(shared-rand-current-value\))?\Z")
 UNAVAIL_RE = re.compile(r"(?:NOTICE|WARNING|ERROR): +Unable to retrieve the (?:consensus|vote) from ")
-B_HOST_RE = re.compile(r"\b(?:consensus(?:es)?|directory[- ]authorit(?:y|ies)|dirauth\w*|voting[- ]authorit(?:y|ies))\b", re.IGNORECASE)
+_AUTH_CONSENSUS_PAT = r"consensus(?:es)?|directory[- ]authorit(?:y|ies)|dirauth\w*"
+B_HOST_RE = re.compile(rf"\b(?:{_AUTH_CONSENSUS_PAT}|voting[- ]authorit(?:y|ies))\b", re.IGNORECASE)
 C_HOST_RE = re.compile(
-    r"\b(?:shared[- ]random|shared_rand\w*|srv\b|commit[- ]and[- ]reveal"
-    r"|directory[- ]authorit(?:y|ies)|dirauth\w*|consensus(?:es)?)\b",
+    rf"\b(?:shared[- ]random|shared_rand\w*|srv\b|commit[- ]and[- ]reveal|{_AUTH_CONSENSUS_PAT})\b",
     re.IGNORECASE,
 )
 
@@ -405,13 +405,17 @@ def incidents(
     return stories, below
 
 
+_RULE_TITLES = {
+    "B": "Tor directory authorities miss hourly consensuses",
+    "C": "Tor consensus published without a shared random value",
+}
+
+
 def _story_title(rule: str, subject: str) -> str:
     if rule == "A":
         return f"Directory authority {subject} missing from the Tor consensus"
-    if rule == "B":
-        return "Tor directory authorities miss hourly consensuses"
-    if rule == "C":
-        return "Tor consensus published without a shared random value"
+    if rule in _RULE_TITLES:
+        return _RULE_TITLES[rule]
     raise ValueError(f"Unknown rule: {rule}")
 
 
@@ -733,6 +737,9 @@ def _resolve_host_link(
         _log_incident(db, inc["key"], "held.network.link_pending", observed, source_id, inc, story_id=host["id"], **kw)
         return "pending_link", None, endpoint_failures, deferred
 
+    def save_link(key_args: tuple, same_val: int | None, strikes: int) -> None:
+        db.execute(link_upsert, (*key_args, same_val, strikes, observed))
+
     for host in candidate_hosts(db, inc, source_id=source_id, observed=observed, log_locked=evaluate_mode):
         key_args = (inc["key"], host["id"], host["hash"], DOCTOR_LINK_VERSION)
         cached = db.execute("SELECT same_incident, failures FROM network_links WHERE incident_key=? AND host_id=? AND host_hash=? AND version=?", key_args).fetchone()
@@ -756,16 +763,16 @@ def _resolve_host_link(
             strikes = (cached["failures"] if cached else 0) + 1
             if strikes < 3:
                 with db:
-                    db.execute(link_upsert, (*key_args, None, strikes, observed))
+                    save_link(key_args, None, strikes)
                     return hold_pending(in_tx=True, error=str(exc))
             fail_code = f"failed.{exc.code}" if exc.code and f"failed.{exc.code}" in decisions.CODES else "failed.review.invalid_reply"
             with db:
-                db.execute(link_upsert, (*key_args, 0, strikes, observed))
+                save_link(key_args, 0, strikes)
                 _log_incident(db, f"{inc['key']}:{host['id']}:{host['hash'][:12]}", fail_code, observed, source_id, inc, story_id=host["id"], in_tx=True, error=str(exc))
             same = False
         else:
             with db:
-                db.execute(link_upsert, (*key_args, int(same), 0, observed))
+                save_link(key_args, int(same), 0)
         if same:
             return "attached", host, endpoint_failures, False
     return "standalone", None, endpoint_failures, False
@@ -951,6 +958,7 @@ def transfer_attached(
         dup_net_urls.update(r[0] for r in db.execute(f"SELECT url FROM network_reports WHERE url IN ({marks})", candidate_urls))
 
     dup_keys = {e["key"] for e in dup_network}
+    uids_by_key = {e["key"]: set(e.get("update_ids") or ()) for e in existing_net if e.get("key") in dup_keys}
     surv_updates = list(surv_copy.get("updates") or ())
     seen_updates = {(u.get("at"), u.get("text")) for u in surv_updates if isinstance(u, dict)}
     added_stamps: list[str] = []
@@ -962,9 +970,9 @@ def transfer_attached(
             continue
         rekeys = [
             (net_entry, _update_id(survivor_id, kind, u))
-            for net_entry in existing_net if net_entry.get("key") in dup_keys
+            for net_entry in existing_net if (key := net_entry.get("key")) in dup_keys
             for kind in _entry_kinds(net_entry, upd.get("text", ""))
-            for u in upd_urls if _update_id(story_id, kind, u) in set(net_entry.get("update_ids") or ())
+            for u in upd_urls if _update_id(story_id, kind, u) in uids_by_key[key]
         ]
         if rekeys:
             for net_entry, surv_uid in rekeys:

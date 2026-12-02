@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from itertools import groupby
 import re
 
 from ..util import has_invalid_text_chars, normalize_evidence, plain_text, safe_canonical_url, timestamp
@@ -131,36 +132,13 @@ def _chronological_notes(raw_notes: object) -> list[dict]:
     return [entry for _, entry in ordered]
 
 
-def _note_url_matches(req_url: str, note_url: str) -> bool:
-    if not req_url:
-        return True
-    if not note_url:
-        return False
-    if req_url == note_url:
-        return True
-    canon_req = safe_canonical_url(req_url)
-    canon_note = safe_canonical_url(note_url)
-    return bool(canon_req and canon_note and canon_req == canon_note)
-
-
 def _unquoted_note_spans(body: str) -> list[str]:
     """Split a note body into contiguous non-quoted text spans, preserving original separators."""
-    blocks: list[str] = []
-    cur: list[str] = []
-    for line in body.splitlines(keepends=True):
-        if line.lstrip().startswith(">"):
-            if cur:
-                joined = "".join(cur)
-                if joined.strip():
-                    blocks.append(joined)
-                cur = []
-        else:
-            cur.append(line)
-    if cur:
-        joined = "".join(cur)
-        if joined.strip():
-            blocks.append(joined)
-    return blocks
+    return [
+        joined
+        for quoted, grp in groupby(body.splitlines(keepends=True), key=lambda ln: ln.lstrip().startswith(">"))
+        if not quoted and (joined := "".join(grp)).strip()
+    ]
 
 
 def _note_unquoted_text(body: str) -> str:
@@ -210,7 +188,7 @@ def _verify_digest_anchors(raw_anchors: object, chrono_notes: list[dict]) -> lis
     if not isinstance(raw_anchors, list):
         return []
     indexed = [
-        (note, _unquoted_note_spans(note["body"]), note["author"].lstrip("@").strip().casefold())
+        (note, _unquoted_note_spans(note["body"]), note["author"].lstrip("@").strip().casefold(), safe_canonical_url(note["url"]))
         for note in chrono_notes
     ]
     verified: list[dict] = []
@@ -221,14 +199,7 @@ def _verify_digest_anchors(raw_anchors: object, chrono_notes: list[dict]) -> lis
         raw_quote = entry.get("quote")
         raw_author = entry.get("author", "")
         raw_url = entry.get("url", "")
-        if (
-            not isinstance(raw_quote, str)
-            or not isinstance(raw_author, str)
-            or not isinstance(raw_url, str)
-            or has_invalid_text_chars(raw_quote)
-            or has_invalid_text_chars(raw_author)
-            or has_invalid_text_chars(raw_url)
-        ):
+        if any(not isinstance(v, str) or has_invalid_text_chars(v) for v in (raw_quote, raw_author, raw_url)):
             continue
         quote = raw_quote.strip()
         if not quote or len(quote) > DIGEST_MAX_QUOTE_CHARS:
@@ -239,13 +210,17 @@ def _verify_digest_anchors(raw_anchors: object, chrono_notes: list[dict]) -> lis
         req_author = raw_author.lstrip("@").strip().casefold()
         req_url = raw_url.strip()
         if req_url:
-            url_candidates = [item for item in indexed if _note_url_matches(req_url, item[0]["url"])]
+            canon_req = safe_canonical_url(req_url)
+            url_candidates = [
+                item for item in indexed
+                if item[0]["url"] == req_url or (canon_req and item[3] == canon_req)
+            ]
             if len(url_candidates) != 1:
                 continue
         else:
             url_candidates = indexed
         hits: list[tuple[dict, str]] = []
-        for note, spans, author_cf in url_candidates:
+        for note, spans, author_cf, _ in url_candidates:
             if req_author and req_author != author_cf:
                 continue
             if (literal := _find_unique_literal_span(spans, quote, norm_quote)) is not None:
@@ -292,30 +267,35 @@ def _unquoted_sentences(body: str) -> list[str]:
     return out
 
 
-def _note_turning_score(note: dict, idx: int, total: int) -> tuple[int, str]:
+def _signal_flags(text: str) -> tuple[bool, bool, bool]:
+    return bool(_DISAGREEMENT_RE.search(text)), bool(_FIX_CLOSE_RE.search(text)), bool(_NARROWING_RE.search(text))
+
+
+def _collect_disagreements(candidates) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        text = plain_text(raw, DIGEST_TEXT_CHARS, html=False)
+        norm = normalize_evidence(text)
+        if text and norm not in seen:
+            seen.add(norm)
+            out.append(text)
+            if len(out) >= DIGEST_MAX_DISAGREEMENTS:
+                break
+    return out
+
+
+def _note_turning_score(note: dict, idx: int, total: int) -> tuple[int, str, list[str]]:
     body = note["body"]
-    score = 0
-    if _DISAGREEMENT_RE.search(body):
-        score += 4
-    if _FIX_CLOSE_RE.search(body):
-        score += 3
-    if _NARROWING_RE.search(body):
-        score += 2
+    score = sum(w for flag, w in zip(_signal_flags(body), (4, 3, 2)) if flag)
     if idx == 0 or idx == total - 1:
         score += 2
     sents = _unquoted_sentences(body)
-    best_sent = ""
-    if sents:
-        best_sent = max(
-            sents,
-            key=lambda s: (
-                bool(_DISAGREEMENT_RE.search(s)),
-                bool(_FIX_CLOSE_RE.search(s)),
-                bool(_NARROWING_RE.search(s)),
-                -len(s) if len(s) > 200 else len(s),
-            ),
-        )
-    return score, best_sent
+    best_sent = max(
+        sents,
+        key=lambda s: (*_signal_flags(s), -len(s) if len(s) > 200 else len(s)),
+    ) if sents else ""
+    return score, best_sent, sents
 
 
 def _deterministic_long_thread_digest(
@@ -338,18 +318,13 @@ def _deterministic_long_thread_digest(
         ),
         reverse=True,
     )
-    for idx in mid_candidates:
-        if len(selected_indices) >= DIGEST_MAX_TIMELINE:
-            break
-        selected_indices.add(idx)
-        if chrono_notes[idx]["author"]:
-            seen_authors.add(chrono_notes[idx]["author"])
+    selected_indices.update(mid_candidates[: max(0, DIGEST_MAX_TIMELINE - len(selected_indices))])
 
     timeline: list[dict] = []
     raw_anchors: list[dict] = []
     for idx in sorted(selected_indices):
         note = chrono_notes[idx]
-        _, best_sent = scored[idx]
+        _, best_sent, _ = scored[idx]
         fallback = " ".join(ln.strip() for ln in note["body"].splitlines() if ln.strip() and not ln.lstrip().startswith(">"))
         point = plain_text(best_sent or fallback, DIGEST_TEXT_CHARS, html=False)
         if point:
@@ -366,40 +341,22 @@ def _deterministic_long_thread_digest(
                 "url": note["url"],
             })
 
-    raw_anchors.sort(
-        key=lambda a: (
-            bool(_DISAGREEMENT_RE.search(a["quote"])),
-            bool(_FIX_CLOSE_RE.search(a["quote"])),
-            bool(_NARROWING_RE.search(a["quote"])),
-        ),
-        reverse=True,
-    )
+    raw_anchors.sort(key=lambda a: _signal_flags(a["quote"]), reverse=True)
     anchors = _verify_digest_anchors(raw_anchors, chrono_notes)
-
-    disagreements: list[str] = []
-    seen_dis: set[str] = set()
-    for note in chrono_notes:
-        for sent in _unquoted_sentences(note["body"]):
-            if not _DISAGREEMENT_RE.search(sent):
-                continue
-            prefix = f"@{note['author']}: " if note["author"] else ""
-            text = plain_text(prefix + sent, DIGEST_TEXT_CHARS, html=False)
-            norm = normalize_evidence(text)
-            if text and norm not in seen_dis:
-                seen_dis.add(norm)
-                disagreements.append(text)
-                if len(disagreements) >= DIGEST_MAX_DISAGREEMENTS:
-                    break
-        if len(disagreements) >= DIGEST_MAX_DISAGREEMENTS:
-            break
+    disagreements = _collect_disagreements(
+        (f"@{note['author']}: " if note["author"] else "") + sent
+        for note, (_, _, sents) in zip(chrono_notes, scored)
+        for sent in sents
+        if _DISAGREEMENT_RE.search(sent)
+    )
 
     return {
         "comment_count": total,
         "comments_truncated": truncated,
         "participants": participants,
-        "timeline": timeline[:DIGEST_MAX_TIMELINE],
-        "anchors": anchors[:DIGEST_MAX_ANCHORS],
-        "disagreements": disagreements[:DIGEST_MAX_DISAGREEMENTS],
+        "timeline": timeline,
+        "anchors": anchors,
+        "disagreements": disagreements,
     }
 
 
@@ -415,13 +372,8 @@ def _invoke_digest_llm(llm_call, prompt: str, payload: dict, schema: dict, name:
         1 for p in params
         if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     )
-    if pos_count <= 1:
-        return llm_call(payload)
-    if pos_count == 2:
-        return llm_call(prompt, payload)
-    if pos_count == 3:
-        return llm_call(prompt, payload, schema)
-    return llm_call(prompt, payload, schema, name)
+    args = (payload,) if pos_count <= 1 else (prompt, payload, schema, name)[:pos_count]
+    return llm_call(*args)
 
 
 def _timestamps_conflict(req_ts: str, note_ts: str) -> bool:
@@ -517,19 +469,7 @@ def _normalize_llm_digest(
     timeline = [entry for _, entry in timeline_items[:DIGEST_MAX_TIMELINE]]
 
     anchors = _verify_digest_anchors(raw_digest["anchors"], chrono_notes)
-
-    disagreements: list[str] = []
-    seen_dis: set[str] = set()
-    for raw_item in raw_disagreements:
-        if not isinstance(raw_item, str):
-            continue
-        text = plain_text(raw_item, DIGEST_TEXT_CHARS, html=False)
-        norm = normalize_evidence(text)
-        if text and norm not in seen_dis:
-            seen_dis.add(norm)
-            disagreements.append(text)
-            if len(disagreements) >= DIGEST_MAX_DISAGREEMENTS:
-                break
+    disagreements = _collect_disagreements(raw_item for raw_item in raw_disagreements if isinstance(raw_item, str))
 
     if not timeline and not anchors and not disagreements:
         return None

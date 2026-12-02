@@ -808,6 +808,42 @@ class Store:
             assignments = ",".join(f"{name}=?" for name in fields)
             self.db.execute(f"UPDATE source_state SET {assignments} WHERE id=?", (*fields.values(), source["id"]))
 
+    @staticmethod
+    def _is_unenriched_tag(payload: object) -> bool:
+        return (
+            isinstance(payload, dict)
+            and payload.get("kind") == "tag"
+            and payload.get("tag_enriched") is not True
+            and payload.get("tag_enrich_checked") is not True
+        )
+
+    def _update_item_payload(self, item_id: str, payload: dict) -> None:
+        # Caller owns the surrounding transaction (e.g. Store.ingest immediate_transaction).
+        self.db.execute(
+            "UPDATE items SET payload=? WHERE id=?",
+            (json.dumps(payload, ensure_ascii=False), item_id),
+        )
+
+    def _load_story(self, story_id: str, *, extra_cols: str = "") -> tuple[sqlite3.Row | None, dict | None]:
+        cols = f"id,cluster_key,{extra_cols + ',' if extra_cols else ''}CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload_blob"
+        row = self.db.execute(f"SELECT {cols} FROM stories WHERE id=?", (story_id,)).fetchone()
+        return row, (saved_object(row["payload_blob"]) if row is not None else None)
+
+    def _upsert_refresh(
+        self, story_id: str, observed: str, update_count: int, refreshed_hash: str, status: str, policy_hash: str,
+    ) -> None:
+        self.db.execute(
+            """INSERT INTO story_refreshes(story_id,last_refreshed_at,update_count,refreshed_hash,status,policy_hash)
+               VALUES(?,?,?,?,?,?)
+               ON CONFLICT(story_id) DO UPDATE SET
+               last_refreshed_at=excluded.last_refreshed_at,
+               update_count=excluded.update_count,
+               refreshed_hash=excluded.refreshed_hash,
+               status=excluded.status,
+               policy_hash=excluded.policy_hash""",
+            (story_id, observed, update_count, refreshed_hash, status, policy_hash),
+        )
+
     def unenriched_tag_items(self, source_id: str, since: str) -> list[dict]:
         """Return stored `kind == 'tag'` item payloads for `source_id` updated on/after `since`, rotated by attempt count."""
         rows = self.db.execute(
@@ -833,12 +869,8 @@ class Store:
         found: list[dict] = []
         for row in rows:
             payload = saved_object(row["payload_blob"])
-            if not isinstance(payload, dict):
-                continue
             if (
-                payload.get("kind") == "tag"
-                and payload.get("tag_enriched") is not True
-                and payload.get("tag_enrich_checked") is not True
+                self._is_unenriched_tag(payload)
                 and isinstance(payload.get("updated_at"), str)
                 and payload["updated_at"] >= since
             ):
@@ -857,16 +889,10 @@ class Store:
                     (item_id,),
                 ).fetchone()
                 payload = saved_object(row["payload_blob"]) if row is not None else None
-                if (
-                    isinstance(payload, dict)
-                    and payload.get("kind") == "tag"
-                    and payload.get("tag_enriched") is not True
-                    and payload.get("tag_enrich_checked") is not True
-                ):
-                    marked = updater(payload)
+                if self._is_unenriched_tag(payload):
                     self.db.execute(
                         "UPDATE items SET payload=? WHERE id=?",
-                        (json.dumps(marked, ensure_ascii=False), item_id),
+                        (json.dumps(updater(payload), ensure_ascii=False), item_id),
                     )
                     updated += 1
         return updated
@@ -951,21 +977,15 @@ class Store:
                             restored = rehydrated if same_body else item
                             if closed_at is not None and restored is rehydrated:
                                 restored = {**restored, "closed_at": closed_at, "updated_at": item["updated_at"]}
-                            self.db.execute(
-                                "UPDATE items SET payload=? WHERE id=?",
-                                (json.dumps(restored, ensure_ascii=False), item_id),
-                            )
+                            self._update_item_payload(item_id, restored)
                         elif closed_at is not None:
-                            self.db.execute(
-                                "UPDATE items SET payload=? WHERE id=?",
-                                (json.dumps({**old, "closed_at": closed_at, "updated_at": item["updated_at"]}, ensure_ascii=False), item_id),
-                            )
+                            self._update_item_payload(item_id, {**old, "closed_at": closed_at, "updated_at": item["updated_at"]})
                         return False
                 elif not valid_old:
                     logging.getLogger(__name__).warning("Replacing damaged saved item %s", item_id)
                     if row["content_hash"] == content_hash or (row["status"] != "pending" and check_requested
                                                                and self.db.execute(requested, (item_id,)).fetchone()):
-                        self.db.execute("UPDATE items SET payload=? WHERE id=?", (json.dumps(item, ensure_ascii=False), item_id))
+                        self._update_item_payload(item_id, item)
                         return False
                 elif (
                     row["content_hash"] == content_hash
@@ -973,10 +993,7 @@ class Store:
                     or (row["status"] != "pending" and _unchanged_non_pending(old, item, content_hash, check_requested=check_requested))
                 ):
                     if row["content_hash"] == content_hash and (closed_at := _updated_closed_at(old, item)) is not None:
-                        self.db.execute(
-                            "UPDATE items SET payload=? WHERE id=?",
-                            (json.dumps({**old, "closed_at": closed_at, "updated_at": item["updated_at"]}, ensure_ascii=False), item_id),
-                        )
+                        self._update_item_payload(item_id, {**old, "closed_at": closed_at, "updated_at": item["updated_at"]})
                     return False
                 alias = editorial.retired(self.db, story_id=row["story_id"], cluster_key=row["cluster_key"])
                 if alias is not None and alias[1] is None:
@@ -1217,13 +1234,10 @@ class Store:
         """Attach a corroborating tag source without model calls or moving updated_at."""
         with immediate_transaction(self.db, "Citation commit requires a fresh transaction"):
             current = self.require_pending_item(row, "Source item changed before citation committed")
-            story_row = self.db.execute(
-                "SELECT id,cluster_key,CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload FROM stories WHERE id=?",
-                (story_id,),
-            ).fetchone()
+            story_row, story_payload = self._load_story(story_id)
             if editorial.retired(self.db, story_id=story_id, cluster_key=story_row["cluster_key"] if story_row else None) is not None:
                 raise editorial.RetiredStory("Story is retired")
-            if story_row is None or (story_payload := saved_object(story_row["payload"])) is None:
+            if story_row is None or story_payload is None:
                 raise candidate.StaleCandidate("Target story is no longer available")
             locked = editorial.is_locked(self.db, story_id)
             source = item_source(json.loads(current["payload"]))
@@ -1365,9 +1379,9 @@ class Store:
                         and story_id in verdict["criteria"]["new_information"]["reason"]
                         and not editorial.is_locked(self.db, story_id)
                     ):
-                        existing_row = self.db.execute("SELECT payload FROM stories WHERE id=?", (story_id,)).fetchone()
-                        if existing_row is not None:
-                            self._append_citation(story_id, json.loads(existing_row[0]), item_source(item_obj))
+                        existing_row, existing_obj = self._load_story(story_id)
+                        if existing_row is not None and existing_obj is not None:
+                            self._append_citation(story_id, existing_obj, item_source(item_obj))
                             cited_on_skip = True
             analysis_key = self.record_analysis(row, result, cache_key, observed, review_record=review_record)
             if payload is not None:
@@ -1397,8 +1411,7 @@ class Store:
                     ).fetchone()
                 )
                 if not keep_mapping:
-                    story_row = self.db.execute("SELECT CAST(payload AS BLOB) FROM stories WHERE id=?", (prior_story_id,)).fetchone()
-                    story_obj = saved_object(story_row[0] if story_row else None)
+                    _, story_obj = self._load_story(prior_story_id)
                     keep_mapping = story_obj is not None and candidate.story_cites_item(story_obj, row["id"], row.get("url"))
                 mapped_id = prior_story_id if keep_mapping else None
             else:
@@ -1495,21 +1508,10 @@ class Store:
                 current_hash = story_refresh_hash(payload)
                 prev_count = row["sr_update_count"]
                 if prev_count is not None:
-                    if row["sr_status"] in {"held", "skipped"}:
-                        policy_changed = bool(policy_hash) and (row["sr_policy_hash"] or "") != policy_hash
-                        min_new = 1 if row["sr_status"] == "held" else MIN_NEW_UPDATES_FOR_REFRESH
-                        has_new_updates = (
-                            prev_count < len(updates)
-                            and (len(updates) - prev_count) >= min_new
-                            and row["sr_refreshed_hash"] != current_hash
-                        )
-                        if not (policy_changed or has_new_updates):
-                            continue
-                    elif not (
-                        prev_count < len(updates)
-                        and (len(updates) - prev_count) >= MIN_NEW_UPDATES_FOR_REFRESH
-                        and row["sr_refreshed_hash"] != current_hash
-                    ):
+                    min_new = 1 if row["sr_status"] == "held" else MIN_NEW_UPDATES_FOR_REFRESH
+                    has_new_updates = (len(updates) - prev_count) >= min_new and row["sr_refreshed_hash"] != current_hash
+                    policy_changed = row["sr_status"] in {"held", "skipped"} and bool(policy_hash) and (row["sr_policy_hash"] or "") != policy_hash
+                    if not (policy_changed or has_new_updates):
                         continue
                 selected.append({
                     "id": row["id"],
@@ -1553,27 +1555,13 @@ class Store:
     ) -> None:
         """Record a non-committed refresh outcome and optional decision-log entry atomically."""
         with immediate_transaction(self.db, "Refresh status update requires a fresh transaction"):
-            self.db.execute(
-                """INSERT INTO story_refreshes(story_id,last_refreshed_at,update_count,refreshed_hash,status,policy_hash)
-                   VALUES(?,?,?,?,?,?)
-                   ON CONFLICT(story_id) DO UPDATE SET
-                   last_refreshed_at=excluded.last_refreshed_at,
-                   update_count=excluded.update_count,
-                   refreshed_hash=excluded.refreshed_hash,
-                   status=excluded.status,
-                   policy_hash=excluded.policy_hash""",
-                (story_id, observed, update_count, refreshed_hash, status, policy_hash),
-            )
+            self._upsert_refresh(story_id, observed, update_count, refreshed_hash, status, policy_hash)
             if code is not None:
                 detail = dict(extra) if isinstance(extra, dict) else {}
                 if "title" not in detail:
-                    row = self.db.execute(
-                        "SELECT CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END FROM stories WHERE id=?",
-                        (story_id,),
-                    ).fetchone()
-                    if row is not None and isinstance(payload := saved_object(row[0]), dict):
-                        if isinstance(payload.get("title"), str) and payload["title"]:
-                            detail["title"] = payload["title"]
+                    _, payload = self._load_story(story_id)
+                    if isinstance(payload, dict) and isinstance(payload.get("title"), str) and payload["title"]:
+                        detail["title"] = payload["title"]
                 detail["update_count"] = update_count
                 if reason is not None:
                     detail["reason"] = reason
@@ -1671,18 +1659,13 @@ class Store:
                 raise ValueError("No refresh record found for story")
             if sr["refreshed_hash"] != expected_hash:
                 raise ValueError("Refresh state changed since it was inspected; refresh list before retrying")
-            story_row = self.db.execute(
-                "SELECT id,cluster_key,CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload_blob "
-                "FROM stories WHERE id=?",
-                (story_id,),
-            ).fetchone()
+            story_row, story_payload = self._load_story(story_id)
             if editorial.retired(
                 self.db,
                 story_id=story_id,
                 cluster_key=story_row["cluster_key"] if story_row else None,
             ) is not None:
                 raise ValueError("Cannot retry refresh for a retired or merged story")
-            story_payload = saved_object(story_row["payload_blob"]) if story_row is not None else None
             if story_row is None or story_payload is None:
                 raise ValueError("Target story is no longer available")
             if editorial.is_locked(self.db, story_id):
@@ -1729,27 +1712,16 @@ class Store:
     ) -> dict:
         """Atomically update refreshed prose fields while preserving dates, sources, updates, and labels."""
         with immediate_transaction(self.db, "Story refresh commit requires a fresh transaction"):
-            story_row = self.db.execute(
-                """SELECT id,cluster_key,published_at,updated_at,
-                          CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload_blob
-                   FROM stories WHERE id=?""",
-                (story_id,),
-            ).fetchone()
+            story_row, current_payload = self._load_story(story_id, extra_cols="published_at,updated_at")
             if editorial.retired(
                 self.db,
                 story_id=story_id,
                 cluster_key=story_row["cluster_key"] if story_row else None,
             ) is not None:
                 raise editorial.RetiredStory("Story is retired")
-            if story_row is None or (current_payload := saved_object(story_row["payload_blob"])) is None:
+            if story_row is None or current_payload is None:
                 raise candidate.StaleCandidate("Target story is no longer available")
-            ctrl = self.db.execute(
-                "SELECT locked,retracted FROM editorial_controls WHERE story_id=?",
-                (story_id,),
-            ).fetchone()
-            if (ctrl is not None and (ctrl["locked"] == 1 or ctrl["retracted"] == 1)) or editorial.is_locked(
-                self.db, story_id
-            ):
+            if editorial.is_locked(self.db, story_id):
                 raise candidate.StaleCandidate("Story is editorially locked or retracted")
             current_updates = current_payload.get("updates")
             if (
@@ -1777,10 +1749,6 @@ class Store:
             merged["id"] = story_row["id"]
             merged["published_at"] = current_payload.get("published_at") or story_row["published_at"]
             merged["updated_at"] = current_payload.get("updated_at") or story_row["updated_at"]
-            if "added_at" in current_payload:
-                merged["added_at"] = current_payload["added_at"]
-            merged["sources"] = copy.deepcopy(current_payload["sources"])
-            merged["updates"] = copy.deepcopy(current_updates)
             public = render.prepare_story(merged, editorial=editorial.public_metadata(self.db, story_id))
             for field in ("title", "summary", "why_it_matters"):
                 merged[field] = public[field]
@@ -1795,17 +1763,7 @@ class Store:
                 raise editorial.RetiredStory("Story is retired")
             set_meta(self.db, publication_build_pending="1")
             ref_hash = story_refresh_hash(merged)
-            self.db.execute(
-                """INSERT INTO story_refreshes(story_id,last_refreshed_at,update_count,refreshed_hash,status,policy_hash)
-                   VALUES(?,?,?,?,?,?)
-                   ON CONFLICT(story_id) DO UPDATE SET
-                   last_refreshed_at=excluded.last_refreshed_at,
-                   update_count=excluded.update_count,
-                   refreshed_hash=excluded.refreshed_hash,
-                   status=excluded.status,
-                   policy_hash=excluded.policy_hash""",
-                (story_id, observed, len(current_updates), ref_hash, "refreshed", policy_hash),
-            )
+            self._upsert_refresh(story_id, observed, len(current_updates), ref_hash, "refreshed", policy_hash)
             decisions.record_subject(
                 self.db,
                 f"refresh:{story_id}:{len(current_updates)}:{ref_hash[:12]}",

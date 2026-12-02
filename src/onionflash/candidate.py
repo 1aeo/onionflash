@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 import copy
 import json
@@ -51,6 +52,10 @@ def _norm_url(raw: object) -> str | None:
     return safe_canonical_url(raw) or (raw if isinstance(raw, str) and raw else None)
 
 
+def _decode_payload(raw: object) -> dict | None:
+    return saved_object(raw.encode("utf-8") if isinstance(raw, str) else raw)
+
+
 def _url_matches(url: object, bases: set[str]) -> bool:
     clean = _norm_url(url)
     return bool(clean and any(clean == base or clean.startswith(base + "#") for base in bases))
@@ -89,11 +94,12 @@ def _retracted_title(db, row) -> str:
            FROM editorial_revisions WHERE story_id=? AND action='retract' ORDER BY revision DESC LIMIT 1""",
         (row["id"],),
     ).fetchone()
-    payload = row["payload"]
-    raw_blob = payload.encode("utf-8") if isinstance(payload, str) else payload
-    for blob in (*(rev or ()), raw_blob):
+    raw_blob = _decode_payload(row["payload"])
+    for blob in (rev or ()):
         if (obj := saved_object(blob)) and isinstance(obj.get("title"), str) and obj["title"].strip():
             return obj["title"].strip()[:180]
+    if raw_blob and isinstance(raw_blob.get("title"), str) and raw_blob["title"].strip():
+        return raw_blob["title"].strip()[:180]
     return "Retracted story"
 
 
@@ -102,8 +108,7 @@ def coverage_background(db, prior: dict | None, *, related_rows: list[tuple[str,
     """Bounded committed coverage for editorial comparison, never source evidence."""
     def public_text(row):
         """Normalize public coverage fields and reject mismatched stored identities."""
-        raw_payload = row["payload"]
-        decoded = saved_object(raw_payload.encode("utf-8") if isinstance(raw_payload, str) else raw_payload)
+        decoded = _decode_payload(row["payload"])
         if decoded is None:
             raise ValueError("Damaged story payload")
         public = render.prepare_story(decoded)
@@ -119,10 +124,16 @@ def coverage_background(db, prior: dict | None, *, related_rows: list[tuple[str,
         if row["retracted"]:
             return {"id": row["id"], "title": _retracted_title(db, row), "retracted": True}
         current = public_text(row)
-        compact = {key: current[key] for key in ("id", "title", "summary", "category", "state", "updated_at")}
-        compact["summary"] = current["summary"][:summary_limit]
-        compact["summary_truncated"] = len(current["summary"]) > summary_limit
-        compact["products"] = current["products"]
+        compact = {
+            "id": current["id"],
+            "title": current["title"],
+            "summary": current["summary"][:summary_limit],
+            "category": current["category"],
+            "state": current["state"],
+            "updated_at": current["updated_at"],
+            "summary_truncated": len(current["summary"]) > summary_limit,
+            "products": current["products"],
+        }
         if current.get("updates"):
             compact["latest_update"] = current["updates"][-1]["text"][:COVERAGE_SUMMARY_CHARS]
         if "origin" in current:
@@ -152,17 +163,28 @@ def coverage_background(db, prior: dict | None, *, related_rows: list[tuple[str,
         return True
 
     pinned = [
-        *((sid, RELATED_SUMMARY_CHARS, reason) for sid, reason in list(related_rows)[:RELATED_LIMIT]),
+        *((sid, RELATED_SUMMARY_CHARS, reason) for sid, reason in related_rows[:RELATED_LIMIT]),
         *((sid, COVERAGE_SUMMARY_CHARS, "earlier decision") for sid in earlier_ids),
     ]
     story_sql = (
         "SELECT s.id,CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload,"
         "COALESCE(e.retracted,0) AS retracted FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id"
     )
+    pinned_ids = list(dict.fromkeys(sid for sid, _, _ in pinned if sid not in seen_ids))
+    pinned_rows = (
+        {
+            r["id"]: r
+            for r in db.execute(
+                f"{story_sql} WHERE s.id IN ({','.join('?' * len(pinned_ids))})",
+                pinned_ids,
+            )
+        }
+        if pinned_ids else {}
+    )
     for story_id, limit, reason in pinned:
         if story_id in seen_ids:
             continue
-        pinned_row = db.execute(f"{story_sql} WHERE s.id=?", (story_id,)).fetchone()
+        pinned_row = pinned_rows.get(story_id)
         if pinned_row is not None and not pinned_row["retracted"] and not _try_add(pinned_row, summary_limit=limit, reason=reason):
             return result
 
@@ -212,8 +234,8 @@ def relation(previous: dict | None, item: dict, db=None) -> str:
             return "own"
         if item.get("tag_enriched") is True and is_literal_tag_stub_story(previous):
             return "upgrade"
-        if previous.get("state") in {"tagged", "released"}:
-            return "update" if item.get("tag_enriched") is True else "citation"
+        if previous.get("state") in {"tagged", "released"} and item.get("tag_enriched") is not True:
+            return "citation"
         return "update"
     prev_tier = {"tag": 0, "metrics_timeline": 1}.get(kind, 2)
     item_tier = {"tag": 0, "metrics_timeline": 1}.get(item_kind, 2)
@@ -235,7 +257,7 @@ def _mode(previous: dict | None, item: dict, db=None) -> str:
 def _latest_published_source(db, item_id: str, analysis_key: str | None) -> dict | None:
     for snap_payload, record_blob in db.execute(
             """SELECT CAST(source_payload AS BLOB),CAST(review_record AS BLOB)
-            FROM analyses WHERE source_item_id=? ORDER BY rowid DESC""", (item_id,)).fetchall():
+            FROM analyses WHERE source_item_id=? ORDER BY rowid DESC""", (item_id,)):
         snap = saved_object(snap_payload)
         if snap is None:
             continue
@@ -297,8 +319,12 @@ def _own_diff(db, previous: dict, item: dict, writer: str | None, *, item_id: st
         note_max = max((n.get("edited_at") or n["created_at"] for n in item.get("public_comments") or []), default="")
         body_changed = item["updated_at"] > max(cutoff, note_max)
     else:
-        _unq = lambda v: unquoted_text(str(v or "")).strip()
-        _fields = lambda d: (_unq(d.get("title")), _unq(d.get("upstream_state")), _unq(d.get("source_content", d.get("content"))))
+        def _fields(d: dict) -> tuple[str, str, str]:
+            return tuple(
+                unquoted_text(str(d.get(k) or "")).strip()
+                for k in ("title", "upstream_state")
+            ) + (unquoted_text(str(d.get("source_content", d.get("content")) or "")).strip(),)
+
         body_changed = _fields(item) != _fields(prior_snap)
     return True, prior_snap, cutoff, changed_ids, body_changed
 
@@ -338,12 +364,11 @@ def own_update_input(db, row: dict, item: dict, *, existing=_UNSET) -> tuple[str
                 return "skip", filtered
             return mode, filtered
         return mode, item
-    seen_bodies = {note_key(n["id"]): n.get("body") for n in (old_item or {}).get("public_comments") or [] if "id" in n}
+    seen_note_ids = {note_key(n["id"]) for n in (old_item or {}).get("public_comments") or [] if "id" in n}
     new_notes = [
         {**note, "body": stripped}
         for note in item.get("public_comments") or []
-        if ((note["created_at"] > cutoff and note_key(note.get("id")) not in seen_bodies)
-            or note_key(note.get("id")) in changed_ids)
+        if (((nkey := note_key(note.get("id"))) in changed_ids) or (note["created_at"] > cutoff and nkey not in seen_note_ids))
         and (stripped := unquoted_text(note["body"]).strip())
     ]
     filtered = copy.deepcopy(item)
@@ -435,20 +460,20 @@ def _lookup_story(db, *, story_id: str | None = None, cluster_key: str | None = 
     def _follow_id(sid: str | None):
         return db.execute(f"SELECT {_STORY_SAFE_COLUMNS} FROM stories WHERE id=?", (sid,)).fetchone() if sid else None
 
-    def _resolve(row, *, allow_second: bool = True) -> dict | None:
-        if row is not None and (alias := editorial.retired(db, story_id=row["id"], cluster_key=row["cluster_key"])) is not None:
+    def _resolve(row, *, hops: int = 2) -> dict | None:
+        for _ in range(hops):
+            if row is None or (alias := editorial.retired(db, story_id=row["id"], cluster_key=row["cluster_key"])) is None:
+                break
             row = _follow_id(alias[1])
-            if allow_second and row is not None and (calias := editorial.retired(db, story_id=row["id"], cluster_key=row["cluster_key"])) is not None:
-                row = _follow_id(calias[1])
         if row is None and raise_retired:
             raise editorial.RetiredStory("Story is retired")
         return _decode_story_row(row, raise_retired=raise_retired)
 
-    for col, val, label in (("id", story_id, "story_id"), ("cluster_key", cluster_key, "cluster")):
+    for col, kw, val, label in (("id", "story_id", story_id, "story_id"), ("cluster_key", "cluster_key", cluster_key, "cluster")):
         if not val:
             continue
-        if (alias := editorial.retired(db, **{label if label == "story_id" else "cluster_key": val})) is not None:
-            return (target, "alias") if (target := _resolve(_follow_id(alias[1]), allow_second=False)) else (None, None)
+        if (alias := editorial.retired(db, **{kw: val})) is not None:
+            return (target, "alias") if (target := _resolve(_follow_id(alias[1]), hops=1)) else (None, None)
         if (row := db.execute(f"SELECT {_STORY_SAFE_COLUMNS} FROM stories WHERE {col}=?", (val,)).fetchone()) is not None:
             return (target, label) if (target := _resolve(row)) else (None, None)
     return None, None
@@ -709,13 +734,13 @@ def associate(db, row: dict) -> tuple[dict | None, str | None]:
     if matched is not None:
         return matched, how
     payload = row.get("payload")
-    item = saved_object(payload.encode("utf-8") if isinstance(payload, str) else payload) if isinstance(payload, (str, bytes)) else None
+    item = _decode_payload(payload) if isinstance(payload, (str, bytes)) else None
     cluster = row["cluster_key"]
     release_tag = isinstance(item, dict) and item.get("kind") == "tag" and cluster.startswith("release:")
 
     def tagged_or_released(story):
         """Return whether `story` is currently in a `tagged` or `released` state."""
-        public = saved_object(story["payload"].encode("utf-8") if isinstance(story["payload"], str) else story["payload"])
+        public = _decode_payload(story["payload"])
         return isinstance(public, dict) and public.get("state") in {"tagged", "released"}
 
     # Release versions are coverage hints for new prose, not an automatic article
@@ -724,7 +749,7 @@ def associate(db, row: dict) -> tuple[dict | None, str | None]:
             and editorial.retired(db, cluster_key=cluster) is None):
         legacy, _ = _lookup_story(db, cluster_key=cluster)
         if legacy is not None:
-            public = saved_object(legacy["payload"].encode("utf-8") if isinstance(legacy["payload"], str) else legacy["payload"])
+            public = _decode_payload(legacy["payload"])
             if isinstance(public, dict) and story_cites_item(public, item.get("id"), item.get("url")):
                 return legacy, "source"
         cluster = story_cluster(item)
@@ -733,19 +758,21 @@ def associate(db, row: dict) -> tuple[dict | None, str | None]:
     matched, how = _lookup_story(db, cluster_key=cluster)
     if matched is not None and (not release_tag or how == "alias" or tagged_or_released(matched)):
         return matched, how
+
+    def _unique(matches: list[dict], label: str) -> tuple[dict | None, str | None]:
+        return (matches[0], label) if len(matches) == 1 else (None, None)
+
     cluster_matches = _mapped_stories(db, "cluster_key=?", cluster)
     if release_tag:
         cluster_matches = [story for story in cluster_matches if tagged_or_released(story)]
-    if len(cluster_matches) == 1:
-        return cluster_matches[0], "item_cluster"
-    if len(cluster_matches) > 1:
-        return None, None
+    if cluster_matches:
+        return _unique(cluster_matches, "item_cluster")
     if not isinstance(item, dict):
         return None, None
     if item.get("kind") == "gitlab_mr" and item.get("upstream_state") == "merged":
         closing, _ = gitlab_refs(item)
         if closing and (matches := _stories_for_urls(db, closing)):
-            return (matches[0], "closing_ref") if len(matches) == 1 else (None, None)
+            return _unique(matches, "closing_ref")
     if item.get("kind") == "gitlab_issue":
         if is_protected_duplicate_issue(item):
             dup_targets = duplicate_target_refs(item)
@@ -757,11 +784,11 @@ def associate(db, row: dict) -> tuple[dict | None, str | None]:
                 [*(s["id"] for s in target_matches), *(s["id"] for s in ref_matches)],
             )
             if matches:
-                return (matches[0], "duplicate_ref") if len(matches) == 1 else (None, None)
+                return _unique(matches, "duplicate_ref")
         if matches := _stories_closed_by_mr(db, item):
-            return (matches[0], "closed_by_mr") if len(matches) == 1 else (None, None)
+            return _unique(matches, "closed_by_mr")
     if matches := _thread_matches(db, row, item):
-        return (matches[0], "thread") if len(matches) == 1 else (None, None)
+        return _unique(matches, "thread")
     return None, None
 
 
@@ -782,12 +809,8 @@ def _stories_for_identifier(db, identifier: str, extractor) -> list[dict]:
         story = saved_object(story_row["payload"])
         if not story:
             continue
-        text = "\n".join([
-            *(str(story.get(k) or "") for k in ("title", "summary", "why_it_matters", "latest_update")),
-            *(str(s.get("title") or "") for s in (story.get("sources") or ()) if isinstance(s, dict)),
-        ])
-        updates = "\n".join(str(u.get("text") or "") for u in (story.get("updates") or ()) if isinstance(u, dict))
-        if identifier in extractor({"title": text, "content": updates}):
+        src_titles = "\n".join(str(s.get("title") or "") for s in (story.get("sources") or ()) if isinstance(s, dict))
+        if identifier in extractor({"title": _story_search_text(story), "content": src_titles}):
             ids.append(story_row["id"])
     for item_row in db.execute(
         f"SELECT story_id,CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload "
@@ -883,11 +906,6 @@ def shared_dirauth_event(
             except ValueError:
                 return None
     return sorted(shared)[0]
-
-
-def _stories_for_trove(db, trove_id: str) -> list[dict]:
-    """Return live stories whose content or mapped source items explicitly cite `trove_id`."""
-    return _stories_for_identifier(db, trove_id, trove_ids)
 
 
 _RARE_TOKEN_RE = re.compile(r"(?=[a-z0-9]*[a-z])[a-z0-9]{4,}")
@@ -1238,41 +1256,50 @@ def related(db, row: dict, item: dict, exclude: set[str] | frozenset[str] = froz
     seen = set(exclude)
     pairs: list[tuple[str, str]] = []
 
-    def _add(story_id: str | None, reason: str) -> None:
+    def _retracted(story_id: str) -> bool:
+        return db.execute("SELECT 1 FROM editorial_controls WHERE story_id=? AND retracted=1", (story_id,)).fetchone() is not None
+
+    def _add(story_id: str | None, reason: str, *, resolved: bool = False) -> None:
         if len(pairs) >= RELATED_LIMIT or not story_id or story_id in seen:
             return
-        live = _live_story(db, story_id)
-        if live is None or live["id"] in seen:
-            return
-        if db.execute("SELECT 1 FROM editorial_controls WHERE story_id=? AND retracted=1", (live["id"],)).fetchone():
-            return
-        seen.add(live["id"])
-        pairs.append((live["id"], reason))
+        if resolved:
+            if _retracted(story_id):
+                return
+            live_id = story_id
+        else:
+            live = _live_story(db, story_id)
+            if live is None or live["id"] in seen or _retracted(live["id"]):
+                return
+            live_id = live["id"]
+        seen.add(live_id)
+        pairs.append((live_id, reason))
 
     if dup_targets := duplicate_target_refs(item):
         dup_catalog = _load_live_story_catalog(db)
         for orig, proj, iid in dup_targets:
-            if len(pairs) >= RELATED_LIMIT:
-                break
             for match in _stories_for_duplicate_targets(db, [(orig, proj, iid)], catalog=dup_catalog):
-                _add(match["id"], f"duplicate of #{iid}")
-                if len(pairs) >= RELATED_LIMIT:
-                    break
+                _add(match["id"], f"duplicate of #{iid}", resolved=True)
+            if len(pairs) >= RELATED_LIMIT:
+                return pairs
     closing, mentioned = gitlab_refs(item)
     for ref in (*closing, *mentioned):
         number = ref.rsplit("/", 1)[-1]
         marker = f"!{number}" if "/-/merge_requests/" in ref else f"#{number}"
         for match in _stories_for_urls(db, [ref]):
-            _add(match["id"], f"references {marker}")
-    for tid in trove_ids(item):
-        for match in _stories_for_trove(db, tid):
-            _add(match["id"], f"references {tid}")
-    for cid in cve_ids(item):
-        for match in _stories_for_identifier(db, cid, cve_ids):
-            _add(match["id"], f"references {cid}")
+            _add(match["id"], f"references {marker}", resolved=True)
+        if len(pairs) >= RELATED_LIMIT:
+            return pairs
+    for extractor in (trove_ids, cve_ids):
+        for ident in extractor(item):
+            for match in _stories_for_identifier(db, ident, extractor):
+                _add(match["id"], f"references {ident}", resolved=True)
+            if len(pairs) >= RELATED_LIMIT:
+                return pairs
     for pid in proposal_ids(item):
         for match in _stories_for_identifier(db, pid, proposal_ids):
-            _add(match["id"], f"references Proposal {pid}")
+            _add(match["id"], f"references Proposal {pid}", resolved=True)
+        if len(pairs) >= RELATED_LIMIT:
+            return pairs
     release_keys = release_mentions(item)
     if fixed_ver := tails_advisory_target_version(item):
         tails_key = f"release:tails:{fixed_ver}"
@@ -1283,138 +1310,148 @@ def related(db, row: dict, item: dict, exclude: set[str] | frozenset[str] = froz
         _, prod, ver = key.split(":", 2)
         reason = f"mentions {prod.replace('-', ' ')} {ver}"
         if (rel_story := _lookup_story(db, cluster_key=key, raise_retired=False)[0]) is not None:
-            _add(rel_story["id"], reason)
+            _add(rel_story["id"], reason, resolved=True)
         for match in _mapped_stories(db, "cluster_key=?", key):
-            _add(match["id"], reason)
+            _add(match["id"], reason, resolved=True)
+        if len(pairs) >= RELATED_LIMIT:
+            return pairs
     for match in _thread_matches(db, row, item):
-        _add(match["id"], "same thread")
-    if len(pairs) < RELATED_LIMIT:
-        item_text = _item_search_text(item)
-        candidates: list[tuple[str, str, str, str, dict]] = []
-        for srow in db.execute(
-            "SELECT s.id,s.cluster_key,s.updated_at,CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload "
-            "FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id "
-            "WHERE COALESCE(e.retracted,0)=0 ORDER BY s.updated_at DESC,s.id"
-        ).fetchall():
-            if srow["id"] in seen:
+        _add(match["id"], "same thread", resolved=True)
+    if len(pairs) >= RELATED_LIMIT:
+        return pairs
+
+    item_text = _item_search_text(item)
+    candidates: list[tuple[str, str, str, str, dict]] = []
+    for srow in db.execute(
+        "SELECT s.id,s.cluster_key,s.updated_at,CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload "
+        "FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id "
+        "WHERE COALESCE(e.retracted,0)=0 ORDER BY s.updated_at DESC,s.id"
+    ):
+        if srow["id"] in seen:
+            continue
+        if story_obj := saved_object(srow["payload"]):
+            candidates.append((srow["id"], srow["cluster_key"], srow["updated_at"], _story_search_text(story_obj), story_obj))
+    release_key_set = set(release_keys)
+    for sid, scluster, _, _, story_obj in candidates:
+        if (rel_key := release_story_key(scluster, story_obj)) is None:
+            continue
+        _, prod, ver = rel_key.split(":", 2)
+        if rel_key in release_key_set or item_mentions_product_version(item_text, prod, ver):
+            _add(sid, f"mentions {prod.replace('-', ' ')} {ver}")
+            if len(pairs) >= RELATED_LIMIT:
+                return pairs
+
+    item_auths = _dirauth_nicknames(item_text)
+    item_tokens = _rare_tokens(item_text)
+    item_pt = item_pt_family(item)
+    pub_stamp = item.get("published_at") or item.get("updated_at")
+    cutoff_45d = cutoff_90d = None
+    if isinstance(pub_stamp, str) and pub_stamp:
+        try:
+            cutoff_45d = after(-THREAD_WINDOW_DAYS * 86400, pub_stamp)
+            cutoff_90d = after(-LEXICAL_WINDOW_DAYS * 86400, pub_stamp)
+        except ValueError:
+            cutoff_45d = cutoff_90d = None
+
+    if (series_info := _item_release_series_info(item, row.get("cluster_key"))) is not None:
+        item_prod, item_nums, item_is_pre, item_pre_order = series_info
+        item_series = _version_series(item_nums)
+        item_ord = (item_nums, 0, item_pre_order)
+        pre_matches: list[tuple[tuple[int, ...], tuple[tuple[int, object], ...], str, str, str]] = []
+        for sid, scluster, upd_at, _, story_obj in candidates:
+            if sid in seen:
                 continue
-            if story_obj := saved_object(srow["payload"]):
-                candidates.append((srow["id"], srow["cluster_key"], srow["updated_at"], _story_search_text(story_obj), story_obj))
-        release_key_set = set(release_keys)
-        for sid, scluster, _, _, story_obj in candidates:
-            if (rel_key := release_story_key(scluster, story_obj)) is None:
+            if cutoff_90d is not None and isinstance(upd_at, str) and upd_at < cutoff_90d:
                 continue
-            _, prod, ver = rel_key.split(":", 2)
-            if rel_key in release_key_set or item_mentions_product_version(item_text, prod, ver):
-                _add(sid, f"mentions {prod.replace('-', ' ')} {ver}")
-                if len(pairs) >= RELATED_LIMIT:
-                    break
-        item_auths = _dirauth_nicknames(item_text)
-        item_tokens = _rare_tokens(item_text)
-        item_pt = item_pt_family(item)
-        pub_stamp = item.get("published_at") or item.get("updated_at")
-        cutoff_45d = None
-        cutoff_90d = None
-        if isinstance(pub_stamp, str) and pub_stamp:
-            try:
-                cutoff_45d = after(-THREAD_WINDOW_DAYS * 86400, pub_stamp)
-                cutoff_90d = after(-LEXICAL_WINDOW_DAYS * 86400, pub_stamp)
-            except ValueError:
-                cutoff_45d = None
-                cutoff_90d = None
-        if len(pairs) < RELATED_LIMIT and (series_info := _item_release_series_info(item, row.get("cluster_key"))) is not None:
-            item_prod, item_nums, item_is_pre, item_pre_order = series_info
-            item_series = _version_series(item_nums)
-            item_ord = (item_nums, 0, item_pre_order)
-            pre_matches: list[tuple[tuple[int, ...], tuple[tuple[int, object], ...], str, str, str]] = []
-            for sid, scluster, upd_at, _, story_obj in candidates:
-                if sid in seen:
+            cand_pre = _story_prerelease_info(scluster, story_obj)
+            if cand_pre is None:
+                continue
+            cand_prods, cand_nums, cand_label, cand_pre_order = cand_pre
+            if item_prod not in cand_prods or _version_series(cand_nums) != item_series:
+                continue
+            if item_is_pre:
+                if cand_nums == item_nums and not cand_pre_order:
                     continue
-                if cutoff_90d is not None and isinstance(upd_at, str) and upd_at < cutoff_90d:
+                if (cand_nums, 0, cand_pre_order) >= item_ord:
                     continue
-                cand_pre = _story_prerelease_info(scluster, story_obj)
-                if cand_pre is None:
-                    continue
-                cand_prods, cand_nums, cand_label, cand_pre_order = cand_pre
-                if item_prod not in cand_prods or _version_series(cand_nums) != item_series:
-                    continue
-                if item_is_pre:
-                    if cand_nums == item_nums and not cand_pre_order:
-                        continue
-                    if (cand_nums, 0, cand_pre_order) >= item_ord:
-                        continue
-                elif cand_nums > item_nums:
-                    continue
-                pre_matches.append((cand_nums, cand_pre_order, upd_at if isinstance(upd_at, str) else "", sid, cand_label))
-            pre_matches.sort(reverse=True)
-            for _, _, _, sid, cand_label in pre_matches:
-                _add(sid, f"earlier {item_prod.replace('-', ' ')} pre-release {cand_label}")
-                if len(pairs) >= RELATED_LIMIT:
-                    break
-        if len(pairs) < RELATED_LIMIT and (item_auths or ((len(item_tokens) >= 2 or item_pt is not None) and cutoff_90d is not None)):
-            if item_auths:
-                item_auth_topics = dirauth_topics(item_text)
-                if item_auth_topics and cutoff_45d is not None:
-                    for sid, _, upd_at, stext, _ in candidates:
-                        if sid in seen or not (isinstance(upd_at, str) and upd_at >= cutoff_45d):
-                            continue
-                        if (item_auths & _dirauth_nicknames(stext)) and (shared_topics := item_auth_topics & dirauth_topics(stext)):
-                            _add(sid, f"shared authority {sorted(shared_topics)[0]}")
-                            if len(pairs) >= RELATED_LIMIT:
-                                break
-                if len(pairs) < RELATED_LIMIT:
-                    for sid, _, _, stext, _ in candidates:
-                        if item_auths & _dirauth_nicknames(stext):
-                            _add(sid, "shared authority")
-                            if len(pairs) >= RELATED_LIMIT:
-                                break
-            if len(pairs) < RELATED_LIMIT and len(item_tokens) >= 2 and cutoff_90d is not None:
-                window_entries = [
-                    (sid, upd_at, _rare_tokens(stext))
-                    for sid, _, upd_at, stext, _ in candidates
-                    if sid not in seen and isinstance(upd_at, str) and upd_at >= cutoff_90d
-                ]
-                df: dict[str, int] = {}
-                for _, _, stoks in window_entries:
-                    for tok in stoks:
-                        df[tok] = df.get(tok, 0) + 1
-                max_df = max(3, len(window_entries) // 3) if len(window_entries) >= 8 else len(window_entries) + 1
-                rare_item = {t for t in item_tokens if df.get(t, 0) <= max_df}
-                if len(rare_item) >= 2:
-                    scored: list[tuple[float, int, str, str]] = []
-                    for sid, upd_at, stoks in window_entries:
-                        rare_story = {t for t in stoks if df.get(t, 0) <= max_df}
-                        shared = rare_item & rare_story
-                        if len(shared) >= 2:
-                            overlap = len(shared) / min(len(rare_item), len(rare_story))
-                            if overlap >= 0.12 or len(shared) >= 4:
-                                idf_score = sum(math.log((len(window_entries) + 1) / (df.get(t, 0) + 1)) for t in shared)
-                                scored.append((idf_score, len(shared), upd_at, sid))
-                    scored.sort(reverse=True)
-                    for _, _, _, sid in scored:
-                        _add(sid, "shared technical terms")
-                        if len(pairs) >= RELATED_LIMIT:
-                            break
-            if len(pairs) < RELATED_LIMIT and item_pt is not None and cutoff_90d is not None:
-                item_scopes = _source_repo_scopes((item,))
-                pt_scored: list[tuple[int, int, str, str]] = []
-                for sid, _, upd_at, stext, story_obj in candidates:
-                    if sid in seen or not (isinstance(upd_at, str) and upd_at >= cutoff_90d):
-                        continue
-                    if _story_pt_family(story_obj) != item_pt:
-                        continue
-                    story_scopes = _source_repo_scopes(story_obj.get("sources") or ())
-                    cross_repo = bool(item_scopes and story_scopes and item_scopes.isdisjoint(story_scopes))
-                    shared_non_pt = len((item_tokens & _rare_tokens(stext)) - (_PT_FAMILY_TOKENS | _PT_GENERIC_TOKENS))
-                    if (item_pt != "pluggable-transports" and (cross_repo or shared_non_pt >= 1)) or (
-                        item_pt == "pluggable-transports" and shared_non_pt >= 1
+            elif cand_nums > item_nums:
+                continue
+            pre_matches.append((cand_nums, cand_pre_order, upd_at if isinstance(upd_at, str) else "", sid, cand_label))
+        pre_matches.sort(reverse=True)
+        for _, _, _, sid, cand_label in pre_matches:
+            _add(sid, f"earlier {item_prod.replace('-', ' ')} pre-release {cand_label}")
+            if len(pairs) >= RELATED_LIMIT:
+                return pairs
+
+    if item_auths:
+        item_auth_topics = dirauth_topics(item_text)
+        can_topic = bool(item_auth_topics and cutoff_45d is not None)
+        topic_hits: list[tuple[str, str]] = []
+        nick_hits: list[str] = []
+        for sid, _, upd_at, stext, _ in candidates:
+            if sid in seen or not (item_auths & _dirauth_nicknames(stext)):
+                continue
+            if can_topic and isinstance(upd_at, str) and upd_at >= cutoff_45d and (
+                shared_topics := item_auth_topics & dirauth_topics(stext)
+            ):
+                topic_hits.append((sid, f"shared authority {sorted(shared_topics)[0]}"))
+            else:
+                nick_hits.append(sid)
+        for sid, reason in (*topic_hits, *((nsid, "shared authority") for nsid in nick_hits)):
+            _add(sid, reason)
+            if len(pairs) >= RELATED_LIMIT:
+                return pairs
+
+    if cutoff_90d is None:
+        return pairs
+
+    token_cache: dict[str, set[str]] = {}
+    if len(item_tokens) >= 2:
+        window_entries = [
+            (sid, upd_at, token_cache.setdefault(sid, _rare_tokens(stext)))
+            for sid, _, upd_at, stext, _ in candidates
+            if sid not in seen and isinstance(upd_at, str) and upd_at >= cutoff_90d
+        ]
+        df = Counter(tok for _, _, stoks in window_entries for tok in stoks)
+        max_df = max(3, len(window_entries) // 3) if len(window_entries) >= 8 else len(window_entries) + 1
+        rare_item = {t for t in item_tokens if df[t] <= max_df}
+        if len(rare_item) >= 2:
+            scored: list[tuple[float, int, str, str]] = []
+            for sid, upd_at, stoks in window_entries:
+                shared = rare_item & stoks
+                if len(shared) >= 2:
+                    if len(shared) >= 4 or (
+                        (rare_len := sum(1 for t in stoks if df[t] <= max_df)) > 0
+                        and len(shared) / min(len(rare_item), rare_len) >= 0.12
                     ):
-                        pt_scored.append((int(cross_repo), shared_non_pt, upd_at, sid))
-                pt_scored.sort(reverse=True)
-                for _, _, _, sid in pt_scored:
-                    _add(sid, f"related {item_pt} transport")
-                    if len(pairs) >= RELATED_LIMIT:
-                        break
+                        idf_score = sum(math.log((len(window_entries) + 1) / (df[t] + 1)) for t in shared)
+                        scored.append((idf_score, len(shared), upd_at, sid))
+            scored.sort(reverse=True)
+            for _, _, _, sid in scored:
+                _add(sid, "shared technical terms")
+                if len(pairs) >= RELATED_LIMIT:
+                    return pairs
+
+    if item_pt is not None:
+        item_scopes = _source_repo_scopes((item,))
+        item_non_pt = item_tokens - (_PT_FAMILY_TOKENS | _PT_GENERIC_TOKENS)
+        pt_scored: list[tuple[int, int, str, str]] = []
+        for sid, _, upd_at, stext, story_obj in candidates:
+            if sid in seen or not (isinstance(upd_at, str) and upd_at >= cutoff_90d):
+                continue
+            if _story_pt_family(story_obj) != item_pt:
+                continue
+            story_scopes = _source_repo_scopes(story_obj.get("sources") or ())
+            cross_repo = bool(item_scopes and story_scopes and item_scopes.isdisjoint(story_scopes))
+            stoks = token_cache.get(sid) if sid in token_cache else _rare_tokens(stext)
+            shared_non_pt = len(item_non_pt & stoks)
+            if shared_non_pt >= 1 or (item_pt != "pluggable-transports" and cross_repo):
+                pt_scored.append((int(cross_repo), shared_non_pt, upd_at, sid))
+        pt_scored.sort(reverse=True)
+        for _, _, _, sid in pt_scored:
+            _add(sid, f"related {item_pt} transport")
+            if len(pairs) >= RELATED_LIMIT:
+                return pairs
     return pairs
 
 
@@ -1435,7 +1472,7 @@ def _earlier_decision_ids(db, row: dict, exclude: set[str] | frozenset[str] = fr
     for (record_blob,) in db.execute(
         "SELECT CAST(review_record AS BLOB) FROM analyses WHERE source_item_id=? ORDER BY rowid DESC",
         (row["id"],),
-    ).fetchall():
+    ):
         rec = saved_object(record_blob)
         if not isinstance(rec, dict) or rec.get("outcome") != "skipped":
             continue
@@ -1497,23 +1534,34 @@ def control_fingerprint(db, story_id: str) -> str:
     })
 
 
-def verify_prepared_binding(db, prepared: dict) -> None:
-    """Verify item, lock, editorial controls, and target story still match `prepared`."""
+def _verify_current_item(
+    db, row: dict, *, expected_fp: str | None = None, require_pending: bool = False, message: str,
+) -> tuple[dict, str]:
     from .store import ITEM_SAFE_COLUMNS, decode_item_row
 
+    current, _ = decode_item_row(
+        db.execute(f"SELECT {ITEM_SAFE_COLUMNS} FROM items WHERE id=?", (row["id"],)).fetchone()
+    )
+    try:
+        target_fp = expected_fp or item_fingerprint(row)
+        current_fp = item_fingerprint(current) if current is not None else None
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        raise StaleCandidate(message) from None
+    if current is None or (require_pending and current["status"] != "pending") or current_fp != target_fp:
+        raise StaleCandidate(message)
+    return current, target_fp
+
+
+def verify_prepared_binding(db, prepared: dict) -> None:
+    """Verify item, lock, editorial controls, and target story still match `prepared`."""
     row, story_id = prepared["row"], prepared["story_id"]
     if editorial.retired(db, story_id=story_id, cluster_key=prepared["cluster_key"]) is not None:
         raise editorial.RetiredStory("Story is retired")
     binding = prepared.get("binding") or {}
-    raw_current = db.execute(f"SELECT {ITEM_SAFE_COLUMNS} FROM items WHERE id=?", (row["id"],)).fetchone()
-    current, _ = decode_item_row(raw_current)
-    try:
-        expected_fp = binding.get("item") or item_fingerprint(row)
-        current_fp = item_fingerprint(current) if current is not None else None
-    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
-        raise StaleCandidate("Source item changed before candidate committed") from None
-    if current is None or current["status"] != "pending" or current_fp != expected_fp:
-        raise StaleCandidate("Source item changed before candidate committed")
+    current, _ = _verify_current_item(
+        db, row, expected_fp=binding.get("item"), require_pending=True,
+        message="Source item changed before candidate committed",
+    )
     if editorial.is_locked(db, story_id) != bool(prepared.get("locked")):
         raise StaleCandidate("Editorial lock state changed before candidate committed")
     expected_lock = binding.get("lock")
@@ -1560,18 +1608,9 @@ def prepare(
     tor_core_users: Iterable[str] | None = None,
 ) -> dict:
     """Assemble the exact candidate and bind all state needed for its guarded commit."""
-    from .store import ITEM_SAFE_COLUMNS, decode_item_row
-
     # Copy caller-owned values so later repairs cannot mutate the original draft.
     row, result = copy.deepcopy(row), copy.deepcopy(result)
-    raw_current = db.execute(f"SELECT {ITEM_SAFE_COLUMNS} FROM items WHERE id=?", (row["id"],)).fetchone()
-    current, _ = decode_item_row(raw_current)
-    try:
-        same_item = current is not None and item_fingerprint(current) == item_fingerprint(row)
-    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
-        same_item = False
-    if not same_item:
-        raise StaleCandidate("Source item changed before candidate preparation")
+    _, row_fp = _verify_current_item(db, row, message="Source item changed before candidate preparation")
     item = json.loads(row["payload"])
     existing, how = associate(db, row)
     cluster = existing["cluster_key"] if existing else (
@@ -1588,7 +1627,7 @@ def prepare(
     locked = editorial.is_locked(db, story_id)
     previous = json.loads(existing["payload"]) if existing else None
     mode = _mode(previous, item, db)
-    binding = {"item": item_fingerprint(row), "prior_story": digest(existing),
+    binding = {"item": row_fp, "prior_story": digest(existing),
                "lock": control_fingerprint(db, story_id), "mode": mode, "sources": []}
     envelope = {"row": row, "result": result, "story_id": story_id,
                 "cluster_key": cluster,
@@ -1609,12 +1648,15 @@ def prepare(
             _, old_item, cutoff, changed_ids, body_changed = _own_diff(db, previous, item, writer)
             state_changed = bool(old_item and item.get("upstream_state") != old_item.get("upstream_state"))
             comments = _comment_sources(item, result, after_at=cutoff, include_body=body_changed, changed_ids=changed_ids)
-            note_edits = {
-                note_key(n["id"]): n["edited_at"]
-                for n in item.get("public_comments") or []
-                if isinstance(n.get("id"), str) and isinstance(n.get("edited_at"), str) and n["edited_at"]
-            }
-            fallback_edit_at = max(d for d in (item["updated_at"], item.get("comments_checked_at")) if isinstance(d, str) and d)
+            if changed_ids:
+                note_edits = {
+                    note_key(n["id"]): n["edited_at"]
+                    for n in item.get("public_comments") or []
+                    if isinstance(n.get("id"), str) and isinstance(n.get("edited_at"), str) and n["edited_at"]
+                }
+                fallback_edit_at = max(d for d in (item["updated_at"], item.get("comments_checked_at")) if isinstance(d, str) and d)
+            else:
+                note_edits, fallback_edit_at = {}, ""
             dates = [
                 *(note_edits.get(nid, max(fallback_edit_at, c["published_at"]))
                   if (nid := note_key(c["id"].removeprefix(item["id"] + ":"))) in changed_ids else c["published_at"]
@@ -1657,9 +1699,7 @@ def prepare(
                         editorial_authority=item.get("authority") or "")
             if previous and previous.get("updates"):  # a new draft never drops the story's dated updates
                 data["updates"] = previous["updates"]
-        source_map = {entry["url"]: entry for entry in kept_sources}
-        source_map[source["url"]] = source
-        source_map.update({comment["url"]: comment for comment in comments})
+        source_map = {entry["url"]: entry for entry in (*kept_sources, source, *comments)}
         for extra in ("origin", "alert_notes", "network"):
             if previous and previous.get(extra):
                 data[extra] = previous[extra]
@@ -1675,10 +1715,9 @@ def prepare(
         excluded = {story_id} if existing else frozenset()
         related_rows = related(db, row, item, excluded)
         earlier_ids = _earlier_decision_ids(db, row, excluded | {sid for sid, _ in related_rows})
-        writer = data["editorial_item"]
         thread_root = _thread_root_item(db, row, item) if existing is None else None
         packet, bindings = source_packet.build_packet(
-            db, item, data, public, writer, update=mode == "update", dirauth_users=dirauth_users,
+            db, item, data, public, data["editorial_item"], update=mode == "update", dirauth_users=dirauth_users,
             tor_core_users=tor_core_users, thread_root=thread_root,
         )
         binding["sources"] = bindings

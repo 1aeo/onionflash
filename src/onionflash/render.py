@@ -57,6 +57,20 @@ def _story_id(value: object, label: str = "story ID") -> str:
     return value
 
 
+_INVALID_XML_CHAR_RE = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def _root_url(base: str) -> str:
+    return (base.rstrip("/") + "/") if base else ""
+
+
+def _validate_filters(topic: str | None, software: str | None) -> None:
+    if topic is not None and topic not in CATEGORIES:
+        raise ValueError("Unknown topic")
+    if software is not None and software not in SOFTWARE:
+        raise ValueError("Unknown software")
+
+
 def _retracted(story: dict) -> bool:
     return (story.get("editorial") or {}).get("status") == "retracted"
 
@@ -68,11 +82,8 @@ def story_software(story: dict) -> list[str]:
 
 def feed_path(topic: str | None = None, software: str | None = None) -> str:
     """Return the relative RSS feed path for `software`, `topic`, or `feed.xml` for all news."""
-    if topic is not None and topic not in CATEGORIES:
-        raise ValueError("Unknown topic")
+    _validate_filters(topic, software)
     if software is not None:
-        if software not in SOFTWARE:
-            raise ValueError("Unknown software")
         return f"software/{software}.xml"
     if topic is not None:
         return f"tags/{topic}.xml"
@@ -83,10 +94,7 @@ def _text(value: object, limit: int) -> str:
     """Constrain untrusted display fields while retaining ordinary Unicode."""
     if not isinstance(value, str):
         return ""
-    clean = "".join(
-        char for char in value
-        if char in "\t\n\r" or 0x20 <= ord(char) <= 0xD7FF or 0xE000 <= ord(char) <= 0xFFFD or 0x10000 <= ord(char) <= 0x10FFFF
-    )
+    clean = _INVALID_XML_CHAR_RE.sub("", value)
     # Truncation may land on a space. Keep normalization idempotent so a final
     # candidate cannot change between review and its guarded commit.
     return " ".join(clean.split())[:limit].rstrip()
@@ -431,7 +439,7 @@ def prepare_story(
 
 def _permalink(base: str, story_or_id: dict | str) -> str:
     sid = story_or_id["id"] if isinstance(story_or_id, dict) else story_or_id
-    return f'{base.rstrip("/")}/news/{sid}/'
+    return f"{_root_url(base)}news/{sid}/"
 
 
 def _badges(story: dict, base: str) -> str:
@@ -611,7 +619,7 @@ def _shell(site: dict, base: str, title: str, description: str, body: str, canon
 
 def _article_shell(site: dict, base: str, heading: str, description: str, inner: str, canonical: str, *,
                    redirect: str | None = None) -> str:
-    root = base.rstrip("/") + "/"
+    root = _root_url(base)
     body = f'<main id="main" class="page article-page"><a class="back-link" href="{_escape(root)}">← All dispatches</a>\n<article class="full-story">{inner}</article></main>'
     return _shell(site, root, f"{heading} — {_text(site['title'], 80)}", description, body, canonical, redirect=redirect)
 
@@ -645,10 +653,7 @@ def rss_header(
     software: str | None = None,
 ) -> bytes:
     """Render the opening UTF-8 XML and `<channel>` metadata bytes for an RSS feed."""
-    if software is not None and software not in SOFTWARE:
-        raise ValueError("Unknown software")
-    if category is not None and category not in CATEGORIES:
-        raise ValueError("Unknown topic")
+    _validate_filters(category, software)
     channel = ET.Element("channel")
     suffix = f" · {software}" if software else (f" · {CATEGORIES[category]}" if category else "")
     title = _text(site["title"], 80) + suffix
@@ -684,14 +689,11 @@ def json_feed_header(site: dict, base: str) -> bytes:
 
 
 def _page_url(base: str, page: int, topic: str | None = None, software: str | None = None) -> str:
-    url = (base.rstrip("/") + "/") if base else ""
+    _validate_filters(topic, software)
+    url = _root_url(base)
     if topic is not None:
-        if topic not in CATEGORIES:
-            raise ValueError("Unknown topic")
         url += f"topics/{topic}/"
     if software is not None:
-        if software not in SOFTWARE:
-            raise ValueError("Unknown software")
         url += f"software/{software}/"
     return url if page == 1 else f"{url}page/{page}/"
 
@@ -718,7 +720,7 @@ def index_html(
     software: str | None = None,
 ) -> str:
     """Render a paginated homepage, topic, software, or combined listing HTML document."""
-    root = (base.rstrip("/") + "/") if base else ""
+    root = _root_url(base)
     canonical = _page_url(root, page, topic, software)
     topics = " ".join(
         f'<a href="{_escape(_page_url(root, 1, key, software))}"' + (' aria-current="page"' if key == topic else '') + f'>{label}</a>'
@@ -729,21 +731,15 @@ def index_html(
         for key, label in [(None, "All software"), *((slug, slug) for slug in SOFTWARE)]
     )
     topic_label = CATEGORIES[topic] if topic else None
-    if topic_label and software:
-        heading = f"{topic_label} · {software} news"
-        empty_heading = "No stories in this view yet."
-        archive_scope = f"{topic_label.lower()} {software} "
-        feed_label = f"{software} RSS feed"
-    elif software:
-        heading = f"{software} news"
-        empty_heading = "No stories for this software yet."
-        archive_scope = f"{software} "
-        feed_label = f"{software} RSS feed"
-    elif topic_label:
-        heading = f"{topic_label} news"
-        empty_heading = "No stories in this topic yet."
-        archive_scope = f"{topic_label.lower()} "
-        feed_label = f"{topic_label} RSS feed"
+    scope_parts = [p for p in (topic_label, software) if p]
+    if scope_parts:
+        heading = f"{' · '.join(scope_parts)} news"
+        empty_heading = (
+            "No stories in this view yet." if len(scope_parts) == 2
+            else ("No stories for this software yet." if software else "No stories in this topic yet.")
+        )
+        archive_scope = f"{' '.join(p.lower() if p == topic_label else p for p in scope_parts)} "
+        feed_label = f"{software or topic_label} RSS feed"
     else:
         heading = "Tor news, distilled."
         empty_heading = "The feed is getting started."

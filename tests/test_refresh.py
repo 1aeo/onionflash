@@ -11,7 +11,10 @@ import pytest
 from helpers import (
     DATE,
     FakeClient,
+    FakeRefresher,
+    RepairingFakeRefresher,
     Reviewer,
+    ScriptedReviewer,
     Writer,
     LATER,
     ApprovingReviewer,
@@ -23,6 +26,7 @@ from helpers import (
     make_note,
     patch_cli_pipeline,
     pending,
+    seed_refreshable_story,
     tag,
     seed_story,
     update_analysis,
@@ -36,48 +40,11 @@ from onionflash.store import Store, is_refresh_eligible, reconcile_story_states,
 from onionflash.util import after
 
 
-def _seed_refreshable_story(
-    store: Store,
-    *,
-    slug: str = "obs-story",
-    updates: int = 3,
-    title: str | None = None,
-    confidence: str = "reported",
-) -> dict:
-    """Create a published story with `updates` real item-backed updates eligible for refresh."""
-    base_title = title or f"Base story {slug}"
-    base_item = item(
-        url=f"https://example.org/{slug}/base",
-        title=base_title,
-        content=f"Base verified content for {slug}.",
-    )
-    seeded = seed_story(
-        store,
-        base_item,
-        analysis(
-            title=base_title,
-            summary=f"Base verified content for {slug}.",
-            why_it_matters="",
-            confidence=confidence,
-            evidence=[f"Base verified content for {slug}."],
-        ),
-    )
-    for idx in range(1, updates + 1):
-        ts = after(idx * 3600, DATE)
-        upd_item = item(
-            url=f"https://example.org/{slug}/upd/{idx}",
-            title=f"Follow-up milestone {idx}",
-            content=f"Milestone {idx} confirms investigation details for {slug}.",
-            published_at=ts,
-            updated_at=ts,
-        )
-        row = pending(store, upd_item, at=ts, ready=ts, target=seeded["id"])
-        upd_draft = update_analysis(
-            update=f"Milestone {idx} added verified investigation progress.",
-            evidence=[upd_item["content"]],
-        )
-        finish_reviewed(store, row, upd_draft, cache_key(row, DEFAULTS["llm"]), ts)
-    return store.refresh_candidates(limit=5)[0]
+_VALID_PROSE = lambda story_payload, _pkt: {
+    "title": f"Refreshed: {story_payload['title']}",
+    "summary": "Consolidated updates summarize ongoing verified progress across milestones.",
+    "why_it_matters": "",
+}
 
 
 def _refresh_logs(store: Store, story_id: str | None = None) -> list[dict]:
@@ -93,25 +60,13 @@ def _refresh_logs(store: Store, story_id: str | None = None) -> list[dict]:
     return rows
 
 
-class _ValidRefresher:
-    """Deterministic refresher producing grounded, normalized summary prose."""
-
-    def synthesize(self, story_payload, packet):
-        """Return valid refreshed prose fields."""
-        return {
-            "title": f"Refreshed: {story_payload['title']}",
-            "summary": "Consolidated updates summarize ongoing verified progress across milestones.",
-            "why_it_matters": "",
-        }
-
-
 def test_refresh_observability_logs_all_outcome_codes_and_details(tmp_path, monkeypatch):
     """Record every terminal refresh outcome and structured detail in `decision_log`."""
     db_path = tmp_path / "refresh_obs.sqlite3"
     with Store(db_path) as store:
         # 1) refreshed.summary
-        c_ok = _seed_refreshable_story(store, slug="ok-story")
-        out_ok = refresh.refresh_story(store, c_ok, _ValidRefresher(), ApprovingReviewer(), LATER)
+        c_ok = seed_refreshable_story(store, slug="ok-story")
+        out_ok = refresh.refresh_story(store, c_ok, FakeRefresher(_VALID_PROSE), ApprovingReviewer(), LATER)
         assert out_ok["status"] == "refreshed"
         logs_ok = _refresh_logs(store, c_ok["story_id"])
         assert len(logs_ok) == 1
@@ -146,7 +101,7 @@ def test_refresh_observability_logs_all_outcome_codes_and_details(tmp_path, monk
             "update_count": 3,
             "refreshed_hash": "b" * 64,
         }
-        out_inel = refresh.refresh_story(store, fake_nh, _ValidRefresher(), ApprovingReviewer(), LATER)
+        out_inel = refresh.refresh_story(store, fake_nh, FakeRefresher(_VALID_PROSE), ApprovingReviewer(), LATER)
         assert out_inel == {"story_id": "a" * 24, "status": "skipped", "reason": "ineligible_story"}
         logs_inel = _refresh_logs(store, "a" * 24)
         assert logs_inel[0]["code"] == "skipped.refresh.ineligible"
@@ -154,21 +109,21 @@ def test_refresh_observability_logs_all_outcome_codes_and_details(tmp_path, monk
         assert logs_inel[0]["detail"]["update_count"] == 3
 
         # 3) skipped.refresh.missing_sources
-        c_miss = _seed_refreshable_story(store, slug="miss-story")
+        c_miss = seed_refreshable_story(store, slug="miss-story")
         with store.db:
             store.db.execute("DELETE FROM items")
             store.db.execute("DELETE FROM analyses")
-        out_miss = refresh.refresh_story(store, c_miss, _ValidRefresher(), ApprovingReviewer(), LATER)
+        out_miss = refresh.refresh_story(store, c_miss, FakeRefresher(_VALID_PROSE), ApprovingReviewer(), LATER)
         assert out_miss["status"] == "skipped" and out_miss["reason"] == "missing_sources"
         logs_miss = _refresh_logs(store, c_miss["story_id"])
         assert logs_miss[0]["code"] == "skipped.refresh.missing_sources"
         assert logs_miss[0]["detail"]["reason"] == "missing_sources"
 
         # 4) held.refresh.invalid_packet
-        c_pkt = _seed_refreshable_story(store, slug="pkt-err")
+        c_pkt = seed_refreshable_story(store, slug="pkt-err")
         with monkeypatch.context() as mp:
             mp.setattr(refresh, "build_story_refresh_packet", lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("bad pkt")))
-            out_pkt = refresh.refresh_story(store, c_pkt, _ValidRefresher(), ApprovingReviewer(), LATER)
+            out_pkt = refresh.refresh_story(store, c_pkt, FakeRefresher(_VALID_PROSE), ApprovingReviewer(), LATER)
         assert out_pkt == {"story_id": c_pkt["story_id"], "status": "held", "reason": "invalid_packet"}
         logs_pkt = _refresh_logs(store, c_pkt["story_id"])
         assert logs_pkt[0]["code"] == "held.refresh.invalid_packet"
@@ -176,22 +131,18 @@ def test_refresh_observability_logs_all_outcome_codes_and_details(tmp_path, monk
         assert logs_pkt[0]["detail"]["reason"] == "invalid_packet"
 
         # 5) held.refresh.invalid_output (both AnalysisError and ValueError during render)
-        c_out1 = _seed_refreshable_story(store, slug="bad-out1")
-
-        class _ErrRefresher:
-            """Raise non-retryable refresh output error."""
-
-            def synthesize(self, *_a):
-                """Raise AnalysisError for invalid output."""
-                raise AnalysisError("Incomplete summary.", code="refresh.incomplete_sentence", retryable=False)
-
-        out_bad1 = refresh.refresh_story(store, c_out1, _ErrRefresher(), ApprovingReviewer(), LATER)
+        c_out1 = seed_refreshable_story(store, slug="bad-out1")
+        out_bad1 = refresh.refresh_story(
+            store, c_out1,
+            FakeRefresher(AnalysisError("Incomplete summary.", code="refresh.incomplete_sentence", retryable=False)),
+            ApprovingReviewer(), LATER,
+        )
         assert out_bad1 == {"story_id": c_out1["story_id"], "status": "held", "reason": "refresh.incomplete_sentence"}
         logs_bad1 = _refresh_logs(store, c_out1["story_id"])
         assert logs_bad1[0]["code"] == "held.refresh.invalid_output"
         assert logs_bad1[0]["detail"]["hold_code"] == "refresh.incomplete_sentence"
 
-        c_out2 = _seed_refreshable_story(store, slug="bad-out2")
+        c_out2 = seed_refreshable_story(store, slug="bad-out2")
         with monkeypatch.context() as mp:
             real_prepare = refresh.render.prepare_story
             calls = {"n": 0}
@@ -203,23 +154,16 @@ def test_refresh_observability_logs_all_outcome_codes_and_details(tmp_path, monk
                 return real_prepare(*args, **kwargs)
 
             mp.setattr(refresh.render, "prepare_story", _fail_second_prepare)
-            out_bad2 = refresh.refresh_story(store, c_out2, _ValidRefresher(), ApprovingReviewer(), LATER)
+            out_bad2 = refresh.refresh_story(store, c_out2, FakeRefresher(_VALID_PROSE), ApprovingReviewer(), LATER)
         assert out_bad2 == {"story_id": c_out2["story_id"], "status": "held", "reason": "invalid_candidate"}
         logs_bad2 = _refresh_logs(store, c_out2["story_id"])
         assert logs_bad2[0]["code"] == "held.refresh.invalid_output"
         assert logs_bad2[0]["detail"]["hold_code"] == "invalid_candidate"
 
         # 6) skipped.refresh.review_skip
-        c_rskip = _seed_refreshable_story(store, slug="rev-skip")
-
-        class _SkipReviewer:
-            """Return skip(news_value) on refresh verification."""
-
-            def review(self, *_a, **_kw):
-                """Return skip verdict."""
-                return verdict("skip", criterion="news_value", reason="Insufficient significance.")
-
-        out_rskip = refresh.refresh_story(store, c_rskip, _ValidRefresher(), _SkipReviewer(), LATER)
+        c_rskip = seed_refreshable_story(store, slug="rev-skip")
+        skip_reviewer = ScriptedReviewer(verdict("skip", criterion="news_value", reason="Insufficient significance."))
+        out_rskip = refresh.refresh_story(store, c_rskip, FakeRefresher(_VALID_PROSE), skip_reviewer, LATER)
         assert out_rskip == {"story_id": c_rskip["story_id"], "status": "skipped", "reason": "review_skip"}
         logs_rskip = _refresh_logs(store, c_rskip["story_id"])
         assert logs_rskip[0]["code"] == "skipped.refresh.review_skip"
@@ -227,52 +171,34 @@ def test_refresh_observability_logs_all_outcome_codes_and_details(tmp_path, monk
         assert logs_rskip[0]["detail"]["criteria"] == {"news_value": "fail: Insufficient significance."}
 
         # 7) held.refresh.review_rejected (both verdict reject with criteria and AnalysisError)
-        c_rhold = _seed_refreshable_story(store, slug="rev-hold")
-
-        class _RejectReviewer:
-            """Return hold verdict failing source_support."""
-
-            def review(self, *_a, **_kw):
-                """Return hold verdict."""
-                return verdict("hold", criterion="source_support", reason="Claim exceeds packet text.")
-
-        out_rhold = refresh.refresh_story(store, c_rhold, _ValidRefresher(), _RejectReviewer(), LATER)
+        c_rhold = seed_refreshable_story(store, slug="rev-hold")
+        reject_reviewer = ScriptedReviewer(verdict("hold", criterion="source_support", reason="Claim exceeds packet text."))
+        out_rhold = refresh.refresh_story(store, c_rhold, FakeRefresher(_VALID_PROSE), reject_reviewer, LATER)
         assert out_rhold == {"story_id": c_rhold["story_id"], "status": "held", "reason": "review_hold"}
         logs_rhold = _refresh_logs(store, c_rhold["story_id"])
         assert logs_rhold[0]["code"] == "held.refresh.review_rejected"
         assert logs_rhold[0]["detail"]["verdict"] == "hold"
         assert logs_rhold[0]["detail"]["criteria"] == {"source_support": "fail: Claim exceeds packet text."}
 
-        c_rerr = _seed_refreshable_story(store, slug="rev-err")
-
-        class _ErrReviewer:
-            """Raise non-retryable review failure."""
-
-            def review(self, *_a, **_kw):
-                """Raise non-retryable review AnalysisError."""
-                raise AnalysisError("Invalid JSON from verifier.", code="review.invalid_json", retryable=False)
-
-        out_rerr = refresh.refresh_story(store, c_rerr, _ValidRefresher(), _ErrReviewer(), LATER)
+        c_rerr = seed_refreshable_story(store, slug="rev-err")
+        err_reviewer = ScriptedReviewer(AnalysisError("Invalid JSON from verifier.", code="review.invalid_json", retryable=False))
+        out_rerr = refresh.refresh_story(store, c_rerr, FakeRefresher(_VALID_PROSE), err_reviewer, LATER)
         assert out_rerr == {"story_id": c_rerr["story_id"], "status": "held", "reason": "review.invalid_json"}
         logs_rerr = _refresh_logs(store, c_rerr["story_id"])
         assert logs_rerr[0]["code"] == "held.refresh.review_rejected"
         assert logs_rerr[0]["detail"]["hold_code"] == "review.invalid_json"
 
         # 8) held.refresh.final_check
-        c_fc = _seed_refreshable_story(store, slug="final-chk")
-
-        class _ShoutingRefresher:
-            """Return unnormalized shouting caps caught by `final_holds`."""
-
-            def synthesize(self, *_a):
-                """Return text failing shouting_caps final hold."""
-                return {
-                    "title": "CRITICAL RELAY WARNING UPDATE",
-                    "summary": "Consolidated updates describe CRITICAL RELAY behavior.",
-                    "why_it_matters": "",
-                }
-
-        out_fc = refresh.refresh_story(store, c_fc, _ShoutingRefresher(), ApprovingReviewer(), LATER)
+        c_fc = seed_refreshable_story(store, slug="final-chk")
+        out_fc = refresh.refresh_story(
+            store, c_fc,
+            FakeRefresher({
+                "title": "CRITICAL RELAY WARNING UPDATE",
+                "summary": "Consolidated updates describe CRITICAL RELAY behavior.",
+                "why_it_matters": "",
+            }),
+            ApprovingReviewer(), LATER,
+        )
         assert out_fc == {"story_id": c_fc["story_id"], "status": "held", "reason": "final_check_shouting_caps"}
         logs_fc = _refresh_logs(store, c_fc["story_id"])
         assert logs_fc[0]["code"] == "held.refresh.final_check"
@@ -280,7 +206,7 @@ def test_refresh_observability_logs_all_outcome_codes_and_details(tmp_path, monk
         assert logs_fc[0]["detail"]["reason"] == "final_check_shouting_caps"
 
         # 9) skipped.refresh.stale_or_locked (does NOT write story_refreshes)
-        c_stale = _seed_refreshable_story(store, slug="stale-lock")
+        c_stale = seed_refreshable_story(store, slug="stale-lock")
         editorial.correct(
             store.db,
             c_stale["story_id"],
@@ -289,7 +215,7 @@ def test_refresh_observability_logs_all_outcome_codes_and_details(tmp_path, monk
             expect_hash=editorial.show(store.db, c_stale["story_id"])["hash"],
             observed=LATER,
         )
-        out_stale = refresh.refresh_story(store, c_stale, _ValidRefresher(), ApprovingReviewer(), LATER)
+        out_stale = refresh.refresh_story(store, c_stale, FakeRefresher(_VALID_PROSE), ApprovingReviewer(), LATER)
         assert out_stale == {"story_id": c_stale["story_id"], "status": "skipped", "reason": "stale_or_locked"}
         assert store.db.execute("SELECT 1 FROM story_refreshes WHERE story_id=?", (c_stale["story_id"],)).fetchone() is None
         logs_stale = _refresh_logs(store, c_stale["story_id"])
@@ -300,7 +226,7 @@ def test_refresh_observability_logs_all_outcome_codes_and_details(tmp_path, monk
 def test_record_refresh_status_compat_and_transaction_atomicity(tmp_path, monkeypatch):
     """Preserve legacy `record_refresh_status` calls and roll back `story_refreshes` if decision logging fails."""
     with Store(tmp_path / "refresh_atom.sqlite3") as store:
-        cand = _seed_refreshable_story(store, slug="atom-story")
+        cand = seed_refreshable_story(store, slug="atom-story")
         sid = cand["story_id"]
         h = cand["refreshed_hash"]
 
@@ -432,7 +358,7 @@ def test_refresh_v2_constants_and_shared_is_refresh_eligible(tmp_path):
         finish_reviewed(store, row, update_analysis(update="An audit found Tor is unaffected.", evidence=[upd["content"]]), cache_key(row, DEFAULTS["llm"]), LATER)
         cands = store.refresh_candidates(limit=5, policy_hash="p" * 64)
         assert [c["story_id"] for c in cands] == [story["id"]]
-        out = refresh.refresh_story(store, cands[0], _ValidRefresher(), ApprovingReviewer(), LATER, policy_hash="p" * 64)
+        out = refresh.refresh_story(store, cands[0], FakeRefresher(_VALID_PROSE), ApprovingReviewer(), LATER, policy_hash="p" * 64)
         assert out["status"] == "refreshed"
         assert store.db.execute("SELECT policy_hash FROM story_refreshes WHERE story_id=?", (story["id"],)).fetchone()[0] == "p" * 64
 
@@ -443,7 +369,7 @@ def test_policy_hash_migration_and_held_auto_retry(tmp_path):
 
     db_path = tmp_path / "legacy_sr.sqlite3"
     with Store(db_path) as store:
-        cand = _seed_refreshable_story(store, slug="mig-story")
+        cand = seed_refreshable_story(store, slug="mig-story")
         sid = cand["story_id"]
         h = cand["refreshed_hash"]
 
@@ -502,43 +428,28 @@ def test_refresh_repair_loop_revise_factual_hold_and_fail_closed(tmp_path, monke
 
     with Store(tmp_path / "repair_loop.sqlite3") as store:
         # 1) Round 1 `revise` (prose-only) -> applied and Round 2 approves -> committed with policy_hash.
-        c_rev = _seed_refreshable_story(store, slug="revise-ok")
+        c_rev = seed_refreshable_story(store, slug="revise-ok")
 
-        class _ReviseThenApproveReviewer:
-            def __init__(self):
-                self.calls = []
-
-            def review(self, cand_pub, pkt, **_kw):
-                self.calls.append(cand_pub["summary"])
-                if len(self.calls) == 1:
-                    return verdict(
-                        "revise",
-                        criterion="source_support",
-                        reason="Tighten summary wording.",
-                        repair={"summary": "Verified milestones show ongoing investigation progress."},
-                    )
-                return verdict("approve")
-
-        rev_reviewer = _ReviseThenApproveReviewer()
-        out_rev = refresh.refresh_story(store, c_rev, _ValidRefresher(), rev_reviewer, LATER, policy_hash=policy)
+        rev_reviewer = ScriptedReviewer([
+            verdict("revise", criterion="source_support", reason="Tighten summary wording.",
+                    repair={"summary": "Verified milestones show ongoing investigation progress."}),
+            verdict("approve"),
+        ])
+        out_rev = refresh.refresh_story(store, c_rev, FakeRefresher(_VALID_PROSE), rev_reviewer, LATER, policy_hash=policy)
         assert out_rev["status"] == "refreshed"
         assert len(rev_reviewer.calls) == 2
-        assert rev_reviewer.calls[1] == "Verified milestones show ongoing investigation progress."
+        assert rev_reviewer.calls[1][0]["summary"] == "Verified milestones show ongoing investigation progress."
         assert store.db.execute("SELECT policy_hash FROM story_refreshes WHERE story_id=?", (c_rev["story_id"],)).fetchone()[0] == policy
 
         # 2) Round 1 `revise` attempting label edits is rejected fail-closed.
-        c_badrev = _seed_refreshable_story(store, slug="revise-label")
-
-        class _LabelReviseReviewer:
-            def review(self, cand_pub, pkt, **_kw):
-                return verdict("revise", criterion="status", reason="Change state", repair={"state": "released"})
-
-        out_badrev = refresh.refresh_story(store, c_badrev, _ValidRefresher(), _LabelReviseReviewer(), LATER, policy_hash=policy)
+        c_badrev = seed_refreshable_story(store, slug="revise-label")
+        bad_rev_reviewer = ScriptedReviewer(verdict("revise", criterion="status", reason="Change state", repair={"state": "released"}))
+        out_badrev = refresh.refresh_story(store, c_badrev, FakeRefresher(_VALID_PROSE), bad_rev_reviewer, LATER, policy_hash=policy)
         assert out_badrev == {"story_id": c_badrev["story_id"], "status": "held", "reason": "review_revise"}
         assert store.db.execute("SELECT policy_hash FROM story_refreshes WHERE story_id=?", (c_badrev["story_id"],)).fetchone()[0] == policy
 
         # 3) Round 1 factual `hold` -> `StoryRefresher.repair()` called once -> Round 2 approves -> committed.
-        c_hold_ok = _seed_refreshable_story(store, slug="hold-repair-ok")
+        c_hold_ok = seed_refreshable_story(store, slug="hold-repair-ok")
         refresher = refresh.StoryRefresher(cfg)
         refresher.client = FakeLLM(
             {
@@ -552,80 +463,51 @@ def test_refresh_repair_loop_revise_factual_hold_and_fail_closed(tmp_path, monke
                 "why_it_matters": "",
             },
         )
-
-        class _HoldThenApproveReviewer:
-            def __init__(self):
-                self.summaries = []
-
-            def review(self, cand_pub, pkt, **_kw):
-                self.summaries.append(cand_pub["summary"])
-                if len(self.summaries) == 1:
-                    return verdict("hold", criterion="source_support", reason="Drop unsupported detail.")
-                return verdict("approve")
-
-        hold_ok_reviewer = _HoldThenApproveReviewer()
+        hold_ok_reviewer = ScriptedReviewer([verdict("hold", criterion="source_support", reason="Drop unsupported detail."), verdict("approve")])
         out_hold_ok = refresh.refresh_story(store, c_hold_ok, refresher, hold_ok_reviewer, LATER, policy_hash=policy)
         assert out_hold_ok["status"] == "refreshed"
         assert len(refresher.client.bodies) == 2
         repair_payload = json.loads(refresher.client.bodies[1]["messages"][1]["content"])
         assert repair_payload["previous_draft"]["summary"] == "Initial draft with an unsupported detail."
         assert repair_payload["failed_criteria"] == {"source_support": "fail: Drop unsupported detail."}
-        assert hold_ok_reviewer.summaries[1] == "Repaired summary strictly grounded in verified milestones."
+        assert hold_ok_reviewer.calls[1][0]["summary"] == "Repaired summary strictly grounded in verified milestones."
         assert store.db.execute("SELECT policy_hash FROM story_refreshes WHERE story_id=?", (c_hold_ok["story_id"],)).fetchone()[0] == policy
 
         # 4) Editorial `hold` (failing `news_value`) must NOT invoke `StoryRefresher.repair()` and stays held.
-        c_ed = _seed_refreshable_story(store, slug="hold-editorial")
-
-        class _RepairCountingRefresher(_ValidRefresher):
-            repaired = 0
-
-            def repair(self, *_a):
-                self.repaired += 1
-                return super().synthesize(_a[0], _a[3])
-
-        class _EditorialHoldReviewer:
-            def review(self, *_a, **_kw):
-                return verdict("hold", criterion="news_value", reason="Not significant enough.")
-
-        ed_refresher = _RepairCountingRefresher()
-        out_ed = refresh.refresh_story(store, c_ed, ed_refresher, _EditorialHoldReviewer(), LATER, policy_hash=policy)
+        c_ed = seed_refreshable_story(store, slug="hold-editorial")
+        repair_synth = lambda s, *_a: _VALID_PROSE(s, None)
+        ed_refresher = RepairingFakeRefresher(_VALID_PROSE, repair_synth)
+        ed_hold_reviewer = ScriptedReviewer(verdict("hold", criterion="news_value", reason="Not significant enough."))
+        out_ed = refresh.refresh_story(store, c_ed, ed_refresher, ed_hold_reviewer, LATER, policy_hash=policy)
         assert out_ed == {"story_id": c_ed["story_id"], "status": "held", "reason": "review_hold"}
-        assert ed_refresher.repaired == 0
+        assert ed_refresher.repair_calls == 0
         assert store.db.execute("SELECT policy_hash FROM story_refreshes WHERE story_id=?", (c_ed["story_id"],)).fetchone()[0] == policy
 
         # 5) Factual `hold` where Round 2 still holds -> bounded at 2 rounds, fails closed with policy_hash.
-        c_unfix = _seed_refreshable_story(store, slug="hold-unfixable")
-        unfix_refresher = _RepairCountingRefresher()
-
-        class _AlwaysHoldReviewer:
-            calls = 0
-
-            def review(self, *_a, **_kw):
-                self.calls += 1
-                return verdict("hold", criterion="actor_and_action", reason="Role still unsupported.")
-
-        always_hold = _AlwaysHoldReviewer()
+        c_unfix = seed_refreshable_story(store, slug="hold-unfixable")
+        unfix_refresher = RepairingFakeRefresher(_VALID_PROSE, repair_synth)
+        always_hold = ScriptedReviewer(lambda *_a, **_kw: verdict("hold", criterion="actor_and_action", reason="Role still unsupported."))
         out_unfix = refresh.refresh_story(store, c_unfix, unfix_refresher, always_hold, LATER, policy_hash=policy)
         assert out_unfix == {"story_id": c_unfix["story_id"], "status": "held", "reason": "review_hold"}
-        assert unfix_refresher.repaired == 1
-        assert always_hold.calls == 2
+        assert unfix_refresher.repair_calls == 1
+        assert len(always_hold.calls) == 2
         assert store.db.execute("SELECT policy_hash FROM story_refreshes WHERE story_id=?", (c_unfix["story_id"],)).fetchone()[0] == policy
 
         # 6) Deadline already expired before repair -> skips repair call and records held with policy_hash.
-        c_dl = _seed_refreshable_story(store, slug="hold-deadline")
-        dl_refresher = _RepairCountingRefresher()
+        c_dl = seed_refreshable_story(store, slug="hold-deadline")
+        dl_refresher = RepairingFakeRefresher(_VALID_PROSE, repair_synth)
         dl_refresher.clock = lambda: 100.0
         dl_refresher.deadline = 50.0
-        out_dl = refresh.refresh_story(store, c_dl, dl_refresher, _AlwaysHoldReviewer(), LATER, policy_hash=policy)
+        out_dl = refresh.refresh_story(store, c_dl, dl_refresher, always_hold, LATER, policy_hash=policy)
         assert out_dl["status"] == "held"
-        assert dl_refresher.repaired == 0
+        assert dl_refresher.repair_calls == 0
         assert store.db.execute("SELECT policy_hash FROM story_refreshes WHERE story_id=?", (c_dl["story_id"],)).fetchone()[0] == policy
 
 
 def test_skipped_refresh_retries_once_on_policy_hash_bump_then_waits(tmp_path):
     """Retry `skipped` rows once when `policy_hash` bumps, then wait for another bump or +2 updates."""
     with Store(tmp_path / "skip_retry.sqlite3") as store:
-        cand = _seed_refreshable_story(store, slug="skip-retry")
+        cand = seed_refreshable_story(store, slug="skip-retry")
         sid = cand["story_id"]
         h = cand["refreshed_hash"]
 
@@ -827,18 +709,12 @@ def test_refresh_prose_invariants_sha_tracker_opener_lowercase_and_filler():
 def test_refresh_revise_repair_over_110_chars_is_rejected(tmp_path):
     """Reject a reviewer `revise` repair whose refreshed title exceeds 110 characters."""
     with Store(tmp_path / "revise_title_limit.sqlite3") as store:
-        cand = _seed_refreshable_story(store, slug="rev-limit")
-
-        class _LongTitleReviseReviewer:
-            def review(self, *_a, **_kw):
-                return verdict(
-                    "revise",
-                    criterion="source_support",
-                    reason="Expand title.",
-                    repair={"title": "R" * 111},
-                )
-
-        out = refresh.refresh_story(store, cand, _ValidRefresher(), _LongTitleReviseReviewer(), LATER)
+        cand = seed_refreshable_story(store, slug="rev-limit")
+        out = refresh.refresh_story(
+            store, cand, FakeRefresher(_VALID_PROSE),
+            ScriptedReviewer(verdict("revise", criterion="source_support", reason="Expand title.", repair={"title": "R" * 111})),
+            LATER,
+        )
         assert out == {"story_id": cand["story_id"], "status": "held", "reason": "review_revise"}
 
 
@@ -890,31 +766,29 @@ def test_refresh_story_excuses_resolved_for_closed_issue_prior_state(tmp_path):
             )
 
         cand = store.refresh_candidates(limit=5)[0]
-
-        class _ResolvedRefresher:
-            def synthesize(self, *_a):
-                return {
-                    "title": "Resolved directory authority voting stall",
-                    "summary": "The directory authority voting stall was resolved after operators checked diagnostics.",
-                    "why_it_matters": "",
-                }
-
-        res_ok = refresh.refresh_story(store, cand, _ResolvedRefresher(), ApprovingReviewer(), LATER)
+        res_ok = refresh.refresh_story(
+            store, cand,
+            FakeRefresher({
+                "title": "Resolved directory authority voting stall",
+                "summary": "The directory authority voting stall was resolved after operators checked diagnostics.",
+                "why_it_matters": "",
+            }),
+            ApprovingReviewer(), LATER,
+        )
         assert res_ok["status"] == "refreshed"
 
         # Unproven DONE verbs like 'patched' still trigger completed_action hold.
         with store.db:
             store.db.execute("DELETE FROM story_refreshes WHERE story_id=?", (seeded["id"],))
-
-        class _UnprovenPatchedRefresher:
-            def synthesize(self, *_a):
-                return {
-                    "title": "Directory authority voting stall",
-                    "summary": "Maintainers patched the authority daemon.",
-                    "why_it_matters": "",
-                }
-
-        res_hold = refresh.refresh_story(store, cand, _UnprovenPatchedRefresher(), ApprovingReviewer(), LATER)
+        res_hold = refresh.refresh_story(
+            store, cand,
+            FakeRefresher({
+                "title": "Directory authority voting stall",
+                "summary": "Maintainers patched the authority daemon.",
+                "why_it_matters": "",
+            }),
+            ApprovingReviewer(), LATER,
+        )
         assert res_hold == {"story_id": seeded["id"], "status": "held", "reason": "final_check_completed_action"}
 
 
@@ -1043,21 +917,16 @@ def test_refresh_headline_backtick_stripping_handle_rejection_and_priority_calib
             )
         cand = store.refresh_candidates(limit=5)[0]
         seen_priorities = []
-
-        class _PrioCaptureReviewer:
-            def review(self, cand_pub, _pkt, **_kw):
-                seen_priorities.append(cand_pub["priority"])
-                return verdict("approve")
-
-        class _TestRefresher:
-            def synthesize(self, *_a):
-                return {
-                    "title": "Tor OpenBSD TLS test SIGSEGV remains under review",
-                    "summary": "Multiple follow-ups track the OpenBSD TLS test SIGSEGV across test runs.",
-                    "why_it_matters": "",
-                }
-
-        out = refresh.refresh_story(store, cand, _TestRefresher(), _PrioCaptureReviewer(), LATER)
+        out = refresh.refresh_story(
+            store, cand,
+            FakeRefresher({
+                "title": "Tor OpenBSD TLS test SIGSEGV remains under review",
+                "summary": "Multiple follow-ups track the OpenBSD TLS test SIGSEGV across test runs.",
+                "why_it_matters": "",
+            }),
+            ScriptedReviewer(lambda c, _p, **_kw: seen_priorities.append(c["priority"]) or verdict("approve")),
+            LATER,
+        )
         assert out["status"] == "refreshed"
         assert seen_priorities == ["critical"]
         assert store.stories()[0]["priority"] == "critical"
@@ -1163,7 +1032,7 @@ def test_refresh_packet_recovers_and_pins_windowed_cited_notes(tmp_path):
         packet, reason = refresh.build_story_refresh_packet(store.db, cand["payload"])
         assert reason is None and packet is not None and not packet["missing_sources"]
 
-        out = refresh.refresh_story(store, cand, _ValidRefresher(), ApprovingReviewer(), LATER)
+        out = refresh.refresh_story(store, cand, FakeRefresher(_VALID_PROSE), ApprovingReviewer(), LATER)
         assert out["status"] == "refreshed"
 
 
@@ -1773,7 +1642,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
 
     with Store(tmp_path / "editorial_refresh.sqlite3") as store:
         # 1. Deictic relative time on initial refresh synthesize triggers 1-shot repair before verification.
-        c_time = _seed_refreshable_story(store, slug="deictic-time", title="Arti deictic-time connection stall", confidence="confirmed")
+        c_time = seed_refreshable_story(store, slug="deictic-time", title="Arti deictic-time connection stall", confidence="confirmed")
         ref_time = refresh.StoryRefresher(cfg)
         ref_time.client = FakeLLM(
             {
@@ -1792,7 +1661,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_time.client.bodies) == 2
 
         # 2. Round 1 `revise` with missing/empty repair invokes 1-shot repair -> Round 2 approves.
-        c_empty_rev = _seed_refreshable_story(store, slug="empty-revise", title="Arti empty-revise connection stall", confidence="confirmed")
+        c_empty_rev = seed_refreshable_story(store, slug="empty-revise", title="Arti empty-revise connection stall", confidence="confirmed")
         ref_empty_rev = refresh.StoryRefresher(cfg)
         ref_empty_rev.client = FakeLLM(
             {
@@ -1831,7 +1700,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_empty_rev.client.bodies) == 2
 
         # 3. Round 1 `revise` whose inline repair fails `_check_prose_invariants` (>110 chars) falls back to 1-shot repair.
-        c_bad_inline = _seed_refreshable_story(store, slug="bad-inline-revise", title="Arti bad-inline-revise connection stall", confidence="confirmed")
+        c_bad_inline = seed_refreshable_story(store, slug="bad-inline-revise", title="Arti bad-inline-revise connection stall", confidence="confirmed")
         ref_bad_inline = refresh.StoryRefresher(cfg)
         ref_bad_inline.client = FakeLLM(
             {
@@ -1867,7 +1736,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_bad_inline.client.bodies) == 2
 
         # 4. Round 1 `hold` with mixed `source_support` + `new_information` invokes 1-shot repair -> Round 2 approves.
-        c_mixed = _seed_refreshable_story(store, slug="mixed-hold", title="Arti mixed-hold connection stall", confidence="confirmed")
+        c_mixed = seed_refreshable_story(store, slug="mixed-hold", title="Arti mixed-hold connection stall", confidence="confirmed")
         ref_mixed = refresh.StoryRefresher(cfg)
         ref_mixed.client = FakeLLM(
             {
@@ -1907,7 +1776,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_mixed.client.bodies) == 2
 
         # 5. Round 1 `hold` with empty failed criteria fails closed without invoking repair.
-        c_no_criteria = _seed_refreshable_story(store, slug="no-failed-criteria", title="Arti no-failed-criteria connection stall", confidence="confirmed")
+        c_no_criteria = seed_refreshable_story(store, slug="no-failed-criteria", title="Arti no-failed-criteria connection stall", confidence="confirmed")
         ref_no_criteria = refresh.StoryRefresher(cfg)
         ref_no_criteria.client = FakeLLM(
             {
@@ -1939,7 +1808,7 @@ def test_refresh_deictic_repair_and_revise_mixed_hold_fallback_repair(tmp_path, 
         assert len(ref_no_criteria.client.bodies) == 1
 
         # 6. Long generic TROVE headline in refresh triggers 1-shot repair before verification.
-        c_trove = _seed_refreshable_story(store, slug="trove-long", title="Arti TROVE-2026-046: Malformed descriptor panic", confidence="confirmed")
+        c_trove = seed_refreshable_story(store, slug="trove-long", title="Arti TROVE-2026-046: Malformed descriptor panic", confidence="confirmed")
         ref_trove = refresh.StoryRefresher(cfg)
         ref_trove.client = FakeLLM(
             {

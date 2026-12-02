@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
-import sqlite3
-import sys
 import threading
 
 import httpx
@@ -19,61 +16,29 @@ from helpers import (
     DATE,
     LATER,
     ApprovingReviewer,
+    FakeRefresher,
+    ScriptedReviewer,
     Writer,
+    add_story_updates,
     analysis,
-    finish_reviewed,
+    httpx_completion,
     item,
+    item_row,
+    load_tool,
     make_config,
     make_note,
     patch_cli_pipeline,
+    patch_llm_transport,
     pending,
-    public_dns,
     seed_story,
+    story_payload,
     update_analysis,
     verdict,
 )
-from onionflash import candidate as candidate_mod, cli, editorial, llm, refresh, review, review_gate
+from onionflash import candidate as candidate_mod, cli, editorial, refresh, review, review_gate
 from onionflash.analyze import AnalysisError, Analyzer, cache_key
-from onionflash.config import DEFAULTS
-from onionflash.store import PT_SECURITY_PRIORITY, Store, item_priority, story_refresh_hash
-from onionflash.transport import HttpClient
-from onionflash.util import after, digest
-
-ROOT = Path(__file__).resolve().parents[1]
-TOOLS_DIR = ROOT / "tools"
-
-
-def _load_tool(name: str):
-    path = TOOLS_DIR / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _add_story_updates(
-    store: Store, story_id: str, count: int, *, base_date: str = DATE, start_idx: int = 1
-) -> list[dict]:
-    """Attach `count` real item-backed updates to `story_id` and return the update source items."""
-    created: list[dict] = []
-    for idx in range(start_idx, start_idx + count):
-        ts = after(idx * 3600, base_date)
-        upd_item = item(
-            url=f"https://example.org/story-upd/{story_id}/{idx}",
-            title=f"Follow-up milestone {idx}",
-            content=f"Follow-up milestone {idx} provides concrete verification details for {story_id}.",
-            published_at=ts,
-            updated_at=ts,
-        )
-        row = pending(store, upd_item, at=ts, ready=ts, target=story_id)
-        upd_draft = update_analysis(
-            update=f"Milestone {idx} added concrete operational verification.",
-            evidence=[upd_item["content"]],
-        )
-        finish_reviewed(store, row, upd_draft, cache_key(row, DEFAULTS["llm"]), ts)
-        created.append(upd_item)
-    return created
+from onionflash.store import Store, story_refresh_hash
+from onionflash.util import after
 
 
 def test_story_refresh_eligibility_commit_preservation_and_re_eligibility(tmp_path):
@@ -88,13 +53,13 @@ def test_story_refresh_eligibility_commit_preservation_and_re_eligibility(tmp_pa
 
         s1_item = item(url="https://example.org/s1", title="Initial issue 1", content="Initial issue one body.")
         s1 = seed_story(store, s1_item, analysis(title="Initial issue 1", summary="Initial issue one body.", evidence=["Initial issue one body."]))
-        _add_story_updates(store, s1["id"], 2)  # only 2 updates -> ineligible
+        add_story_updates(store, s1["id"], 2)  # only 2 updates -> ineligible
         assert store.refresh_candidates(limit=5) == []
 
-        _add_story_updates(store, s1["id"], 1, start_idx=3)  # now 3 updates -> eligible
+        add_story_updates(store, s1["id"], 1, start_idx=3)  # now 3 updates -> eligible
         cands = store.refresh_candidates(limit=5)
         assert [c["story_id"] for c in cands] == [s1["id"]]
-        before = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s1["id"],)).fetchone()[0])
+        before = story_payload(store, s1["id"])
         before_row = store.db.execute("SELECT published_at, updated_at FROM stories WHERE id=?", (s1["id"],)).fetchone()
 
         # Commit refreshed title, summary, why_it_matters.
@@ -122,11 +87,11 @@ def test_story_refresh_eligibility_commit_preservation_and_re_eligibility(tmp_pa
         assert store.refresh_candidates(limit=5) == []
 
         # Adding only +1 update (total 4) is NOT enough for re-refresh.
-        _add_story_updates(store, s1["id"], 1, start_idx=4)
+        add_story_updates(store, s1["id"], 1, start_idx=4)
         assert store.refresh_candidates(limit=5) == []
 
         # Adding a 2nd additional update (total 5, +2 since last refresh) makes it eligible again.
-        _add_story_updates(store, s1["id"], 1, start_idx=5)
+        add_story_updates(store, s1["id"], 1, start_idx=5)
         re_cands = store.refresh_candidates(limit=5)
         assert len(re_cands) == 1 and re_cands[0]["update_count"] == 5
 
@@ -137,20 +102,19 @@ def test_story_refresh_excludes_locked_retracted_retired_and_missing_bodies(tmp_
     with Store(cfg["storage"]["database"]) as store:
         # 1) Story with 3 updates whose 2nd update body gets compacted/deleted -> skipped in story_refreshes.
         s_missing = seed_story(store, item(url="https://example.org/missing-src"), analysis())
-        upd_items = _add_story_updates(store, s_missing["id"], 3)
+        upd_items = add_story_updates(store, s_missing["id"], 3)
         with store.db:
             store.db.execute("DELETE FROM items WHERE url=?", (upd_items[1]["url"],))
             store.db.execute("DELETE FROM analyses WHERE source_payload LIKE ?", (f"%{upd_items[1]['url']}%",))
 
-        class _NeverCalledRefresher:
-            calls = 0
-
-            def synthesize(self, *_a):
-                """Fail immediately if called when cited source bodies are missing."""
-                raise AssertionError("Refresher LLM must not be called when cited body is missing")
-
         cand = store.refresh_candidates(limit=5)[0]
-        outcome = refresh.refresh_story(store, cand, _NeverCalledRefresher(), ApprovingReviewer(), LATER)
+        outcome = refresh.refresh_story(
+            store,
+            cand,
+            FakeRefresher(AssertionError("Refresher LLM must not be called when cited body is missing")),
+            ApprovingReviewer(),
+            LATER,
+        )
         assert outcome["status"] == "skipped" and outcome["reason"] == "missing_cited_body"
         sr = store.db.execute("SELECT status FROM story_refreshes WHERE story_id=?", (s_missing["id"],)).fetchone()
         assert sr["status"] == "skipped"
@@ -159,9 +123,9 @@ def test_story_refresh_excludes_locked_retracted_retired_and_missing_bodies(tmp_
 
         # 2) Locked story (via editorial.correct -> auto-locks, or manual lock) excluded from candidates & commit.
         s_locked = seed_story(store, item(url="https://example.org/locked-src", content="Locked body content."), analysis(evidence=["Locked body content."]))
-        _add_story_updates(store, s_locked["id"], 3)
+        add_story_updates(store, s_locked["id"], 3)
         s_unlocked = seed_story(store, item(url="https://example.org/unlocked-src", content="Unlocked body content."), analysis(evidence=["Unlocked body content."]))
-        _add_story_updates(store, s_unlocked["id"], 3)
+        add_story_updates(store, s_unlocked["id"], 3)
         editorial.correct(
             store.db,
             s_locked["id"],
@@ -170,8 +134,8 @@ def test_story_refresh_excludes_locked_retracted_retired_and_missing_bodies(tmp_
             expect_hash=editorial.show(store.db, s_locked["id"])["hash"],
             observed=LATER,
         )
-        locked_payload = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_locked["id"],)).fetchone()[0])
-        unlocked_payload = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_unlocked["id"],)).fetchone()[0])
+        locked_payload = story_payload(store, s_locked["id"])
+        unlocked_payload = story_payload(store, s_unlocked["id"])
         valid_refresh = {
             "title": "Valid refreshed summary title",
             "summary": "Consolidated updates report verified progress.",
@@ -198,7 +162,7 @@ def test_story_refresh_excludes_locked_retracted_retired_and_missing_bodies(tmp_
 
         # 3) Retracted/retired story excluded from candidates.
         s_ret = seed_story(store, item(url="https://example.org/retracted-src", content="Retracted body."), analysis(evidence=["Retracted body."]))
-        _add_story_updates(store, s_ret["id"], 3)
+        add_story_updates(store, s_ret["id"], 3)
         editorial.retract(
             store.db,
             s_ret["id"],
@@ -220,11 +184,11 @@ def test_story_refresh_fail_closed_verification_and_cli_run_wiring(tmp_path, mon
     with Store(cfg["storage"]["database"]) as store:
         # Story A: reviewer rejects with 'hold' -> must NOT modify story and must record 'held'.
         s_hold = seed_story(store, item(url="https://example.org/hold-story", content="Initial report A."), analysis(title="Initial A", summary="Initial report A.", evidence=["Initial report A."]))
-        _add_story_updates(store, s_hold["id"], 3)
+        add_story_updates(store, s_hold["id"], 3)
 
         # Story B: reviewer approves -> must commit and build into public HTML/JSON!
         s_ok = seed_story(store, item(url="https://example.org/ok-story", content="Initial report B."), analysis(title="Initial B", summary="Initial report B.", evidence=["Initial report B."]))
-        _add_story_updates(store, s_ok["id"], 3, base_date=after(5000, DATE))
+        add_story_updates(store, s_ok["id"], 3, base_date=after(5000, DATE))
 
         seen_schemas: list[str] = []
         seen_verifications: list[bool] = []
@@ -248,15 +212,9 @@ def test_story_refresh_fail_closed_verification_and_cli_run_wiring(tmp_path, mon
                     reply = verdict("hold", criterion="source_support", reason="Refreshed narrative lacks exact support.")
                 else:
                     reply = verdict("approve")
-            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(reply)}}]})
+            return httpx_completion(reply)
 
-        monkeypatch.setattr(
-            llm,
-            "HttpClient",
-            lambda settings, **kwargs: HttpClient(
-                settings, **kwargs, transport=httpx.MockTransport(_handle), resolver=public_dns
-            ),
-        )
+        patch_llm_transport(monkeypatch, _handle)
 
         report = cli.run(cfg, store)
         assert set(report) == {
@@ -270,11 +228,11 @@ def test_story_refresh_fail_closed_verification_and_cli_run_wiring(tmp_path, mon
         assert seen_verifications and all(seen_verifications)
         assert report["model_calls"] >= 4
 
-        held_payload = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_hold["id"],)).fetchone()[0])
+        held_payload = story_payload(store, s_hold["id"])
         assert held_payload["summary"] == "Initial report A."
         assert store.db.execute("SELECT status FROM story_refreshes WHERE story_id=?", (s_hold["id"],)).fetchone()[0] == "held"
 
-        ok_payload = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s_ok["id"],)).fetchone()[0])
+        ok_payload = story_payload(store, s_ok["id"])
         assert ok_payload["summary"] == "The initial report was followed by three verified operational updates."
         assert store.db.execute("SELECT status FROM story_refreshes WHERE story_id=?", (s_ok["id"],)).fetchone()[0] == "refreshed"
 
@@ -289,38 +247,26 @@ def test_story_refresh_retryable_error_and_specialist_verification(tmp_path):
     cfg = make_config(tmp_path)
     with Store(cfg["storage"]["database"]) as store:
         s1 = seed_story(store, item(url="https://example.org/spec-story", content="Spec story body."), analysis(evidence=["Spec story body."]))
-        _add_story_updates(store, s1["id"], 3)
+        add_story_updates(store, s1["id"], 3)
         cand = store.refresh_candidates(limit=2)[0]
 
-        class _RetryableRefresher:
-            calls = 1
-
-            def synthesize(self, *_a):
-                """Raise a retryable AnalysisError."""
-                raise AnalysisError("HTTP 503", retryable=True)
-
-        stats = refresh.refresh_due_stories(cfg, store, ApprovingReviewer(), LATER, refresher=_RetryableRefresher())
+        stats = refresh.refresh_due_stories(
+            cfg, store, ApprovingReviewer(), LATER, refresher=FakeRefresher(AnalysisError("HTTP 503", retryable=True)),
+        )
         assert stats["endpoint_failures"] == 1
         assert store.db.execute("SELECT COUNT(*) FROM story_refreshes").fetchone()[0] == 0
 
-        class _GoodRefresher:
-            calls = 1
-
-            def synthesize(self, story_payload, _pkt):
-                """Return a valid refreshed summary across updates."""
-                return {
-                    "title": story_payload["title"],
-                    "summary": "Synthesized summary across all three updates.",
-                    "why_it_matters": "",
-                }
-
+        good_refresher = FakeRefresher(
+            lambda story_payload, _pkt: {
+                "title": story_payload["title"],
+                "summary": "Synthesized summary across all three updates.",
+                "why_it_matters": "",
+            }
+        )
         seen_specs: list[str | None] = []
-
-        class _SpecReviewer:
-            def review(self, candidate_public, packet, *, verification=False, coverage=None, specialist=None):
-                """Record requested specialist name and approve."""
-                seen_specs.append(specialist)
-                return verdict("approve")
+        spec_reviewer = ScriptedReviewer(
+            lambda _c, _p, *, specialist=None, **_kw: seen_specs.append(specialist) or verdict("approve")
+        )
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(review, "SPECIALISTS", ("grounding_status", "attribution_scope_advice", "novelty_news"), raising=False)
@@ -333,10 +279,10 @@ def test_story_refresh_retryable_error_and_specialist_verification(tmp_path):
             out = refresh.refresh_story(
                 store,
                 cand,
-                _GoodRefresher(),
-                _SpecReviewer(),
+                good_refresher,
+                spec_reviewer,
                 LATER,
-                reviewer_factory=lambda: _SpecReviewer(),
+                reviewer_factory=lambda: spec_reviewer,
                 specialists=3,
             )
         assert out["status"] == "refreshed"
@@ -446,7 +392,7 @@ def test_sliding_window_overlaps_draft_and_review_and_skips_deterministic_before
                 if fifth_draft_started.is_set() and first_review_started.is_set():
                     hold_slow_drafts.set()
                 reply = verdict("approve")
-            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(reply)}}]})
+            return httpx_completion(reply)
 
         monkeypatch.setattr(
             cli,
@@ -455,13 +401,7 @@ def test_sliding_window_overlaps_draft_and_review_and_skips_deterministic_before
                 c, deadline=deadline, editorial_polish=True, best_of=1, quote_digest=False, request_semaphore=request_semaphore
             ),
         )
-        monkeypatch.setattr(
-            llm,
-            "HttpClient",
-            lambda settings, **kwargs: HttpClient(
-                settings, **kwargs, transport=httpx.MockTransport(_handle), resolver=public_dns
-            ),
-        )
+        patch_llm_transport(monkeypatch, _handle)
 
         try:
             report = cli.run(cfg, store)
@@ -545,15 +485,9 @@ def test_sliding_window_bounds_concurrent_http_under_best_of_3_and_specialists_3
             with lock:
                 counts["review"] += 1
             reply = verdict("approve")
-        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(reply)}}]})
+        return httpx_completion(reply)
 
-    monkeypatch.setattr(
-        llm,
-        "HttpClient",
-        lambda settings, **kwargs: HttpClient(
-            settings, **kwargs, transport=httpx.MockTransport(_handle), resolver=public_dns
-        ),
-    )
+    patch_llm_transport(monkeypatch, _handle)
 
     report = cli.run(cfg, store)
     assert max_in_flight == cli.MAX_CONCURRENT_LLM_ITEMS == 4
@@ -565,8 +499,8 @@ def test_sliding_window_bounds_concurrent_http_under_best_of_3_and_specialists_3
 
 def test_harvest_eval_readonly_all_buckets_sanitization_and_eval_compatibility(tmp_path):
     """Harvest all 5 buckets read-only into a sanitized dataset compatible with evaluate_review and run_suite1."""
-    harvest_eval = _load_tool("harvest_eval")
-    evaluate_review = _load_tool("evaluate_review")
+    harvest_eval = load_tool("harvest_eval")
+    evaluate_review = load_tool("evaluate_review")
 
     db_path = tmp_path / "live.sqlite3"
     out_path = tmp_path / "harvested.json"
@@ -633,7 +567,7 @@ def test_harvest_eval_readonly_all_buckets_sanitization_and_eval_compatibility(t
         # 5) Multi-update story (>= 3 updates).
         mu_it = item(url="https://example.org/mu-1", title="Multi-update story", content="Multi-update initial body.")
         mu_story = seed_story(store, mu_it, analysis(title="Multi-update story", summary="Multi-update summary.", evidence=["Multi-update initial body."]))
-        _add_story_updates(store, mu_story["id"], 3)
+        add_story_updates(store, mu_story["id"], 3)
 
     # Lock source DB read-only and verify hash does not change.
     before_bytes = db_path.read_bytes()
@@ -691,7 +625,7 @@ def test_harvest_eval_readonly_all_buckets_sanitization_and_eval_compatibility(t
 
 def test_draft_cache_parity_stale_failure_guard_refresh_errors_and_harvester_safety(tmp_path, monkeypatch):
     """Cover CLI/gate cache parity, stale draft failure protection, refresh fault isolation, and harvester safety guards."""
-    harvest_eval = _load_tool("harvest_eval")
+    harvest_eval = load_tool("harvest_eval")
     cfg = make_config(tmp_path)
     cfg["sources"] = []
 
@@ -742,10 +676,10 @@ def test_draft_cache_parity_stale_failure_guard_refresh_errors_and_harvester_saf
     with Store(tmp_path / "refresh_hardening.sqlite3") as store:
         s1_item = item(url="https://example.org/ref-hard-1", title="Refresh story 1", content="Initial body 1.")
         s1 = seed_story(store, s1_item, analysis(title="Refresh story 1", summary="Initial body 1.", evidence=["Initial body 1."]))
-        _add_story_updates(store, s1["id"], 3)
+        add_story_updates(store, s1["id"], 3)
         s2_item = item(url="https://example.org/ref-hard-2", title="Refresh story 2", content="Initial body 2.")
         s2 = seed_story(store, s2_item, analysis(title="Refresh story 2", summary="Initial body 2.", evidence=["Initial body 2."]))
-        _add_story_updates(store, s2["id"], 3)
+        add_story_updates(store, s2["id"], 3)
 
         seen_kwarg_specs = []
 
@@ -757,20 +691,10 @@ def test_draft_cache_parity_stale_failure_guard_refresh_errors_and_harvester_saf
                 seen_kwarg_specs.append(kwargs.get("specialist"))
                 return verdict("approve")
 
-        class _MixedRefresher:
-            """Raise non-retryable AnalysisError on story 1 and succeed on story 2."""
-
-            calls = 0
-
-            def close(self):
-                """No-op close for cli.run lifecycle cleanup."""
-
-            def synthesize(self, story_payload, pkt):
-                """Fail story 1 non-retryably and refresh story 2."""
-                self.calls += 1
-                if story_payload["id"] == s1["id"]:
-                    raise AnalysisError("Non-retryable refresh failure", retryable=False)
-                return {"title": "Refreshed story 2", "summary": "Verified across three updates.", "why_it_matters": ""}
+        def _mixed_synth(story_payload, _pkt):
+            if story_payload["id"] == s1["id"]:
+                raise AnalysisError("Non-retryable refresh failure", retryable=False)
+            return {"title": "Refreshed story 2", "summary": "Verified across three updates.", "why_it_matters": ""}
 
         cands = store.refresh_candidates(limit=5)
         assert len(cands) == 2
@@ -780,7 +704,7 @@ def test_draft_cache_parity_stale_failure_guard_refresh_errors_and_harvester_saf
 
         with monkeypatch.context() as mp:
             mp.setattr(refresh, "refresh_story", lambda st, ent, *_a, **_kw: (_ for _ in ()).throw(AnalysisError("Bad envelope", retryable=False)) if ent["story_id"] == s1["id"] else {"story_id": ent["story_id"], "status": "refreshed"})
-            stats = refresh.refresh_due_stories(cfg, store, _KwargsReviewer(), LATER, refresher=_MixedRefresher())
+            stats = refresh.refresh_due_stories(cfg, store, _KwargsReviewer(), LATER, refresher=FakeRefresher(_mixed_synth))
             assert stats["held"] == 1 and stats["refreshed"] == 1
 
             # Verify cli.run() still runs build() even when refresh_story raises non-retryable AnalysisError.
@@ -791,26 +715,25 @@ def test_draft_cache_parity_stale_failure_guard_refresh_errors_and_harvester_saf
             mp.setattr(cli, "Analyzer", Analyzer)
             mp.setattr(cli, "Reviewer", ApprovingReviewer)
             mp.setattr(cli, "build", lambda *_a: built.append(True) or {"published_stories": 2})
-            mp.setattr(refresh, "StoryRefresher", lambda *_a, **_kw: _MixedRefresher())
+            mp.setattr(refresh, "StoryRefresher", lambda *_a, **_kw: FakeRefresher(_mixed_synth))
             cli_report = cli.run(cfg_cli, store)
             assert built == [True] and cli_report["published_stories"] == 2
 
         # commit_story_refresh rejects edited prose and source additions via add_citation.
-        before_s1 = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s1["id"],)).fetchone()[0])
+        before_s1 = story_payload(store, s1["id"])
         h_s1 = story_refresh_hash(before_s1)
         s1_cluster = store.db.execute("SELECT cluster_key FROM stories WHERE id=?", (s1["id"],)).fetchone()[0]
         cite_it = item(url="https://example.org/cite-extra", title="Cite extra", content="Extra citation.")
         store.ingest(cite_it, LATER)
         with store.db:
             store.db.execute("UPDATE items SET cluster_key=? WHERE id=?", (s1_cluster, cite_it["id"]))
-        cite_row = store.db.execute("SELECT * FROM items WHERE id=?", (cite_it["id"],)).fetchone()
-        store.add_citation(dict(cite_row), s1["id"], LATER)
+        store.add_citation(item_row(store, cite_it["id"]), s1["id"], LATER)
         with pytest.raises(candidate_mod.StaleCandidate):
             store.commit_story_refresh(
                 s1["id"], {"title": "New", "summary": "New summary.", "why_it_matters": ""}, 3, h_s1, LATER,
                 base_prose={k: before_s1.get(k, "") for k in ("title", "summary", "why_it_matters")},
             )
-        before_s2 = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (s2["id"],)).fetchone()[0])
+        before_s2 = story_payload(store, s2["id"])
         h_s2 = story_refresh_hash(before_s2)
         with store.db:
             updated_s2 = {**before_s2, "title": "Manually edited title"}
@@ -837,7 +760,7 @@ def test_draft_cache_parity_stale_failure_guard_refresh_errors_and_harvester_saf
             store, rg_item,
             analysis(title="Issue under investigation", summary="Initial investigation details without completion.", evidence=["Initial investigation details without completion."]),
         )
-        _add_story_updates(store, rg_story["id"], 3)
+        add_story_updates(store, rg_story["id"], 3)
         cands_rg = store.refresh_candidates(limit=5)
         assert len(cands_rg) == 1
 
@@ -846,68 +769,40 @@ def test_draft_cache_parity_stale_failure_guard_refresh_errors_and_harvester_saf
             "missing_sources": [], "truncated": False,
         }
         seen_specs2 = []
-
-        class _Spec2Reviewer:
-            """Reviewer supporting specialist keyword verification."""
-
-            def review(self, cand_pub, pkt, *, specialist=None, **_kw):
-                """Record specialist name and approve."""
-                seen_specs2.append(specialist)
-                return verdict("approve")
-
-        assert refresh.verify_refreshed_story(_Spec2Reviewer(), rg_story, spec2_pkt, specialists=2)["verdict"] == "approve"
+        spec2_reviewer = ScriptedReviewer(
+            lambda _c, _p, *, specialist=None, **_kw: seen_specs2.append(specialist) or verdict("approve")
+        )
+        assert refresh.verify_refreshed_story(spec2_reviewer, rg_story, spec2_pkt, specialists=2)["verdict"] == "approve"
         assert len(seen_specs2) == 2
 
-        class _OverclaimRefresher:
-            """Synthesize an unsupported fixed claim on an unmerged issue."""
-
-            calls = 0
-
-            def close(self):
-                """No-op close."""
-
-            def synthesize(self, story_payload, pkt):
-                """Return claim failing final_holds completed_action."""
-                self.calls += 1
-                return {"title": "Defect fixed in branch", "summary": "The defect was fixed.", "why_it_matters": ""}
-
-        res_hold = refresh.refresh_story(store, cands_rg[0], _OverclaimRefresher(), _Spec2Reviewer(), LATER)
+        overclaim_refresher = FakeRefresher(
+            {"title": "Defect fixed in branch", "summary": "The defect was fixed.", "why_it_matters": ""}
+        )
+        res_hold = refresh.refresh_story(store, cands_rg[0], overclaim_refresher, spec2_reviewer, LATER)
         assert res_hold["status"] == "held" and res_hold["reason"] == "final_check_completed_action"
         with store.db:
             store.db.execute("DELETE FROM story_refreshes WHERE story_id=?", (rg_story["id"],))
-        held_out = refresh.refresh_due_stories(cfg, store, _Spec2Reviewer(), LATER, refresher=_OverclaimRefresher())
+        held_out = refresh.refresh_due_stories(cfg, store, spec2_reviewer, LATER, refresher=overclaim_refresher)
         assert held_out["held"] == 1 and held_out["refreshed"] == 0
 
-        class _SupportedRefresher:
-            """Synthesize supported prose for an open issue without completed-action overclaims."""
-
-            calls = 0
-
-            def close(self):
-                """No-op close."""
-
-            def synthesize(self, story_payload, pkt):
-                """Return supported investigation prose matching the open source status."""
-                self.calls += 1
-                return {
-                    "title": "Issue under investigation",
-                    "summary": "Investigation details remain ongoing across three updates.",
-                    "why_it_matters": "",
-                }
-
+        supported_refresher = FakeRefresher({
+            "title": "Issue under investigation",
+            "summary": "Investigation details remain ongoing across three updates.",
+            "why_it_matters": "",
+        })
         with store.db:
             store.db.execute("DELETE FROM story_refreshes WHERE story_id=?", (rg_story["id"],))
-        ok_out = refresh.refresh_due_stories(cfg, store, _Spec2Reviewer(), LATER, refresher=_SupportedRefresher())
+        ok_out = refresh.refresh_due_stories(cfg, store, spec2_reviewer, LATER, refresher=supported_refresher)
         assert ok_out["refreshed"] == 1 and ok_out["held"] == 0
-        refreshed_row = json.loads(store.db.execute("SELECT payload FROM stories WHERE id=?", (rg_story["id"],)).fetchone()[0])
+        refreshed_row = story_payload(store, rg_story["id"])
         assert refreshed_row["summary"] == "Investigation details remain ongoing across three updates."
 
         broken_item = item(url="https://example.org/broken-refresh", title="Broken refresh source", content="Text.")
         broken_story = seed_story(store, broken_item, analysis(title="Broken refresh source", summary="Text.", evidence=["Text."]))
-        _add_story_updates(store, broken_story["id"], 3)
+        add_story_updates(store, broken_story["id"], 3)
         with monkeypatch.context() as mp:
             mp.setattr(refresh, "build_story_refresh_packet", lambda *_a, **_kw: (_ for _ in ()).throw(AttributeError("None source")))
-            bad_pkt_res = refresh.refresh_due_stories(cfg, store, _Spec2Reviewer(), LATER, refresher=_OverclaimRefresher())
+            bad_pkt_res = refresh.refresh_due_stories(cfg, store, spec2_reviewer, LATER, refresher=overclaim_refresher)
             assert bad_pkt_res["held"] >= 1
 
     db_h = tmp_path / "harvest_safety.sqlite3"
@@ -987,7 +882,7 @@ def test_draft_cache_parity_stale_failure_guard_refresh_errors_and_harvester_saf
     assert saved_cov["recent"][0]["summary_truncated"] is True
     assert saved_cov["recent"][0]["origin"] == "network-health"
     assert saved_cov["recent"][0]["related"] == "same thread"
-    evaluate_review = _load_tool("evaluate_review")
+    evaluate_review = load_tool("evaluate_review")
     evaluate_review._validate_cases(evaluate_review.expand(ds))
     assert "secret_value_12345" not in json.dumps(ds, ensure_ascii=False)
     with pytest.raises(SystemExit):

@@ -3,20 +3,24 @@
 import copy
 from datetime import timedelta
 import importlib.util
+import inspect
 import json
 from pathlib import Path
+import re
 import socket
+import sys
 from unittest.mock import patch
 
+import httpx
 import pytest
 
-from onionflash import candidate as candidate_mod, cli, comments, editorial, review, review_gate
+from onionflash import candidate as candidate_mod, cli, comments, editorial, llm, review, review_gate
 from onionflash.analyze import AnalysisError, Analyzer, cache_key, tag_notice, tag_update
 from onionflash.config import DEFAULTS, load_config
 from onionflash.schema import CATEGORIES, STATES
 from onionflash.store import Store, item_identity
-from onionflash.transport import FetchError, Response
-from onionflash.util import MAX_SAVED_DEPTH, digest, format_utc, parse_utc
+from onionflash.transport import FetchError, HttpClient, Response
+from onionflash.util import MAX_SAVED_DEPTH, after, digest, format_utc, parse_utc
 
 ROOT = Path(__file__).resolve().parents[1]
 DATE = "2026-11-08T12:00:00Z"
@@ -465,25 +469,212 @@ class CallLog(list):
         return other + len(self) if isinstance(other, int) else NotImplemented
 
 
+def _writer_callable_arity(fn):
+    params = inspect.signature(fn).parameters.values()
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+        return 2
+    positional = [
+        p for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return 2 if len(positional) >= 2 else 1
+
+
 class Writer(_ClientBase):
     """Configurable double for Analyzer supporting constant drafts or callables."""
-
-    clears = 0
 
     def __init__(self, response=None):
         self._explicit = response is not None
         self._step = analysis() if response is None else response
+        self._arity = _writer_callable_arity(self._step) if callable(self._step) else 0
         self.calls = CallLog()
+        self.clears = 0
 
     def analyze(self, incoming, prior=None):
         """Record `incoming` and return the scripted story or update draft."""
         self.calls.append(copy.deepcopy(incoming))
         if callable(self._step):
-            try:
-                return self._step(incoming, prior)
-            except TypeError:
-                return self._step(incoming)
+            return self._step(incoming, prior) if self._arity >= 2 else self._step(incoming)
         return _coerce_update_draft(incoming, self._step, prior, explicit=self._explicit)
+
+    @classmethod
+    def cls_for(cls, response=None):
+        """Return a `Writer` subclass bound to `response` for constructor injection."""
+        outer = cls
+
+        class _BoundWriter(outer):
+            """Preconfigured `Writer` subclass bound for constructor injection."""
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(response)
+
+        return _BoundWriter
+
+
+class RouteClient(_ClientBase):
+    """Scripted URL-routed HTTP client mapping route URLs or regex patterns to responses."""
+
+    def __init__(self, routes=None, *, expected_method="GET"):
+        self.routes = dict(routes or {})
+        self.expected_method = expected_method
+        self.calls = []
+        self.deadline = None
+        self.deadline_reached = False
+
+    def request(self, method, url, headers=None):
+        """Record `url` and return or raise the configured route handler result."""
+        if self.expected_method is not None:
+            assert method == self.expected_method
+        self.calls.append(url)
+        handler = self.routes.get(url)
+        if handler is None:
+            for pattern, entry in self.routes.items():
+                if isinstance(pattern, re.Pattern) and pattern.search(url):
+                    handler = entry
+                    break
+        if isinstance(handler, BaseException):
+            raise handler
+        if callable(handler):
+            return handler(url)
+        if handler is None:
+            raise FetchError(f"Unexpected URL: {url}")
+        return handler
+
+
+def tag_source(project="tpo/anti-censorship/pluggable-transports/snowflake", *, product="snowflake", **overrides):
+    """Build a normalized GitLab tag feed source configuration."""
+    return {
+        "id": f"{product}-tags",
+        "kind": "tag",
+        "product": product,
+        "authority": "official",
+        "url": f"https://gitlab.torproject.org/{project}/-/tags",
+        "max_items": 10,
+        **overrides,
+    }
+
+
+def feed_settings(**overrides):
+    """Build standard collection feed settings for collector tests."""
+    return {
+        "lookback_days": 30,
+        "content_chars": 4000,
+        "trusted_operator_domains": (),
+        **overrides,
+    }
+
+
+class FakeRefresher(_ClientBase):
+    """Configurable story refresher double without a `repair` method."""
+
+    def __init__(self, result=None):
+        self._result = result
+        self.calls = 0
+        self.seen = []
+
+    def synthesize(self, story_payload, packet):
+        """Record inputs and return or raise the scripted refresh prose."""
+        self.calls += 1
+        self.seen.append((copy.deepcopy(story_payload), copy.deepcopy(packet)))
+        if isinstance(self._result, BaseException):
+            raise self._result
+        if callable(self._result):
+            return self._result(story_payload, packet)
+        return copy.deepcopy(self._result)
+
+
+class RepairingFakeRefresher(FakeRefresher):
+    """Configurable story refresher double exposing `repair` alongside `synthesize`."""
+
+    def __init__(self, result=None, repair_result=None):
+        super().__init__(result)
+        self._repair_result = repair_result
+        self.repair_calls = 0
+        self.repair_seen = []
+
+    def repair(self, story_payload, draft, review_result, packet):
+        """Record inputs and return or raise the scripted repaired prose."""
+        self.repair_calls += 1
+        self.repair_seen.append((
+            copy.deepcopy(story_payload),
+            copy.deepcopy(draft),
+            copy.deepcopy(review_result),
+            copy.deepcopy(packet),
+        ))
+        if isinstance(self._repair_result, BaseException):
+            raise self._repair_result
+        if callable(self._repair_result):
+            return self._repair_result(story_payload, draft, review_result, packet)
+        return copy.deepcopy(self._repair_result)
+
+
+class ScriptedReviewer(_ClientBase):
+    """Configurable raw reviewer double delegating `review(...)` to a handler, list, or fixed reply."""
+
+    last_decoded = None
+    client = None
+
+    def __init__(self, handler=None):
+        self._handler = verdict() if handler is None else handler
+        self.calls = CallLog()
+
+    def complete(self, *args, **kwargs):
+        """Unused stub complete."""
+        return {}
+
+    def review(self, candidate, packet, *, coverage=None, verification=False, issue=None, update=False,
+               prior_reviews=(), specialist=None, tiebreaker=False, reask=None, validation_error=None,
+               on_request=None):
+        """Meter request budget, record call inputs, and return the scripted reply."""
+        def _produce():
+            self.calls.append((copy.deepcopy(candidate), copy.deepcopy(packet), verification))
+            if isinstance(self._handler, BaseException):
+                raise self._handler
+            if callable(self._handler):
+                return self._handler(
+                    candidate, packet, coverage=coverage, verification=verification, issue=issue,
+                    update=update, prior_reviews=prior_reviews, specialist=specialist,
+                    tiebreaker=tiebreaker, reask=reask, validation_error=validation_error,
+                )
+            if isinstance(self._handler, list):
+                reply = self._handler.pop(0)
+                if isinstance(reply, BaseException):
+                    raise reply
+                return copy.deepcopy(reply)
+            return copy.deepcopy(self._handler)
+
+        return _meter_request(on_request, _produce)
+
+    @classmethod
+    def cls_for(cls, handler=None):
+        """Return a `ScriptedReviewer` subclass prebound to `handler` for factory injection."""
+        outer = cls
+
+        class _BoundReviewer(outer):
+            """Preconfigured `ScriptedReviewer` subclass bound for constructor injection."""
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(handler)
+
+        return _BoundReviewer
+
+
+def httpx_completion(payload, *, finish_reason="stop", status=200):
+    """Wrap a JSON-serializable `payload` in an OpenAI-compatible `httpx.Response`."""
+    return httpx.Response(
+        status,
+        json={"choices": [{"finish_reason": finish_reason, "message": {"content": json.dumps(payload)}}]},
+    )
+
+
+def patch_llm_transport(monkeypatch, handler):
+    """Patch `llm.HttpClient` to serve requests via `httpx.MockTransport(handler)` and `public_dns`."""
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        llm,
+        "HttpClient",
+        lambda settings, **kwargs: HttpClient(settings, **kwargs, transport=transport, resolver=public_dns),
+    )
 
 
 class Reviewer(_ClientBase):
@@ -668,6 +859,72 @@ def seed_rejected(store, number=0, **changes):
     return src, item_row(store, src["id"])
 
 
+def add_story_updates(
+    store,
+    story_id,
+    count,
+    *,
+    base_date=DATE,
+    start_idx=1,
+    url_template="https://example.org/story-upd/{story_id}/{idx}",
+    title_template="Follow-up milestone {idx}",
+    content_template="Follow-up milestone {idx} provides concrete verification details for {story_id}.",
+    update_template="Milestone {idx} added concrete operational verification.",
+    item_kwargs=None,
+):
+    """Attach `count` item-backed updates to `story_id` and return the created update items."""
+    created = []
+    extra = item_kwargs or {}
+    for idx in range(start_idx, start_idx + count):
+        ts = after(idx * 3600, base_date)
+        upd_item = item(
+            url=url_template.format(story_id=story_id, idx=idx),
+            title=title_template.format(story_id=story_id, idx=idx),
+            content=content_template.format(story_id=story_id, idx=idx),
+            published_at=ts,
+            updated_at=ts,
+            **extra,
+        )
+        row = pending(store, upd_item, at=ts, ready=ts, target=story_id)
+        upd_draft = update_analysis(
+            update=update_template.format(story_id=story_id, idx=idx),
+            evidence=[upd_item["content"]],
+        )
+        finish_reviewed(store, row, upd_draft, cache_key(row, DEFAULTS["llm"]), ts)
+        created.append(upd_item)
+    return created
+
+
+def seed_refreshable_story(store, *, slug="obs-story", updates=3, title=None, confidence="reported"):
+    """Seed a published story with `updates` real item-backed updates and return its refresh candidate."""
+    base_title = title or f"Base story {slug}"
+    base_item = item(
+        url=f"https://example.org/{slug}/base",
+        title=base_title,
+        content=f"Base verified content for {slug}.",
+    )
+    seeded = seed_story(
+        store,
+        base_item,
+        analysis(
+            title=base_title,
+            summary=f"Base verified content for {slug}.",
+            why_it_matters="",
+            confidence=confidence,
+            evidence=[f"Base verified content for {slug}."],
+        ),
+    )
+    add_story_updates(
+        store,
+        seeded["id"],
+        updates,
+        url_template=f"https://example.org/{slug}/upd/{{idx}}",
+        content_template=f"Milestone {{idx}} confirms investigation details for {slug}.",
+        update_template="Milestone {idx} added verified investigation progress.",
+    )
+    return next(c for c in store.refresh_candidates(limit=50) if c["story_id"] == seeded["id"])
+
+
 def seed_ignored(store, number=0):
     """Ingest and editorially skip an item so its status becomes `ignored`."""
     src = item(url=f"https://example.org/ignored/{number}")
@@ -708,18 +965,19 @@ def job_record(store, item_id=None):
     return json.loads(job(store, item_id)["record_json"])
 
 
-def patch_job(store, item_id=None, *, record=None, envelope=None, policy_hash=None, stage=None):
+def patch_job(store, item_id=None, *, record=None, envelope=None, policy_hash=None, stage=None, draft=None, prepared_at=None):
     """Patch selected columns of a saved `review_jobs` row and return the updated row."""
     target = (item_id["id"] if isinstance(item_id, dict) else item_id) or job(store)["item_id"]
     updates = {}
-    if record is not None:
-        updates["record_json"] = record if isinstance(record, (str, bytes)) else json.dumps(record)
-    if envelope is not None:
-        updates["envelope_json"] = envelope if isinstance(envelope, (str, bytes)) else json.dumps(envelope)
+    for col, val in (("record_json", record), ("envelope_json", envelope), ("draft_json", draft)):
+        if val is not None:
+            updates[col] = val if isinstance(val, (str, bytes)) else json.dumps(val)
     if policy_hash is not None:
         updates["policy_hash"] = policy_hash
     if stage is not None:
         updates["stage"] = stage
+    if prepared_at is not None:
+        updates["prepared_at"] = prepared_at
     columns = ",".join(f"{col}=?" for col in updates)
     with store.db:
         store.db.execute(f"UPDATE review_jobs SET {columns} WHERE item_id=?", (*updates.values(), target))
@@ -838,10 +1096,7 @@ def seed_citation_job(cfg, store):
     )
     tag_item = item(kind="tag", authority="official", url="https://example.org/tags/tor-0.4.9.99",
                     title="tor-0.4.9.99", content="")
-    row = pending(store, tag_item)
-    with store.db:
-        store.db.execute("UPDATE items SET story_id=? WHERE id=?", (target["id"], row["id"]))
-    row = queued_row(store, row)
+    row = pending(store, tag_item, target=target["id"])
     with pytest.raises(AnalysisError):
         run_gate(cfg, store, row, Writer(), wire_reviewer(cfg, FetchError("unavailable", status=500)))
     assert job_record(store)["request_budget"]["reserved"] == 1
@@ -958,10 +1213,25 @@ def bastet_incident_items(start_iso: str = "2024-01-15T00:05:00Z", *, close: boo
     return items
 
 
+def load_tool(name, module_name=None, *, tools_dir=None):
+    """Dynamically load a script under `tools/{name}.py` and register it in `sys.modules`."""
+    mod_name = module_name or name
+    base = Path(tools_dir) if tools_dir else ROOT / "tools"
+    spec = importlib.util.spec_from_file_location(mod_name, base / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(mod_name)
+    sys.modules[mod_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(mod_name, None)
+        else:
+            sys.modules[mod_name] = previous
+        raise
+    return module
+
+
 def load_evaluator(tools_dir=None, module_name="review_eval_tool"):
     """Dynamically load `tools/evaluate_review.py` as an isolated module."""
-    base = Path(tools_dir) if tools_dir else ROOT / "tools"
-    spec = importlib.util.spec_from_file_location(module_name, base / "evaluate_review.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_tool("evaluate_review", module_name, tools_dir=tools_dir)

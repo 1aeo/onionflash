@@ -22,22 +22,21 @@ BASE_SOURCE_FIELDS = (
     "published_at", "updated_at", "labels", "upstream_state", "public_comments",
 )
 OPTIONAL_SOURCE_FIELDS = ("author", "sender_domain")
+_BOOL_SOURCE_FLAGS = ("tag_enriched", "prerelease", "github_bare_tag")
+
+
+def _source_flags(item: dict) -> dict:
+    flags = {key: True for key in _BOOL_SOURCE_FLAGS if item.get(key) is True}
+    if item.get("tag_enriched") is True and (kind := tag_enrichment_kind(item)):
+        flags["tag_enrichment_kind"] = kind
+    return flags
 
 
 def source_fingerprint(item: dict) -> str:
     """Polling receipts and scheduling metadata do not change evidence identity."""
-    extra = {}
-    if item.get("tag_enriched") is True:
-        extra["tag_enriched"] = True
-    if kind := tag_enrichment_kind(item):
-        extra["tag_enrichment_kind"] = kind
-    if item.get("prerelease") is True:
-        extra["prerelease"] = True
-    if item.get("github_bare_tag") is True:
-        extra["github_bare_tag"] = True
     return digest({**{key: item.get(key) for key in BASE_SOURCE_FIELDS},
                    **{opt: item[opt] for opt in OPTIONAL_SOURCE_FIELDS if item.get(opt)},
-                   **extra})
+                   **_source_flags(item)})
 
 
 def _source_body(item: dict | None) -> str | None:
@@ -295,28 +294,29 @@ def build_packet(
     ))
     public_urls = {_safe_canonical(source["url"]) for source in public["sources"]}
     update_urls = {_safe_canonical(source["url"]) for source in public["updates"][-1]["sources"]} if update and public.get("updates") else set()
+
+    def _included(ref: dict) -> bool:
+        sid = ref.get("source_item_id", ref.get("id"))
+        ref_key = _citation_url_key(ref["url"]) or _safe_canonical(ref["url"])
+        return (
+            require_all
+            or sid in required_ids
+            or _safe_canonical(ref["url"]) in public_urls
+            or ref_key in pinned_ref_keys
+        )
+
     bare_parent_ids = {
         ref.get("id")
         for ref in references
-        if not ref.get("network_key")
-        and not ref.get("source_item_id")
-        and ref.get("id")
-        and (
-            require_all
-            or ref.get("id") in required_ids
-            or _safe_canonical(ref["url"]) in public_urls
-            or (_citation_url_key(ref["url"]) or _safe_canonical(ref["url"])) in pinned_ref_keys
-        )
+        if not ref.get("network_key") and not ref.get("source_item_id") and ref.get("id") and _included(ref)
     }
     emitted_ids: set[str] = set()
     for source in references:
-        if source.get("network_key"):
+        if source.get("network_key") or not _included(source):
             continue
         source_id = source.get("source_item_id", source.get("id"))
         source_key = _citation_url_key(source["url"]) or _safe_canonical(source["url"])
         required = require_all or source_id in required_ids
-        if not required and _safe_canonical(source["url"]) not in public_urls and source_key not in pinned_ref_keys:
-            continue
         if source_id == incoming["id"]:
             loaded = (incoming, [{"table": "items", "key": incoming["id"], "hash": source_fingerprint(incoming)}], "current", None)
         else:
@@ -358,24 +358,18 @@ def build_packet(
         if item.get("id"):
             emitted_ids.add(item["id"])
         auth = effective_authority(item, dirauth_users, tor_core_users)
-        rule = mandatory_news_rule({**item, "authority": auth})
+        auth_item = {**item, "authority": auth}
+        rule = mandatory_news_rule(auth_item)
         unit = {
             **{key: item.get(key) for key in ("kind", "product", "published_at", "updated_at", "upstream_state")},
             "authority": auth, "labels": normalize_labels(item.get("labels")),
             "url": canonical_url(item["url"]), "title": item["title"], "snapshot": snapshot,
             **{opt: item[opt] for opt in OPTIONAL_SOURCE_FIELDS if isinstance(item.get(opt), str) and item[opt]},
+            **_source_flags(item),
         }
-        if item.get("tag_enriched") is True:
-            unit["tag_enriched"] = True
-            if kind := tag_enrichment_kind(item):
-                unit["tag_enrichment_kind"] = kind
-        if item.get("prerelease") is True:
-            unit["prerelease"] = True
-        if item.get("github_bare_tag") is True:
-            unit["github_bare_tag"] = True
         if rule is not None:
             unit["mandatory_news_rule"] = rule
-        if is_official_psa_announcement({**item, "authority": auth}):
+        if is_official_psa_announcement(auth_item):
             unit["official_psa"] = True
         if item.get("closed_at"):
             unit["closed_at"] = item["closed_at"]
@@ -435,9 +429,9 @@ def build_packet(
     # room the others leave. They share passages, then characters, each smallest need
     # first, so a source with many short notes keeps them while longer ones fill the
     # characters.
-    counts = _shares([len(unit[1]) for unit in units], [len(unit[4]) for unit in units], LIMITS["max_passages"])
-    chars = _shares([sum(len(passage["text"]) for passage in unit[1][:count]) for unit, count in zip(units, counts)],
-                    [sum(len(passage["text"]) for passage in unit[4]) for unit in units], LIMITS["max_source_chars"])
+    counts = _shares([len(ev) for _, ev, *_ in units], [len(wv) for _, _, _, _, wv in units], LIMITS["max_passages"])
+    chars = _shares([sum(len(p["text"]) for p in ev[:count]) for (_, ev, *_), count in zip(units, counts)],
+                    [sum(len(p["text"]) for p in wv) for _, _, _, _, wv in units], LIMITS["max_source_chars"])
     trimmed = []
     for index, (unit, evidence, _, source_bindings, _) in enumerate(units):
         for binding in source_bindings:

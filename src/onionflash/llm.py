@@ -246,21 +246,16 @@ def parse_sse_completion(chunks: Iterable[bytes], *, max_content_bytes: int) -> 
                 append_segment(text[pos:])
                 break
             if cr != -1 and (lf == -1 or cr < lf):
-                append_segment(text[pos:cr])
-                if not finish_line():
-                    done = True
-                    return
-                if cr + 1 < total and text[cr + 1] == "\n":
-                    pos = cr + 2
-                else:
-                    skip_lf = cr + 1 == total
-                    pos = cr + 1
+                sep_end = cr + 2 if cr + 1 < total and text[cr + 1] == "\n" else cr + 1
+                skip_lf = sep_end == cr + 1 and sep_end == total
+                sep_pos = cr
             else:
-                append_segment(text[pos:lf])
-                if not finish_line():
-                    done = True
-                    return
-                pos = lf + 1
+                sep_pos, sep_end = lf, lf + 1
+            append_segment(text[pos:sep_pos])
+            if not finish_line():
+                done = True
+                return
+            pos = sep_end
 
     try:
         for raw_chunk in chunks:
@@ -347,13 +342,13 @@ class CompletionClient:
                 healthy = [(in_flight.get(url, 0), idx, pos, url) for idx, pos, url in rotated if unhealthy.get(url, 0.0) <= now]
                 if healthy:
                     _, _, chosen_pos, chosen = min(healthy)
-                    entry["rr"] = (chosen_pos + 1) % n
-                    in_flight[chosen] = in_flight.get(chosen, 0) + 1
-                    return chosen, gens.get(chosen, 0)
-                if not has_untried_fallback:
+                elif not has_untried_fallback:
                     _, _, _, chosen_pos, chosen = min(
                         (unhealthy[url], in_flight.get(url, 0), idx, pos, url) for idx, pos, url in rotated
                     )
+                else:
+                    chosen = None
+                if chosen is not None:
                     entry["rr"] = (chosen_pos + 1) % n
                     in_flight[chosen] = in_flight.get(chosen, 0) + 1
                     return chosen, gens.get(chosen, 0)
@@ -428,8 +423,8 @@ class CompletionClient:
     def complete(self, prompt: str, payload: dict, schema: dict, name: str, *, on_request=None) -> dict:
         """One fresh request; drafting, review and link checks share transport policy."""
         self._admit()
-        pool_configured = bool(self._pool_urls(self.llm))
-        if not self.llm["base_url"] and not pool_configured:
+        pool_urls = self._pool_urls(self.llm)
+        if not self.llm["base_url"] and not pool_urls:
             raise AnalysisError("LLM endpoint is not configured", retryable=True)
         key = os.environ.get(self.llm["api_key_env"], "")
         if not key:
@@ -445,21 +440,17 @@ class CompletionClient:
             content = strict_json(payload, sort_keys=False)
         except (ValueError, TypeError, RecursionError) as exc:
             raise AnalysisError("Model input is not valid UTF-8 JSON", code=self.stage + ".invalid_input") from exc
-        options = generation_options(self.llm)
         request = {
             "model": self.llm["model"],
             "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": content}],
-            "temperature": options["temperature"],
-            "max_tokens": options["max_tokens"],
             "response_format": {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}},
-            **options,
+            **generation_options(self.llm),
             "stream": True,
         }
         max_bytes = int(self.http_settings.get("max_response_bytes", 4 * 1024 * 1024))
         stream_limit = max(max_bytes * SSE_WIRE_MULTIPLIER, MIN_SSE_WIRE_BYTES)
         req_headers = {"Authorization": "Bearer " + key, "Accept-Encoding": "identity"}
         fallbacks = [u for u in (self.llm.get("fallback_base_urls") or ()) if isinstance(u, str) and u]
-        pool_urls = self._pool_urls(self.llm)
         if pool_urls:
             fallbacks_only = [u for u in dict.fromkeys(fallbacks) if u not in pool_urls]
             total_attempts = len(pool_urls) + len(fallbacks_only)

@@ -13,8 +13,10 @@ from urllib.parse import urlencode
 from .transport import DeadlineReached, FetchError, HttpClient
 from .util import (
     DEFAULT_TOR_CORE_USERS,
+    _reject_constant,
     canonical_json,
     has_invalid_text_chars,
+    header_ci,
     is_valid_domain,
     is_valid_gitlab_user,
     parse_utc,
@@ -52,27 +54,13 @@ _TPO_PEOPLE_QUERY = (
     'query($paths: [String!]!) { project(fullPath: "tpo/web/tpo") '
     "{ repository { blobs(paths: $paths) { nodes { path rawBlob } } } } }"
 )
-_LEKTOR_KEY_RE = re.compile(r"[A-Za-z0-9_.-]+")
-_TREE_SLUG_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_LEKTOR_SEP_RE = re.compile(r"(?m)^[^\S\n]*---[^\S\n]*$")
 _AUTH_DIR_NICK_RE = re.compile(r'^\s*"([A-Za-z0-9_-]+)\s+orport=', re.MULTILINE)
 
 
 class RegistryError(ValueError):
     """Sanitized validation error raised when a remote registry payload fails closed."""
-
-
-def _reject_constant(_: str) -> None:
-    """Reject non-finite JSON constants such as NaN or Infinity."""
-    raise ValueError("Non-finite JSON constant")
-
-
-def _header_ci(headers: dict[str, str], name: str) -> str | None:
-    """Return a response header value matching `name` case-insensitively, or None."""
-    target = name.lower()
-    for key, value in headers.items():
-        if isinstance(key, str) and key.lower() == target:
-            return str(value)
-    return None
 
 
 def _request_json(client: HttpClient, method: str, url: str, **kwargs: Any) -> tuple[Any, Any]:
@@ -86,42 +74,25 @@ def _request_json(client: HttpClient, method: str, url: str, **kwargs: Any) -> t
         raise RegistryError("invalid JSON response") from None
 
 
-def _is_torproject_domain(domain: str) -> bool:
-    """Return whether `domain` is `torproject.org` or a subdomain of it."""
-    return domain == "torproject.org" or domain.endswith(".torproject.org")
-
-
 def parse_lektor_fields(raw_blob: str) -> dict[str, str]:
     """Parse a Lektor `contents.lr` document separated by `---` lines into key/value strings."""
     if not isinstance(raw_blob, str):
         raise RegistryError("Lektor blob must be text")
     fields: dict[str, str] = {}
-    lines = raw_blob.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    chunks: list[list[str]] = []
-    current: list[str] = []
-    for line in lines:
-        if line.strip() == "---":
-            chunks.append(current)
-            current = []
-        else:
-            current.append(line)
-    chunks.append(current)
-    for chunk in chunks:
+    normalized = raw_blob.replace("\r\n", "\n").replace("\r", "\n")
+    for raw_chunk in _LEKTOR_SEP_RE.split(normalized):
+        chunk = raw_chunk.lstrip("\n").split("\n")
         while chunk and not chunk[0].strip():
             chunk.pop(0)
         if not chunk:
             continue
         key, sep, first_val = chunk[0].partition(":")
         key = key.strip()
-        if not sep or not _LEKTOR_KEY_RE.fullmatch(key):
+        if not sep or not _IDENT_TOKEN_RE.fullmatch(key):
             continue
         inline = first_val.strip()
         rest = "\n".join(chunk[1:]).strip()
-        if inline and rest:
-            value = f"{inline}\n{rest}"
-        else:
-            value = inline or rest
-        fields[key] = value
+        fields[key] = f"{inline}\n{rest}" if inline and rest else (inline or rest)
     return fields
 
 
@@ -144,14 +115,14 @@ def fetch_tor_core_users(client: HttpClient) -> list[str]:
             name = entry.get("name")
             if (
                 isinstance(name, str)
-                and name not in {".", ".."}
+                and name != "."
                 and ".." not in name
-                and _TREE_SLUG_RE.fullmatch(name)
+                and _IDENT_TOKEN_RE.fullmatch(name)
                 and name not in seen_slugs
             ):
                 seen_slugs.add(name)
                 slugs.append(name)
-        next_page = _header_ci(response.headers, "x-next-page")
+        next_page = header_ci(response.headers, "x-next-page")
         if next_page is not None:
             next_str = next_page.strip()
             if not next_str:
@@ -177,11 +148,10 @@ def fetch_tor_core_users(client: HttpClient) -> list[str]:
         )
         if not isinstance(payload, dict) or payload.get("errors"):
             raise RegistryError("GraphQL error response")
-        data = payload.get("data")
-        project = data.get("project") if isinstance(data, dict) else None
-        repo = project.get("repository") if isinstance(project, dict) else None
-        blobs = repo.get("blobs") if isinstance(repo, dict) else None
-        nodes = blobs.get("nodes") if isinstance(blobs, dict) else None
+        node_container: Any = payload
+        for key in ("data", "project", "repository", "blobs"):
+            node_container = node_container.get(key) if isinstance(node_container, dict) else None
+        nodes = node_container.get("nodes") if isinstance(node_container, dict) else None
         if not isinstance(nodes, list):
             raise RegistryError("Missing GraphQL blob nodes")
         seen_paths: set[str] = set()
@@ -237,7 +207,7 @@ def fetch_trusted_operator_domains(
         if not isinstance(raw_domain, str):
             continue
         domain = raw_domain.strip().lower().removeprefix("www.")
-        if not is_valid_domain(domain) or _is_torproject_domain(domain):
+        if not _valid_operator_domain(domain):
             continue
         counts[domain] = counts.get(domain, 0) + 1
     kept = sorted(domain for domain, count in counts.items() if count >= min_valid_relays)[:MAX_IDENTITIES]
@@ -266,9 +236,9 @@ def fetch_auth_dir_nicknames(client: HttpClient) -> list[str]:
     return nicknames
 
 
-def _conn(db: Any) -> Any:
-    """Resolve either a SQLite connection or a `Store` instance to its connection."""
-    return getattr(db, "db", db)
+def _valid_operator_domain(domain: str) -> bool:
+    """Return whether `domain` is a valid non-TorProject operator domain."""
+    return is_valid_domain(domain) and domain != "torproject.org" and not domain.endswith(".torproject.org")
 
 
 def _read_meta_text(conn: Any, key: str) -> str | None:
@@ -293,9 +263,14 @@ def _parse_meta_list(raw: str | None) -> list[Any]:
     return parsed if isinstance(parsed, list) else []
 
 
-def _valid_operator_domain(domain: str) -> bool:
-    """Return whether `domain` is a valid non-TorProject operator domain."""
-    return is_valid_domain(domain) and not _is_torproject_domain(domain)
+def _cached_summary(cached: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "last_refresh_at": cached["last_refresh_at"],
+        "last_error": cached["last_error"],
+        "tor_core_count": len(cached["tor_core_users"]),
+        "trusted_domains_count": len(cached["trusted_operator_domains"]),
+        "auth_dirs_nicknames": cached["auth_dirs_nicknames"],
+    }
 
 
 def _is_valid_nickname(value: str) -> bool:
@@ -332,7 +307,7 @@ def load_cached(db: Any) -> dict[str, Any]:
     }
     if db is None:
         return empty
-    conn = _conn(db)
+    conn = getattr(db, "db", db)
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
         return empty
 
@@ -350,8 +325,7 @@ def load_cached(db: Any) -> dict[str, Any]:
     except ValueError:
         last_refresh_at = None
 
-    raw_error = _read_meta_text(conn, _META_LAST_ERROR)
-    clean_error = plain_text(raw_error, 160, html=False)[:160] if isinstance(raw_error, str) else ""
+    clean_error = plain_text(_read_meta_text(conn, _META_LAST_ERROR), 160, html=False)
 
     return {
         "tor_core_users": core_users,
@@ -396,17 +370,7 @@ def refresh_if_due(
     if last_refresh_at is not None:
         elapsed = (parse_utc(observed_ts) - parse_utc(last_refresh_at)).total_seconds()
         if 0 <= elapsed < REFRESH_INTERVAL_SECONDS:
-            return {
-                "enabled": True,
-                "due": False,
-                "refreshed": False,
-                "updated": {},
-                "last_refresh_at": last_refresh_at,
-                "last_error": cached["last_error"],
-                "tor_core_count": len(cached["tor_core_users"]),
-                "trusted_domains_count": len(cached["trusted_operator_domains"]),
-                "auth_dirs_nicknames": cached["auth_dirs_nicknames"],
-            }
+            return {"enabled": True, "due": False, "refreshed": False, "updated": {}, **_cached_summary(cached)}
 
     effective_deadline = min(
         deadline if deadline is not None else float("inf"),
@@ -440,11 +404,9 @@ def refresh_if_due(
 
     try:
         for field_name, meta_key, fetcher in fetchers:
-            if time.monotonic() >= effective_deadline:
-                errors.append(f"{field_name}: request deadline reached")
-                budget_reached = True
-                break
             try:
+                if time.monotonic() >= effective_deadline:
+                    raise DeadlineReached()
                 values = fetcher(active_client)
             except DeadlineReached:
                 errors.append(f"{field_name}: request deadline reached")
@@ -468,15 +430,13 @@ def refresh_if_due(
     from .store import set_meta
 
     with store.db:
-        if updates:
-            writes = {**updates, _META_LAST_REFRESH: observed_ts}
-            if errors:
-                writes[_META_LAST_ERROR] = plain_text("; ".join(errors), 160, html=False)[:160]
+        writes = {**updates, _META_LAST_REFRESH: observed_ts} if updates else {}
+        if errors:
+            writes[_META_LAST_ERROR] = plain_text("; ".join(errors), 160, html=False)
+        if writes:
             set_meta(store.db, **writes)
-            if not errors:
-                store.db.execute("DELETE FROM metadata WHERE key=?", (_META_LAST_ERROR,))
-        elif errors:
-            set_meta(store.db, **{_META_LAST_ERROR: plain_text("; ".join(errors), 160, html=False)[:160]})
+        if updates and not errors:
+            store.db.execute("DELETE FROM metadata WHERE key=?", (_META_LAST_ERROR,))
 
     final = load_cached(store.db)
     return {
@@ -486,22 +446,11 @@ def refresh_if_due(
         "updated": updated_counts,
         "errors": errors,
         "budget_reached": budget_reached,
-        "last_refresh_at": final["last_refresh_at"],
-        "last_error": final["last_error"],
-        "tor_core_count": len(final["tor_core_users"]),
-        "trusted_domains_count": len(final["trusted_operator_domains"]),
-        "auth_dirs_nicknames": final["auth_dirs_nicknames"],
+        **_cached_summary(final),
     }
 
 
 def status(db: Any, config: dict) -> dict[str, Any]:
     """Return read-only registry synchronization status and cached counts."""
     cached = load_cached(db)
-    return {
-        "enabled": bool((config.get("registry") or {}).get("enabled", False)),
-        "last_refresh_at": cached["last_refresh_at"],
-        "last_error": cached["last_error"],
-        "tor_core_count": len(cached["tor_core_users"]),
-        "trusted_domains_count": len(cached["trusted_operator_domains"]),
-        "auth_dirs_nicknames": cached["auth_dirs_nicknames"],
-    }
+    return {"enabled": bool((config.get("registry") or {}).get("enabled", False)), **_cached_summary(cached)}

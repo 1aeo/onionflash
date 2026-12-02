@@ -9,9 +9,9 @@ import threading
 import pytest
 
 from helpers import (
-    DAMAGE, DATE, LATER, ApprovingReviewer, FakeLLM, Reviewer, Writer, add_coverage, analysis, damage_item,
+    DAMAGE, DATE, LATER, ApprovingReviewer, FakeLLM, Reviewer, ScriptedReviewer, Writer, add_coverage, analysis, damage_item,
     damaged, decision_codes as codes, downgrade_job_v1, editorial_act, inconsistent, insert_approval, item, item_row,
-    job, job_record, make_config, make_note, mapped_item, patch_cli_pipeline, pending, queued_row, raise_once,
+    job, job_record, load_tool, make_config, make_note, mapped_item, patch_cli_pipeline, patch_job, pending, queued_row, raise_once,
     approved_result, completion, run_gate as run, saved_audit as audit, seed_legacy, seed_story, tag, update_analysis, verdict, wire_reviewer,
 )
 from onionflash import candidate, cli, editorial, rejection, review, review_gate
@@ -1884,8 +1884,7 @@ def test_tiebreak_interrupted_recovery_and_damaged_tiebreaker(context):
                                                     AnalysisError("timeout", retryable=True)))
     rec = job_record(store, bad_row["id"])
     rec["reviews"][1]["tiebreaker"] = True
-    with store.db:
-        store.db.execute("UPDATE review_jobs SET record_json=? WHERE item_id=?", (json.dumps(rec), bad_row["id"]))
+    patch_job(store, bad_row["id"], record=rec)
     with pytest.raises(AnalysisError) as exc:
         run(cfg, store, bad_row, Writer(), ApprovingReviewer())
     assert exc.value.code == "app.damaged_job"
@@ -1919,18 +1918,7 @@ def test_parallel_verify_speculative_hit_and_tiebreak(context):
 
     def _factory():
         """Create an isolated reviewer waiting on the parallel barrier on the first two calls."""
-        class _ParallelReviewer:
-            """Thread-safe scripted reviewer proving simultaneous initial and verify execution."""
-
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       prior_reviews=(), on_request=None, **kwargs):
-                """Return scripted response after charging request budget and joining parallel barrier."""
-                if on_request:
-                    on_request(1)
-                barrier.wait()
-                return replies[verification]
-
-        return _ParallelReviewer()
+        return ScriptedReviewer(lambda *_a, verification=False, **_kw: (barrier.wait(), replies[verification])[1])
 
     result = review_gate.process_item(cfg, store, row, Writer(), ApprovingReviewer(),
                                       parallel_verify=True, reviewer_factory=_factory)
@@ -1943,25 +1931,16 @@ def test_parallel_verify_speculative_hit_and_tiebreak(context):
     lock = threading.Lock()
     tie_replies = {False: verdict(), True: verdict("skip", criterion="news_value")}
 
-    def _tie_factory():
-        """Create a reviewer running first two calls across a barrier then a sequential tiebreak."""
-        class _TieParallelReviewer:
-            """Scripted reviewer covering parallel speculative hit followed by sequential tiebreaker."""
+    def _tie_step(*_a, verification=False, **_kw):
+        with lock:
+            call_count["n"] += 1
+            n = call_count["n"]
+        if n <= 2:
+            barrier2.wait()
+            return tie_replies[verification]
+        return verdict()
 
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       prior_reviews=(), on_request=None, **kwargs):
-                """Synchronize first two calls via barrier, then serve tiebreak verdict sequentially."""
-                if on_request:
-                    on_request(1)
-                with lock:
-                    call_count["n"] += 1
-                    n = call_count["n"]
-                if n <= 2:
-                    barrier2.wait()
-                    return tie_replies[verification]
-                return verdict()
-
-        return _TieParallelReviewer()
+    _tie_factory = ScriptedReviewer.cls_for(_tie_step)
 
     result2 = review_gate.process_item(cfg, store, row2, Writer(), _tie_factory(),
                                        parallel_verify=True, reviewer_factory=_tie_factory)
@@ -1977,24 +1956,15 @@ def test_parallel_verify_revise_and_skip_discard_paths(context):
     seq_calls = []
     repaired_text = "Updated mitigation details after initial review."
 
-    def _revise_factory():
-        """Return revise on initial review and a fatal hold on pre-repair speculative verify."""
-        class _ReviseReviewer:
-            """Reviewer checking candidate text on sequential verify after stale speculative verify."""
+    def _revise_step(cand, _pkt, *, verification=False, **_kw):
+        if not verification:
+            return {**verdict("revise"), "repair": {"summary": repaired_text}}
+        if cand["summary"] != repaired_text:
+            return verdict("hold", criterion="source_support")
+        seq_calls.append(cand["summary"])
+        return verdict()
 
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       prior_reviews=(), on_request=None, **kwargs):
-                """Discard speculative hold when review proposes a repair, then approve repaired text."""
-                if on_request:
-                    on_request(1)
-                if not verification:
-                    return {**verdict("revise"), "repair": {"summary": repaired_text}}
-                if cand["summary"] != repaired_text:
-                    return verdict("hold", criterion="source_support")
-                seq_calls.append(cand["summary"])
-                return verdict()
-
-        return _ReviseReviewer()
+    _revise_factory = ScriptedReviewer.cls_for(_revise_step)
 
     res_rev = review_gate.process_item(cfg, store, row_revise, Writer(), _revise_factory(),
                                        parallel_verify=True, reviewer_factory=_revise_factory)
@@ -2003,24 +1973,13 @@ def test_parallel_verify_revise_and_skip_discard_paths(context):
 
     row_skip = pending(store, item(id="https://example.org/pv-skip", url="https://example.org/pv-skip"))
 
-    def _skip_factory():
-        """Return skip on initial review and raise FetchError on speculative verify."""
-        class _SkipErrorReviewer:
-            """Reviewer whose speculative verify error must be isolated when initial review skips."""
-
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       prior_reviews=(), on_request=None, **kwargs):
-                """Raise transport failure on verification thread while initial review skips cleanly."""
-                if on_request:
-                    on_request(1)
-                if verification:
-                    raise FetchError("speculative verify error", status=500)
-                return verdict("skip", criterion="news_value")
-
-        return _SkipErrorReviewer()
+    def _skip_step(*_a, verification=False, **_kw):
+        if verification:
+            raise FetchError("speculative verify error", status=500)
+        return verdict("skip", criterion="news_value")
 
     res_skip = review_gate.process_item(cfg, store, row_skip, Writer(), ApprovingReviewer(),
-                                        parallel_verify=True, reviewer_factory=_skip_factory)
+                                        parallel_verify=True, reviewer_factory=ScriptedReviewer.cls_for(_skip_step))
     assert res_skip["status"] == "ignored" and codes(store, row_skip) == ["skipped.review.news_value"]
     assert audit(store, row_skip["id"])["request_budget"]["reserved"] == 2
 
@@ -2030,25 +1989,14 @@ def test_parallel_verify_partial_failures_and_budget_guard(context):
     cfg, store = context
     row1 = pending(store)
 
-    def _verify_fails_factory():
-        """Approve initial review while failing speculative verification with a retryable error."""
-        class _VerifyFailsReviewer:
-            """Reviewer failing only the verification call."""
-
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       prior_reviews=(), on_request=None, **kwargs):
-                """Charge slot and fail only when `verification=True`."""
-                if on_request:
-                    on_request(1)
-                if verification:
-                    raise AnalysisError("verify timeout", retryable=True)
-                return verdict()
-
-        return _VerifyFailsReviewer()
+    def _verify_fails_step(*_a, verification=False, **_kw):
+        if verification:
+            raise AnalysisError("verify timeout", retryable=True)
+        return verdict()
 
     with pytest.raises(AnalysisError):
         review_gate.process_item(cfg, store, row1, Writer(), ApprovingReviewer(),
-                                 parallel_verify=True, reviewer_factory=_verify_fails_factory)
+                                 parallel_verify=True, reviewer_factory=ScriptedReviewer.cls_for(_verify_fails_step))
     assert job(store, row1["id"])["stage"] == "verify"
     assert len(job_record(store, row1["id"])["reviews"]) == 1
     assert job_record(store, row1["id"])["request_budget"]["reserved"] == 2
@@ -2057,25 +2005,14 @@ def test_parallel_verify_partial_failures_and_budget_guard(context):
 
     row2 = pending(store, item(id="https://example.org/pv-revfail", url="https://example.org/pv-revfail"))
 
-    def _review_fails_factory():
-        """Fail initial review while speculative verification would succeed."""
-        class _ReviewFailsReviewer:
-            """Reviewer failing initial review so speculative verification cannot advance stage."""
-
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       prior_reviews=(), on_request=None, **kwargs):
-                """Charge slot and raise retryable AnalysisError when `verification=False`."""
-                if on_request:
-                    on_request(1)
-                if not verification:
-                    raise AnalysisError("review timeout", retryable=True)
-                return verdict()
-
-        return _ReviewFailsReviewer()
+    def _review_fails_step(*_a, verification=False, **_kw):
+        if not verification:
+            raise AnalysisError("review timeout", retryable=True)
+        return verdict()
 
     with pytest.raises(AnalysisError):
         review_gate.process_item(cfg, store, row2, Writer(), ApprovingReviewer(),
-                                 parallel_verify=True, reviewer_factory=_review_fails_factory)
+                                 parallel_verify=True, reviewer_factory=ScriptedReviewer.cls_for(_review_fails_step))
     assert job(store, row2["id"])["stage"] == "review" and job_record(store, row2["id"])["reviews"] == []
     assert job_record(store, row2["id"])["request_budget"]["reserved"] == 2
     assert run(cfg, store, row2, Writer(), ApprovingReviewer())["status"] == "published"
@@ -2151,21 +2088,11 @@ def test_parallel_specialist_gate_approves_records_metadata_and_commits(context)
     lock = threading.Lock()
     barrier = threading.Barrier(4, timeout=5)
 
-    def _factory():
-        class _ConcurrentReviewer:
-            """Reviewer checking concurrency across initial + 3 specialist passes."""
-
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       specialist=None, validation_error=None, on_request=None):
-                """Record concurrent review pass and approve after barrier."""
-                if on_request:
-                    on_request(1)
-                with lock:
-                    seen_calls.append((threading.get_ident(), verification, specialist))
-                barrier.wait()
-                return verdict("approve", update=update)
-
-        return _ConcurrentReviewer()
+    def _concurrent_step(*_a, verification=False, update=False, specialist=None, **_kw):
+        with lock:
+            seen_calls.append((threading.get_ident(), verification, specialist))
+        barrier.wait()
+        return verdict("approve", update=update)
 
     res = review_gate.process_item(
         cfg,
@@ -2174,7 +2101,7 @@ def test_parallel_specialist_gate_approves_records_metadata_and_commits(context)
         Writer(),
         ApprovingReviewer(),
         parallel_verify=True,
-        reviewer_factory=_factory,
+        reviewer_factory=ScriptedReviewer.cls_for(_concurrent_step),
         specialists=3,
     )
     assert res["status"] == "published"
@@ -2198,52 +2125,42 @@ def test_parallel_specialist_verify_repairs_and_uses_specialist_budget(context):
     verify_calls = []
     lock = threading.Lock()
 
-    def _repair_factory():
-        class _RepairSpecialistReviewer:
-            """Reviewer requiring three verify waves before all 3 specialist lenses approve."""
+    def _repair_step(cand, packet, *, coverage=None, verification=False, update=False, specialist=None, **_kw):
+        if not verification:
+            if specialist is None:
+                raw = verdict(
+                    "revise",
+                    criterion="scope_timing",
+                    reason="Clarify timing wording.",
+                    repair={"why_it_matters": "Release timing depends on the upstream review outcome."},
+                )
+                return review.validate_review(raw, packet, update=update, coverage=coverage)
+            return verdict("approve", update=update)
 
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       specialist=None, validation_error=None, on_request=None):
-                """Propose staged specialist repairs across three verify waves."""
-                if on_request:
-                    on_request(1)
-                if not verification:
-                    if specialist is None:
-                        raw = verdict(
-                            "revise",
-                            criterion="scope_timing",
-                            reason="Clarify timing wording.",
-                            repair={"why_it_matters": "Release timing depends on the upstream review outcome."},
-                        )
-                        return review.validate_review(raw, packet, update=update, coverage=coverage)
-                    return verdict("approve", update=update)
-
-                with lock:
-                    verify_calls.append((specialist, cand.get("why_it_matters")))
-                impact = cand.get("why_it_matters")
-                if impact == "Release timing depends on the upstream review outcome.":
-                    if specialist == "attribution_scope_advice":
-                        raw = verdict(
-                            "revise",
-                            criterion="scope_timing",
-                            reason="Refine maintenance timing.",
-                            repair={"why_it_matters": "Downstream tracking waits for maintainer sign-off."},
-                        )
-                        return review.validate_review(raw, packet, update=update, coverage=coverage)
-                    return verdict("approve", update=update)
-                if impact == "Downstream tracking waits for maintainer sign-off.":
-                    if specialist == "grounding_status":
-                        raw = verdict(
-                            "revise",
-                            criterion="source_support",
-                            reason="Clear draft impact line.",
-                            repair={"why_it_matters": ""},
-                        )
-                        return review.validate_review(raw, packet, update=update, coverage=coverage)
-                    return verdict("approve", update=update)
-                return verdict("approve", update=update)
-
-        return _RepairSpecialistReviewer()
+        with lock:
+            verify_calls.append((specialist, cand.get("why_it_matters")))
+        impact = cand.get("why_it_matters")
+        if impact == "Release timing depends on the upstream review outcome.":
+            if specialist == "attribution_scope_advice":
+                raw = verdict(
+                    "revise",
+                    criterion="scope_timing",
+                    reason="Refine maintenance timing.",
+                    repair={"why_it_matters": "Downstream tracking waits for maintainer sign-off."},
+                )
+                return review.validate_review(raw, packet, update=update, coverage=coverage)
+            return verdict("approve", update=update)
+        if impact == "Downstream tracking waits for maintainer sign-off.":
+            if specialist == "grounding_status":
+                raw = verdict(
+                    "revise",
+                    criterion="source_support",
+                    reason="Clear draft impact line.",
+                    repair={"why_it_matters": ""},
+                )
+                return review.validate_review(raw, packet, update=update, coverage=coverage)
+            return verdict("approve", update=update)
+        return verdict("approve", update=update)
 
     res = review_gate.process_item(
         cfg,
@@ -2252,7 +2169,7 @@ def test_parallel_specialist_verify_repairs_and_uses_specialist_budget(context):
         Writer(),
         ApprovingReviewer(),
         parallel_verify=True,
-        reviewer_factory=_repair_factory,
+        reviewer_factory=ScriptedReviewer.cls_for(_repair_step),
         specialists=3,
     )
     assert res["status"] == "published"
@@ -2279,38 +2196,27 @@ def test_parallel_specialist_resume_and_reask_paths(context):
 
     reasked_specialists = []
 
-    def _resume_factory():
-        class _ResumeReviewer:
-            """Triggers CompletionDeferred inside verify wave 1, then InconsistentReview on wave 2."""
-
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       specialist=None, validation_error=None, on_request=None):
-                """Simulate deferred verify wave followed by validation reask."""
-                if on_request:
-                    on_request(1)
-                if not verification:
-                    if specialist is None:
-                        raw = verdict(
-                            "revise",
-                            criterion="scope_timing",
-                            reason="Clear why_it_matters.",
-                            repair={"why_it_matters": ""},
-                        )
-                        return review.validate_review(raw, packet, update=update, coverage=coverage)
-                    return verdict("approve", update=update)
-                if phase["step"] == 1:
-                    if specialist == "novelty_news":
-                        raise CompletionDeferred("transient verify pause")
-                    return verdict("approve", update=update)
-                if phase["step"] == 2 and specialist == "grounding_status":
-                    if validation_error is None:
-                        raise review.InconsistentReview()
-                    if on_request and hasattr(on_request, "response_received"):
-                        on_request.response_received()
-                    reasked_specialists.append((specialist, validation_error))
-                return verdict("approve", update=update)
-
-        return _ResumeReviewer()
+    def _resume_step(cand, packet, *, coverage=None, verification=False, update=False,
+                     specialist=None, validation_error=None, **_kw):
+        if not verification:
+            if specialist is None:
+                raw = verdict(
+                    "revise",
+                    criterion="scope_timing",
+                    reason="Clear why_it_matters.",
+                    repair={"why_it_matters": ""},
+                )
+                return review.validate_review(raw, packet, update=update, coverage=coverage)
+            return verdict("approve", update=update)
+        if phase["step"] == 1:
+            if specialist == "novelty_news":
+                raise CompletionDeferred("transient verify pause")
+            return verdict("approve", update=update)
+        if phase["step"] == 2 and specialist == "grounding_status":
+            if validation_error is None:
+                raise review.InconsistentReview()
+            reasked_specialists.append((specialist, validation_error))
+        return verdict("approve", update=update)
 
     reask_checker = ApprovingReviewer()
     first = review_gate.process_item(
@@ -2320,7 +2226,7 @@ def test_parallel_specialist_resume_and_reask_paths(context):
         Writer(),
         reask_checker,
         parallel_verify=True,
-        reviewer_factory=_resume_factory,
+        reviewer_factory=ScriptedReviewer.cls_for(_resume_step),
         specialists=3,
     )
     assert first["status"] == "deferred"
@@ -2338,7 +2244,7 @@ def test_parallel_specialist_resume_and_reask_paths(context):
         Writer(),
         reask_checker,
         parallel_verify=True,
-        reviewer_factory=_resume_factory,
+        reviewer_factory=ScriptedReviewer.cls_for(_resume_step),
         specialists=3,
     )
     assert second["status"] == "published"
@@ -2425,58 +2331,35 @@ def test_evaluate_review_specialists_3_cli_and_draft_mode(tmp_path, monkeypatch)
     }
     cases_path.write_text(json.dumps(corpus), encoding="utf-8")
 
-    class _StubAnalyzer(_ClientBase):
-        """Minimal Analyzer stub producing draft candidates from writer items."""
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def analyze(self, writer_src):
-            """Return a deterministic candidate for evaluate_review tests."""
-            is_release = "0.4.8.12" in writer_src["title"]
-            return {
-                "title": "Tor 0.4.8.12 fixes crash bug" if is_release else "Relay crash fixed",
-                "summary": (
-                    "Tor Project released Tor 0.4.8.12 to fix a crash bug."
-                    if is_release else "Tor Project fixed the relay crash."
-                ),
-                "why_it_matters": "",
-                "category": "release" if is_release else "security",
-                "priority": "normal",
-                "confidence": "confirmed" if is_release else "reported",
-                "state": "released" if is_release else "developing",
-                "products": ["tor"],
-                "tags": [],
-            }
+    _stub_writer_cls = Writer.cls_for(lambda writer_src: (
+        lambda is_release: {
+            "title": "Tor 0.4.8.12 fixes crash bug" if is_release else "Relay crash fixed",
+            "summary": (
+                "Tor Project released Tor 0.4.8.12 to fix a crash bug."
+                if is_release else "Tor Project fixed the relay crash."
+            ),
+            "why_it_matters": "",
+            "category": "release" if is_release else "security",
+            "priority": "normal",
+            "confidence": "confirmed" if is_release else "reported",
+            "state": "released" if is_release else "developing",
+            "products": ["tor"],
+            "tags": [],
+        }
+    )("0.4.8.12" in writer_src["title"]))
 
     seen_specialists = []
     spec_lock = threading.Lock()
 
-    class _StubEvalReviewer(_ClientBase):
-        """Reviewer checking specialist kwarg propagation under evaluate_review."""
+    def _eval_spec_step(_cand, packet, *, update=False, specialist=None, **_kw):
+        with spec_lock:
+            seen_specialists.append(specialist)
+        if "49999" in packet["sources"][0]["url"] and specialist == "grounding_status":
+            return verdict("hold", criterion="status", reason="Issue is still open; fix not shipped.")
+        return verdict("approve", update=update)
 
-        last_decoded = None
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                   specialist=None, validation_error=None, on_request=None):
-            """Record specialist lens and hold on open-issue case."""
-            if on_request:
-                on_request(1)
-            with spec_lock:
-                seen_specialists.append(specialist)
-            if "49999" in packet["sources"][0]["url"] and specialist == "grounding_status":
-                return verdict(
-                    "hold",
-                    criterion="status",
-                    reason="Issue is still open; fix not shipped.",
-                )
-            return verdict("approve", update=update)
-
-    monkeypatch.setattr(eval_mod, "Analyzer", _StubAnalyzer)
-    monkeypatch.setattr(eval_mod, "EvaluationReviewer", _StubEvalReviewer)
+    monkeypatch.setattr(eval_mod, "Analyzer", _stub_writer_cls)
+    monkeypatch.setattr(eval_mod, "EvaluationReviewer", ScriptedReviewer.cls_for(_eval_spec_step))
     monkeypatch.setattr(eval_mod, "load_config", lambda *args, **kwargs: make_config(tmp_path))
 
     rc = eval_mod.main([
@@ -2524,53 +2407,27 @@ def test_specialist_gate_validation_preserve_hold_no_downgrade_and_factory_guard
     # 2) Specialist reask keeps another lens's hold instead of dropping it.
     row_hold = pending(store, item(id="https://example.org/spec3-hold", url="https://example.org/spec3-hold"))
 
-    def _hold_factory():
-        class _HoldReaskReviewer:
-            """Throws InconsistentReview on grounding_status and holds on attribution_scope_advice."""
-
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       specialist=None, validation_error=None, on_request=None):
-                """Raise InconsistentReview on one lens while another lens holds."""
-                if on_request:
-                    on_request(1)
-                if not verification:
-                    return verdict("approve", update=update)
-                if specialist == "grounding_status":
-                    if validation_error is None:
-                        raise review.InconsistentReview()
-                    if on_request and hasattr(on_request, "response_received"):
-                        on_request.response_received()
-                    return verdict("approve", update=update)
-                if specialist == "attribution_scope_advice":
-                    return verdict("hold", criterion="actor_and_action", reason="Unsupported actor.", update=update)
-                return verdict("approve", update=update)
-
-        return _HoldReaskReviewer()
+    def _hold_step(_cand, _packet, *, verification=False, update=False, specialist=None, validation_error=None, **_kw):
+        if not verification:
+            return verdict("approve", update=update)
+        if specialist == "grounding_status":
+            if validation_error is None:
+                raise review.InconsistentReview()
+            return verdict("approve", update=update)
+        if specialist == "attribution_scope_advice":
+            return verdict("hold", criterion="actor_and_action", reason="Unsupported actor.", update=update)
+        return verdict("approve", update=update)
 
     res_hold = review_gate.process_item(
         cfg, store, row_hold, Writer(), ApprovingReviewer(),
-        parallel_verify=True, reviewer_factory=_hold_factory, specialists=3,
+        parallel_verify=True, reviewer_factory=ScriptedReviewer.cls_for(_hold_step), specialists=3,
     )
     assert res_hold["status"] == "held"
     assert store.stories() == []
 
     # 3) Duplicate specialist request numbers fail validate_review_state.
     row_ok = pending(store, item(id="https://example.org/spec3-dup-req", url="https://example.org/spec3-dup-req"))
-
-    def _ok_factory():
-        class _OkSpec:
-            """Specialist reviewer approving all lenses."""
-
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       specialist=None, validation_error=None, on_request=None):
-                """Approve one lens call and acknowledge validation reask responses."""
-                if on_request:
-                    on_request(1)
-                    if validation_error is not None and hasattr(on_request, "response_received"):
-                        on_request.response_received()
-                return verdict("approve", update=update)
-
-        return _OkSpec()
+    _ok_factory = ScriptedReviewer.cls_for(lambda *_a, update=False, **_kw: verdict("approve", update=update))
 
     assert review_gate.process_item(
         cfg, store, row_ok, Writer(), ApprovingReviewer(),
@@ -2715,25 +2572,15 @@ def test_specialist_gate_validation_preserve_hold_no_downgrade_and_factory_guard
     )["status"] == "deferred"
 
     # 7) 2-1 specialist skip(news_value) triggers a tiebreak vote rather than holding directly as disagreed_news.
-    def _split_2_1_factory():
-        class _SplitSpec:
-            """Return approve on review and 2-1 skip on news_value across specialists."""
-
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       specialist=None, validation_error=None, on_request=None):
-                """Serve approve on review/first lens and skip(news_value) on 2 lenses."""
-                if on_request:
-                    on_request(1)
-                if specialist in {"attribution_scope_advice", "novelty_news"}:
-                    return verdict("skip", criterion="news_value", reason="Not newsworthy enough.")
-                return verdict("approve", update=update)
-
-        return _SplitSpec()
+    def _split_2_1_step(*_a, update=False, specialist=None, **_kw):
+        if specialist in {"attribution_scope_advice", "novelty_news"}:
+            return verdict("skip", criterion="news_value", reason="Not newsworthy enough.")
+        return verdict("approve", update=update)
 
     row_2_1 = pending(store, item(id="https://example.org/spec3-2-1-skip", url="https://example.org/spec3-2-1-skip"))
     res_2_1 = review_gate.process_item(
         cfg, store, row_2_1, Writer(), ApprovingReviewer(),
-        parallel_verify=True, reviewer_factory=_split_2_1_factory, specialists=3,
+        parallel_verify=True, reviewer_factory=ScriptedReviewer.cls_for(_split_2_1_step), specialists=3,
     )
     assert res_2_1["status"] == "published" and res_2_1["review_calls"] == 5
     rec_2_1 = audit(store, row_2_1["id"])
@@ -2965,18 +2812,11 @@ def test_specialist_upgrade_tiebreak_general_reask_atomic_wave_and_eval_diag(con
                 on_request.transport_failed()
             raise AnalysisError("Transient general reask timeout", retryable=True)
 
-    class _MixedUpgradeReviewer:
-        """Accept both general correction calls and specialist verification calls."""
-
-        def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                   specialist=None, issue=None, validation_error=None, on_request=None):
-            """Record correction vs specialist calls and approve."""
-            gen_reask_calls.append((specialist, validation_error))
-            if on_request:
-                on_request(1)
-            if on_request and validation_error is not None and hasattr(on_request, "response_received"):
-                on_request.response_received()
-            return verdict("approve", update=update)
+    _mixed_upgrade_cls = ScriptedReviewer.cls_for(
+        lambda *_a, update=False, specialist=None, validation_error=None, **_kw: (
+            gen_reask_calls.append((specialist, validation_error)) or verdict("approve", update=update)
+        )
+    )
 
     row_gr = pending(store, item(id="https://example.org/gen-reask-upgrade", url="https://example.org/gen-reask-upgrade"))
     with pytest.raises(AnalysisError):
@@ -2987,8 +2827,8 @@ def test_specialist_upgrade_tiebreak_general_reask_atomic_wave_and_eval_diag(con
     assert gr_rec["request_budget"]["validation_reask"]["transport_failed"] is True
 
     gr_res = review_gate.process_item(
-        cfg, store, queued_row(store, row_gr["id"]), Writer(), _MixedUpgradeReviewer(),
-        parallel_verify=True, reviewer_factory=lambda: _MixedUpgradeReviewer(), specialists=3,
+        cfg, store, queued_row(store, row_gr["id"]), Writer(), _mixed_upgrade_cls(),
+        parallel_verify=True, reviewer_factory=_mixed_upgrade_cls, specialists=3,
     )
     assert gr_res["status"] == "published" and gr_res["review_calls"] == 4
     assert (None, review.INCONSISTENT_VERDICT) in gen_reask_calls
@@ -3136,26 +2976,12 @@ def test_specialist_upgrade_tiebreak_general_reask_atomic_wave_and_eval_diag(con
         )
 
     # 7) evaluate_review catches CompletionDeferred cleanly, marks incomplete=True, and writes its summary line.
-    class _DeferEvalReviewer(_ClientBase):
-        """Approve first case and raise CompletionDeferred on second case."""
+    def _defer_eval_step(_cand, packet, *, update=False, **_kw):
+        if "51002" in packet["sources"][0]["url"]:
+            raise CompletionDeferred("deadline reached")
+        return verdict("approve", update=update)
 
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def complete(self, *args, **kwargs):
-            """Unused stub complete."""
-            return {}
-
-        def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                   specialist=None, issue=None, validation_error=None, on_request=None):
-            """Approve 51001 and raise CompletionDeferred on 51002."""
-            if "51002" in packet["sources"][0]["url"]:
-                raise CompletionDeferred("deadline reached")
-            if on_request:
-                on_request(1)
-            return verdict("approve", update=update)
-
-    monkeypatch.setattr(eval_mod, "EvaluationReviewer", _DeferEvalReviewer)
+    monkeypatch.setattr(eval_mod, "EvaluationReviewer", ScriptedReviewer.cls_for(_defer_eval_step))
     out_defer = tmp_path / "defer_out.jsonl"
     assert eval_mod.main(["--config", str(cfg_path), "--cases", str(cases_path), "--output", str(out_defer)]) == 1
     defer_lines = [json.loads(line) for line in out_defer.read_text(encoding="utf-8").splitlines()]
@@ -3167,49 +2993,34 @@ def test_specialist_upgrade_tiebreak_general_reask_atomic_wave_and_eval_diag(con
 
 def test_specialist_3_tiebreak_paths_resume_cache_and_evaluation(context, tmp_path, monkeypatch):
     """Run news_value tiebreak cleanly under specialists=3 across approve, skip, hold, revise, resume, cache, and eval."""
-    import importlib.util
-    import sys
-    from pathlib import Path
-    from onionflash.llm import CompletionClient as _ClientBase
-
     cfg, store = context
 
     def _split_factory(mode="skip"):
-        def _build():
-            class _SplitSpec:
-                """Split specialist news_value verdicts while passing factual checks."""
+        def _split_step(_cand, _packet, *, update=False, specialist=None, **_kw):
+            if mode == "skip" and specialist in {"attribution_scope_advice", "novelty_news"}:
+                return verdict("skip", criterion="news_value", reason="Routine internal chore.", update=update)
+            if mode == "insuff_1_2":
+                if specialist == "attribution_scope_advice":
+                    return verdict("skip", criterion="news_value", reason="Internal plumbing.", update=update)
+                if specialist == "novelty_news":
+                    return verdict(
+                        "hold",
+                        criterion="news_value",
+                        criteria={"news_value": {"outcome": "insufficient", "reason": "Borderline significance."}},
+                        update=update,
+                    )
+            if mode == "low_passers" and specialist == "attribution_scope_advice":
+                return verdict("skip", criterion="news_value", reason="Minor change.", update=update)
+            if mode == "low_passers" and specialist == "novelty_news":
+                return verdict(
+                    "hold",
+                    criterion="new_information",
+                    criteria={"new_information": {"outcome": "insufficient", "reason": "Unclear overlap."}},
+                    update=update,
+                )
+            return verdict("approve", update=update)
 
-                def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                           specialist=None, validation_error=None, on_request=None):
-                    """Return specialist verification verdicts configured by `mode`."""
-                    if on_request:
-                        on_request(1)
-                    if mode == "skip" and specialist in {"attribution_scope_advice", "novelty_news"}:
-                        return verdict("skip", criterion="news_value", reason="Routine internal chore.", update=update)
-                    if mode == "insuff_1_2":
-                        if specialist == "attribution_scope_advice":
-                            return verdict("skip", criterion="news_value", reason="Internal plumbing.", update=update)
-                        if specialist == "novelty_news":
-                            return verdict(
-                                "hold",
-                                criterion="news_value",
-                                criteria={"news_value": {"outcome": "insufficient", "reason": "Borderline significance."}},
-                                update=update,
-                            )
-                    if mode == "low_passers" and specialist == "attribution_scope_advice":
-                        return verdict("skip", criterion="news_value", reason="Minor change.", update=update)
-                    if mode == "low_passers" and specialist == "novelty_news":
-                        return verdict(
-                            "hold",
-                            criterion="new_information",
-                            criteria={"new_information": {"outcome": "insufficient", "reason": "Unclear overlap."}},
-                            update=update,
-                        )
-                    return verdict("approve", update=update)
-
-            return _SplitSpec()
-
-        return _build
+        return ScriptedReviewer.cls_for(_split_step)
 
     class _TiebreakSpyReviewer:
         """Record `tiebreaker` kwarg and return the requested tiebreaker decision (and optional crash/follow-up)."""
@@ -3391,11 +3202,7 @@ def test_specialist_3_tiebreak_paths_resume_cache_and_evaluation(context, tmp_pa
     assert audit(store, row_tb_skip_cache["id"])["reviews"][-1]["result"]["same_story"] == recent_story_id
 
     # 8) tools/evaluate_review.py handles specialists=3 news_value split + tiebreaker cleanly.
-    tools_path = Path(__file__).resolve().parents[1] / "tools" / "evaluate_review.py"
-    spec = importlib.util.spec_from_file_location("evaluate_review", tools_path)
-    eval_mod = importlib.util.module_from_spec(spec)
-    sys.modules["evaluate_review"] = eval_mod
-    spec.loader.exec_module(eval_mod)
+    eval_mod = load_tool("evaluate_review")
 
     eval_cfg = tmp_path / "eval_cfg.toml"
     eval_cfg.write_text("", encoding="utf-8")
@@ -3426,37 +3233,15 @@ def test_specialist_3_tiebreak_paths_resume_cache_and_evaluation(context, tmp_pa
 
     eval_calls: list[tuple[bool, bool, str | None]] = []
 
-    class _EvalTieReviewer(_ClientBase):
-        """Split specialists on news_value then skip on tiebreaker=True inside evaluate_review."""
-
-        last_decoded = None
-        client = None
-
-        def __init__(self, *args, **kwargs):
-            """Accept standard evaluation reviewer initialization args."""
-            pass
-
-        def close(self):
-            """No-op close."""
-            pass
-
-        def complete(self, *args, **kwargs):
-            """Unused stub complete."""
-            return {}
-
-        def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
-                   specialist=None, tiebreaker=False, validation_error=None, on_request=None):
-            """Return approve initially, 2-1 skip under specialists, and skip on tiebreaker."""
-            if on_request:
-                on_request(1)
-            eval_calls.append((verification, tiebreaker, specialist))
-            if not verification:
-                return verdict("approve", update=update)
-            if tiebreaker or specialist in {"attribution_scope_advice", "novelty_news"}:
-                return verdict("skip", criterion="news_value", reason="Internal crate plumbing.", update=update)
+    def _eval_tie_step(_cand, _packet, *, verification=False, update=False, specialist=None, tiebreaker=False, **_kw):
+        eval_calls.append((verification, tiebreaker, specialist))
+        if not verification:
             return verdict("approve", update=update)
+        if tiebreaker or specialist in {"attribution_scope_advice", "novelty_news"}:
+            return verdict("skip", criterion="news_value", reason="Internal crate plumbing.", update=update)
+        return verdict("approve", update=update)
 
-    monkeypatch.setattr(eval_mod, "EvaluationReviewer", _EvalTieReviewer)
+    monkeypatch.setattr(eval_mod, "EvaluationReviewer", ScriptedReviewer.cls_for(_eval_tie_step))
     monkeypatch.setattr(eval_mod, "load_config", lambda *_a, **_kw: cfg)
     eval_out = tmp_path / "eval_out.jsonl"
     assert eval_mod.main([
@@ -4108,40 +3893,29 @@ def test_disagreed_news_fixes_for_specialist_tie_and_repaired_new_information(co
     ) is True
 
     # Bug A integration: review=skip(news_value) vs specialists=approve triggers tiebreak and publishes cleanly.
-    def _skip_rev_approve_spec_factory():
-        class _SplitRevSpec:
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       specialist=None, validation_error=None, on_request=None):
-                if on_request:
-                    on_request(1)
-                if not verification:
-                    return verdict("skip", criterion="news_value", update=update)
-                return verdict("approve", update=update)
-        return _SplitRevSpec()
-
-    class _ApproveTiebreakReviewer:
-        def __init__(self):
-            self.calls = []
-
-        def review(self, cand, packet, *, coverage=None, verification=False, issue=None,
-                   update=False, specialist=None, tiebreaker=False, validation_error=None, on_request=None):
-            if on_request:
-                on_request(1)
-            self.calls.append((verification, tiebreaker, specialist))
-            return verdict("approve", update=update)
+    _skip_rev_approve_spec_factory = ScriptedReviewer.cls_for(
+        lambda *_a, verification=False, update=False, **_kw: verdict(
+            "approve" if verification else "skip", criterion="news_value", update=update
+        )
+    )
+    tb_calls = []
+    tb_rev = ScriptedReviewer(
+        lambda *_a, verification=False, update=False, specialist=None, tiebreaker=False, **_kw: (
+            tb_calls.append((verification, tiebreaker, specialist)) or verdict("approve", update=update)
+        )
+    )
 
     row_a = pending(store, item(
         id="https://example.org/spec-tie-skip-first",
         url="https://example.org/spec-tie-skip-first",
         authority="official",
     ))
-    tb_rev = _ApproveTiebreakReviewer()
     res_a = review_gate.process_item(
         cfg, store, row_a, Writer(), tb_rev,
         parallel_verify=True, reviewer_factory=_skip_rev_approve_spec_factory, specialists=3,
     )
     assert res_a["status"] == "published" and res_a["review_calls"] == 5
-    assert tb_rev.calls == [(True, True, None)]
+    assert tb_calls == [(True, True, None)]
     assert audit(store, row_a["id"])["reviews"][2]["tiebreaker"] is True
 
     # Bug B: reviews[0] revises new_information (with news_value=pass), verification approves repaired candidate -> publishes!
@@ -4159,21 +3933,15 @@ def test_disagreed_news_fixes_for_specialist_tie_and_repaired_new_information(co
     # Bug B under specialists=3: review revises new_information -> specialist wave verifies repaired text -> publishes!
     row_b_spec = pending(store, item(id="https://example.org/repaired-new-info-spec", url="https://example.org/repaired-new-info-spec"))
 
-    def _revise_ni_spec_factory():
-        class _ReviseNISpec:
-            def review(self, cand, packet, *, coverage=None, verification=False, update=False,
-                       specialist=None, validation_error=None, on_request=None):
-                if on_request:
-                    on_request(1)
-                if not verification:
-                    rep = verdict("revise", criterion="new_information", repair={"summary": "Specialist-verified novelty."})
-                    return {**rep, "repair": {k: v for k, v in rep["repair"].items() if v is not None}}
-                return verdict("approve", update=update)
-        return _ReviseNISpec()
+    def _revise_ni_step(*_a, verification=False, update=False, **_kw):
+        if not verification:
+            rep = verdict("revise", criterion="new_information", repair={"summary": "Specialist-verified novelty."})
+            return {**rep, "repair": {k: v for k, v in rep["repair"].items() if v is not None}}
+        return verdict("approve", update=update)
 
     res_b_spec = review_gate.process_item(
-        cfg, store, row_b_spec, Writer(), _ApproveTiebreakReviewer(),
-        parallel_verify=True, reviewer_factory=_revise_ni_spec_factory, specialists=3,
+        cfg, store, row_b_spec, Writer(), ScriptedReviewer(lambda *_a, update=False, **_kw: verdict("approve", update=update)),
+        parallel_verify=True, reviewer_factory=ScriptedReviewer.cls_for(_revise_ni_step), specialists=3,
     )
     assert res_b_spec["status"] == "published" and res_b_spec["review_calls"] == 7
 

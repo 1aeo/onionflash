@@ -36,9 +36,13 @@ DEFAULT_LIMIT = 100
 DEFAULT_MAX_PER_BUCKET = 25
 
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)\b(authorization\s*:\s*bearer\s+)[^\s\"']+"),
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|glpat-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,})\b"),
-    re.compile(r"(?i)\b([A-Z0-9_]*?(?:API_KEY|SECRET|TOKEN|PASSWORD)=)([^\s\"']+)"),
+    (re.compile(r"(?i)\b(authorization\s*:\s*bearer\s+)[^\s\"']+"), "[redacted]"),
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|glpat-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,})\b"), "[redacted]"),
+    (re.compile(r"(?i)\b([A-Z0-9_]*?(?:API_KEY|SECRET|TOKEN|PASSWORD)=)([^\s\"']+)"), r"\1[redacted]"),
+)
+_ITEM_COLS = (
+    "id,url,source_id,CAST(payload AS BLOB) AS payload_blob,content_hash,cluster_key,"
+    "first_seen,last_seen,status,attempts,rejections,next_attempt_at,last_error,priority_score,story_id"
 )
 _ALLOWED_ITEM_PAYLOAD_KEYS = (
     "id", "source_id", "url", "title", "content", "source_content", "kind", "product",
@@ -60,11 +64,8 @@ def sanitize_text(value: object) -> str:
     cleaned = _SURROGATE_RE.sub("\ufffd", value)
     if any(ord(c) < 32 and c not in "\n\t" for c in cleaned):
         cleaned = plain_text(cleaned, max(len(cleaned), 1), html=False)
-    for pat in _SECRET_PATTERNS:
-        if pat.groups >= 2:
-            cleaned = pat.sub(r"\1[redacted]", cleaned)
-        else:
-            cleaned = pat.sub("[redacted]", cleaned)
+    for pat, repl in _SECRET_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
     return cleaned
 
 
@@ -85,10 +86,14 @@ def _safe_sanitized_url(value: object) -> str:
     return safe_canonical_url(sanitize_text(value))
 
 
+def _norm_url(value: str) -> str:
+    return safe_canonical_url(value) or value
+
+
 def _sanitize_item_payload(payload: dict) -> dict:
     clean = {k: _sanitize_obj(payload[k]) for k in _ALLOWED_ITEM_PAYLOAD_KEYS if k in payload}
     if "url" in clean and isinstance(clean["url"], str):
-        clean["url"] = _safe_sanitized_url(clean["url"]) or clean["url"]
+        clean["url"] = _norm_url(clean["url"])
     return clean
 
 
@@ -100,10 +105,9 @@ def _sanitize_item_row(
     status_override: str | None = None,
 ) -> dict:
     clean_payload = _sanitize_item_payload(payload_obj)
-    clean_url = sanitize_text(row["url"])
     return {
         "id": row["id"],
-        "url": safe_canonical_url(clean_url) or clean_url,
+        "url": _norm_url(sanitize_text(row["url"])),
         "source_id": row["source_id"],
         "payload": json.dumps(clean_payload, ensure_ascii=False, allow_nan=False),
         "content_hash": row["content_hash"],
@@ -141,6 +145,44 @@ def _safe_blob_json(blob) -> dict | None:
     return saved_object(blob, allow_surrogates=True)
 
 
+def _note_meta(entry: dict, fallback_date: object, fallback_url: str) -> dict:
+    return {
+        "author": sanitize_text(entry.get("author") or "unknown"),
+        "created_at": str(entry.get("created_at") or fallback_date or _FALLBACK_DATE),
+        "url": _safe_sanitized_url(entry.get("url")) or fallback_url,
+    }
+
+
+def _chunk_text(text: str, size: int) -> list[str]:
+    return [chunk for start in range(0, len(text), size) if (chunk := text[start : start + size]).strip()]
+
+
+def _eval_source_unit(
+    src: dict, passages: list[dict], *, url: str, title: str,
+    opt_keys: tuple[str, ...], str_only: bool = False,
+) -> dict:
+    unit = {
+        "url": url,
+        "title": title,
+        "kind": src.get("kind") or "gitlab_issue",
+        "authority": src.get("authority") or "development",
+        "product": src.get("product") or "tor",
+        "published_at": src.get("published_at") or _FALLBACK_DATE,
+        "updated_at": src.get("updated_at") or src.get("published_at") or _FALLBACK_DATE,
+        "upstream_state": src.get("upstream_state") or "",
+        "labels": source_packet.normalize_labels(src.get("labels")),
+        "passages": passages or [{"text": title}],
+    }
+    for opt in opt_keys:
+        val = src.get(opt)
+        if str_only:
+            if isinstance(val, str) and val:
+                unit[opt] = sanitize_text(val)
+        elif val is not None:
+            unit[opt] = _sanitize_obj(val)
+    return unit
+
+
 def _packet_from_item(item_obj: dict) -> dict | None:
     url = _safe_sanitized_url(item_obj.get("url"))
     title = sanitize_text(item_obj.get("title") or "")
@@ -150,40 +192,14 @@ def _packet_from_item(item_obj: dict) -> dict | None:
     if not body and isinstance(item_obj.get("content"), str):
         body = item_obj["content"]
     size = source_packet.LIMITS["passage_chars"]
-    passages: list[dict] = []
-    for note in notes:
-        note_body = sanitize_text(note.get("body") or "")
-        for start in range(0, len(note_body), size):
-            chunk = note_body[start : start + size]
-            if chunk.strip():
-                passages.append({
-                    "author": sanitize_text(note.get("author") or "unknown"),
-                    "created_at": str(note.get("created_at") or item_obj.get("updated_at") or _FALLBACK_DATE),
-                    "url": _safe_sanitized_url(note.get("url")) or url,
-                    "text": chunk,
-                })
-    body_text = sanitize_text(body or title)
-    for start in range(0, min(len(body_text), source_packet.LIMITS["max_source_chars"]), size):
-        chunk = body_text[start : start + size]
-        if chunk.strip():
-            passages.append({"text": chunk})
-    if not passages:
-        passages.append({"text": title})
-    unit = {
-        "url": url,
-        "title": title,
-        "kind": item_obj.get("kind") or "gitlab_issue",
-        "authority": item_obj.get("authority") or "development",
-        "product": item_obj.get("product") or "tor",
-        "published_at": item_obj.get("published_at") or _FALLBACK_DATE,
-        "updated_at": item_obj.get("updated_at") or item_obj.get("published_at") or _FALLBACK_DATE,
-        "upstream_state": item_obj.get("upstream_state") or "",
-        "labels": source_packet.normalize_labels(item_obj.get("labels")),
-        "passages": passages,
-    }
-    for opt in ("author", "sender_domain", "closed_at"):
-        if isinstance(item_obj.get(opt), str) and item_obj[opt]:
-            unit[opt] = sanitize_text(item_obj[opt])
+    passages: list[dict] = [
+        {**_note_meta(note, item_obj.get("updated_at"), url), "text": chunk}
+        for note in notes
+        for chunk in _chunk_text(sanitize_text(note.get("body") or ""), size)
+    ]
+    body_text = sanitize_text(body or title)[: source_packet.LIMITS["max_source_chars"]]
+    passages.extend({"text": chunk} for chunk in _chunk_text(body_text, size))
+    unit = _eval_source_unit(item_obj, passages, url=url, title=title, opt_keys=("author", "sender_domain", "closed_at"), str_only=True)
     return {"sources": [unit], "missing_sources": [], "truncated": False}
 
 
@@ -214,28 +230,12 @@ def _packet_to_eval_format(packet: dict) -> dict | None:
             elif isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"].strip():
                 entry = {"text": sanitize_text(p["text"])}
                 if "author" in p:
-                    entry["author"] = sanitize_text(p.get("author") or "unknown")
-                    entry["created_at"] = str(p.get("created_at") or src.get("updated_at") or _FALLBACK_DATE)
-                    entry["url"] = _safe_sanitized_url(p.get("url")) or url
+                    entry.update(_note_meta(p, src.get("updated_at"), url))
                 passages.append(entry)
-        if not passages:
-            passages.append({"text": title})
-        unit = {
-            "url": url,
-            "title": title,
-            "kind": src.get("kind") or "gitlab_issue",
-            "authority": src.get("authority") or "development",
-            "product": src.get("product") or "tor",
-            "published_at": src.get("published_at") or _FALLBACK_DATE,
-            "updated_at": src.get("updated_at") or src.get("published_at") or _FALLBACK_DATE,
-            "upstream_state": src.get("upstream_state") or "",
-            "labels": source_packet.normalize_labels(src.get("labels")),
-            "passages": passages,
-        }
-        for opt in ("author", "sender_domain", "closed_at", "mandatory_news_rule", "unquoted_content", "thread_context"):
-            if opt in src and src[opt] is not None:
-                unit[opt] = _sanitize_obj(src[opt])
-        eval_sources.append(unit)
+        eval_sources.append(_eval_source_unit(
+            src, passages, url=url, title=title,
+            opt_keys=("author", "sender_domain", "closed_at", "mandatory_news_rule", "unquoted_content", "thread_context"),
+        ))
     if not eval_sources:
         return None
     return {
@@ -243,6 +243,11 @@ def _packet_to_eval_format(packet: dict) -> dict | None:
         "missing_sources": list(packet.get("missing_sources") or ()),
         "truncated": bool(packet.get("truncated", False)),
     }
+
+
+def _valid_story_id(raw: object) -> str:
+    text = str(raw)
+    return text if STORY_ID_RE.fullmatch(text) else digest(text)[:24]
 
 
 def _fallback_candidate_from_item(item_obj: dict, story_id: str) -> dict:
@@ -253,7 +258,7 @@ def _fallback_candidate_from_item(item_obj: dict, story_id: str) -> dict:
     pub = item_obj.get("published_at") or _FALLBACK_DATE
     upd = max(pub, item_obj.get("updated_at") or pub)
     return {
-        "id": story_id if STORY_ID_RE.fullmatch(story_id) else digest(story_id)[:24],
+        "id": _valid_story_id(story_id),
         "title": title,
         "summary": summary,
         "why_it_matters": "",
@@ -333,50 +338,42 @@ def _sanitize_story_ref(raw_story: object) -> dict | None:
 def _sanitize_coverage(raw_cov: object) -> dict | None:
     if not isinstance(raw_cov, dict):
         return None
-    out: dict = {}
     if raw_cov.get("prior_story") is not None:
         if (prior := _sanitize_story_ref(raw_cov["prior_story"])) is None:
             return None
-        out["prior_story"] = prior
     else:
-        out["prior_story"] = None
-    recent_clean: list[dict] = []
-    for entry in (raw_cov.get("recent") or ()):
-        if (clean_entry := _sanitize_story_ref(entry)) is not None:
-            recent_clean.append(clean_entry)
-    out["recent"] = recent_clean
-    out["truncated"] = bool(raw_cov.get("truncated", False))
-    return out
+        prior = None
+    return {
+        "prior_story": prior,
+        "recent": [c for entry in (raw_cov.get("recent") or ()) if (c := _sanitize_story_ref(entry)) is not None],
+        "truncated": bool(raw_cov.get("truncated", False)),
+    }
 
 
 def _normalize_case_candidate(raw_cand: dict | None, packet: dict, fallback_id: str, item_obj: dict | None = None) -> dict | None:
     sources = [{"url": s["url"], "title": s["title"]} for s in packet["sources"]]
     base = copy.deepcopy(raw_cand) if isinstance(raw_cand, dict) else _fallback_candidate_from_item(item_obj or {}, fallback_id)
-    base["id"] = str(base.get("id") or fallback_id)
-    if not STORY_ID_RE.fullmatch(base["id"]):
-        base["id"] = digest(base["id"])[:24]
-    if base.get("category") not in CATEGORIES:
-        base["category"] = "network"
-    if base.get("priority") not in PRIORITIES:
-        base["priority"] = "normal"
-    if base.get("confidence") not in CONFIDENCES:
-        base["confidence"] = "reported"
-    if base.get("state") not in PUBLIC_STATES:
-        base["state"] = "developing"
+    base["id"] = _valid_story_id(base.get("id") or fallback_id)
+    for key, allowed, default in (
+        ("category", CATEGORIES, "network"),
+        ("priority", PRIORITIES, "normal"),
+        ("confidence", CONFIDENCES, "reported"),
+        ("state", PUBLIC_STATES, "developing"),
+    ):
+        if base.get(key) not in allowed:
+            base[key] = default
     products = [p for p in (base.get("products") or []) if p in PRODUCTS]
     base["products"] = products or ["tor"]
     tags = [t for t in (base.get("tags") or []) if t in CATEGORIES]
     base["tags"] = tags or [base["category"]]
     base["sources"] = sources
     if "updates" in base:
-        clean_updates = _sanitize_updates(base.get("updates"))
-        if clean_updates:
+        if clean_updates := _sanitize_updates(base.get("updates")):
             base["updates"] = clean_updates
         else:
             base.pop("updates", None)
-    base["title"] = sanitize_text(base.get("title") or "")[: FIELD_LIMITS["title"]]
-    base["summary"] = sanitize_text(base.get("summary") or "")[: FIELD_LIMITS["summary"]]
-    base["why_it_matters"] = sanitize_text(base.get("why_it_matters") or "")[: FIELD_LIMITS["why_it_matters"]]
+    for key in ("title", "summary", "why_it_matters"):
+        base[key] = sanitize_text(base.get(key) or "")[: FIELD_LIMITS[key]]
     if not base["title"] or not base["summary"]:
         if item_obj:
             fb = _fallback_candidate_from_item(item_obj, base["id"])
@@ -397,18 +394,27 @@ def _normalize_case_candidate(raw_cand: dict | None, packet: dict, fallback_id: 
 
 
 def _load_item_row_and_payload(conn: sqlite3.Connection, item_id: str) -> tuple[sqlite3.Row | None, dict | None]:
-    row = conn.execute(
-        "SELECT id,url,source_id,CAST(payload AS BLOB) AS payload_blob,content_hash,cluster_key,"
-        "first_seen,last_seen,status,attempts,rejections,next_attempt_at,last_error,priority_score,story_id "
-        "FROM items WHERE id=?",
-        (item_id,),
-    ).fetchone()
+    row = conn.execute(f"SELECT {_ITEM_COLS} FROM items WHERE id=?", (item_id,)).fetchone()
     if row is None:
         return None, None
     payload = _safe_blob_json(row["payload_blob"])
     if payload is None:
         return None, None
     return row, payload
+
+
+def _load_story_payload(conn: sqlite3.Connection, story_id: str) -> dict | None:
+    row = conn.execute("SELECT CAST(payload AS BLOB) AS pb FROM stories WHERE id=?", (story_id,)).fetchone()
+    return _safe_blob_json(row["pb"]) if row is not None else None
+
+
+def _load_writer_item(conn: sqlite3.Connection, story_payload: dict, *, has_items: bool | None = None) -> tuple[sqlite3.Row | None, dict | None]:
+    if has_items is None:
+        has_items = _table_exists(conn, "items")
+    if not has_items:
+        return None, None
+    w_id, _, _ = candidate_mod.writer_info(story_payload, conn)
+    return _load_item_row_and_payload(conn, w_id) if w_id else (None, None)
 
 
 def _load_seed_analyses(conn: sqlite3.Connection, item_id: str) -> list[dict]:
@@ -445,16 +451,9 @@ def _load_seed_rejections(conn: sqlite3.Connection, item_id: str) -> list[dict]:
     ).fetchall()
     return [
         {
-            "item_id": r["item_id"],
-            "content_hash": r["content_hash"],
-            "action": r["action"],
+            **dict(r),
             "reason": sanitize_text(r["reason"]),
-            "created_at": r["created_at"],
-            "before_status": r["before_status"],
-            "before_attempts": r["before_attempts"],
-            "before_rejections": r["before_rejections"],
             "before_error": sanitize_text(r["before_error"]) if r["before_error"] is not None else None,
-            "before_next_attempt_at": r["before_next_attempt_at"],
         }
         for r in rows
     ]
@@ -515,6 +514,11 @@ def harvest_database(
         def _can_add(bucket: str) -> bool:
             return total_harvested < limit and len(buckets[bucket]) < max_per_bucket
 
+        def _put_unique(mapping: dict[str, dict], base_id: str, obj: dict) -> str:
+            key = f"{base_id}:{digest(obj)[:12]}" if (base_id in mapping and mapping[base_id] != obj) else base_id
+            mapping[key] = obj
+            return key
+
         def _register_entry(
             *,
             bucket: str,
@@ -534,10 +538,7 @@ def harvest_database(
             nonlocal total_harvested
             if not _can_add(bucket) or entry_id in seen_case_ids:
                 return False
-            resolved_packet_id = packet_id
-            if resolved_packet_id in packets and packets[resolved_packet_id] != packet:
-                resolved_packet_id = f"{packet_id}:{digest(packet)[:12]}"
-            packets[resolved_packet_id] = packet
+            resolved_packet_id = _put_unique(packets, packet_id, packet)
             case_entry = {
                 "id": entry_id,
                 "packet": resolved_packet_id,
@@ -546,11 +547,7 @@ def harvest_database(
                 "expected": expected,
             }
             if coverage is not None:
-                cov_id = f"cov:{resolved_packet_id}"
-                if cov_id in coverage_sets and coverage_sets[cov_id] != coverage:
-                    cov_id = f"{cov_id}:{digest(coverage)[:12]}"
-                coverage_sets[cov_id] = coverage
-                case_entry["coverage_set"] = cov_id
+                case_entry["coverage_set"] = _put_unique(coverage_sets, f"cov:{resolved_packet_id}", coverage)
             cases.append(case_entry)
             seen_case_ids.add(entry_id)
 
@@ -569,7 +566,7 @@ def harvest_database(
 
             if item_row_obj is not None and item_payload_obj is not None and item_row_obj["id"] not in seen_suite_item_ids:
                 seen_suite_item_ids.add(item_row_obj["id"])
-                replay_story_id = None if (target_story_id and target_story_id in (exclude_story_ids or ())) else target_story_id
+                replay_story_id = None if target_story_id in (exclude_story_ids or ()) else target_story_id
                 items.append({
                     "group": bucket,
                     "subgroup": subgroup,
@@ -689,8 +686,7 @@ def harvest_database(
                 if sid in seen_ed_stories:
                     continue
                 seen_ed_stories.add(sid)
-                srow = conn.execute("SELECT CAST(payload AS BLOB) AS payload_blob FROM stories WHERE id=?", (sid,)).fetchone()
-                spayload = _safe_blob_json(srow["payload_blob"]) if srow is not None else None
+                spayload = _load_story_payload(conn, sid)
                 before_pub = _safe_blob_json(erow["before_blob"])
                 after_pub = _safe_blob_json(erow["after_blob"])
                 story_for_pkt = spayload or after_pub or before_pub
@@ -704,9 +700,7 @@ def harvest_database(
                 cand = _normalize_case_candidate(raw_cand, pkt, sid)
                 if cand is None:
                     continue
-                has_items_table = _table_exists(conn, "items")
-                w_id, _, _ = candidate_mod.writer_info(story_for_pkt, conn) if has_items_table else (None, None, None)
-                irow, ipayload = _load_item_row_and_payload(conn, w_id) if (w_id and has_items_table) else (None, None)
+                irow, ipayload = _load_writer_item(conn, story_for_pkt)
                 _register_entry(
                     bucket="editorial_revisions",
                     subgroup=erow["action"],
@@ -723,11 +717,7 @@ def harvest_database(
 
         # 4. High-comment items (>= 8 comments)
         if _can_add("high_comment_items") and _table_exists(conn, "items"):
-            item_cursor = conn.execute(
-                "SELECT id,url,source_id,CAST(payload AS BLOB) AS payload_blob,content_hash,cluster_key,"
-                "first_seen,last_seen,status,attempts,rejections,next_attempt_at,last_error,priority_score,story_id "
-                "FROM items ORDER BY last_seen DESC, id"
-            )
+            item_cursor = conn.execute(f"SELECT {_ITEM_COLS} FROM items ORDER BY last_seen DESC, id")
             for irow in item_cursor:
                 if not _can_add("high_comment_items"):
                     break
@@ -740,10 +730,7 @@ def harvest_database(
                 pkt = _packet_from_item(ipayload)
                 if pkt is None:
                     continue
-                raw_cand = None
-                if irow["story_id"] and _table_exists(conn, "stories"):
-                    st = conn.execute("SELECT CAST(payload AS BLOB) AS pb FROM stories WHERE id=?", (irow["story_id"],)).fetchone()
-                    raw_cand = _safe_blob_json(st["pb"]) if st is not None else None
+                raw_cand = _load_story_payload(conn, irow["story_id"]) if (irow["story_id"] and _table_exists(conn, "stories")) else None
                 cand = _normalize_case_candidate(raw_cand, pkt, digest(["hc", irow["id"]])[:24], ipayload)
                 if cand is None:
                     continue
@@ -796,8 +783,7 @@ def harvest_database(
                 cand = _normalize_case_candidate(spayload, pkt, sid)
                 if cand is None:
                     continue
-                w_id, _, _ = candidate_mod.writer_info(spayload, conn) if has_items else (None, None, None)
-                irow, ipayload = _load_item_row_and_payload(conn, w_id) if (w_id and has_items) else (None, None)
+                irow, ipayload = _load_writer_item(conn, spayload, has_items=has_items)
                 added = _register_entry(
                     bucket="multi_update_stories",
                     subgroup=f"updates_{len(updates)}",
@@ -860,25 +846,17 @@ def harvest_database(
             ).fetchall():
                 if r["story_id"] in bg_story_ids:
                     background_controls.append({
-                        "story_id": r["story_id"],
-                        "revision": r["revision"],
-                        "locked": r["locked"],
-                        "retracted": r["retracted"],
+                        **dict(r),
                         "notice_action": sanitize_text(r["notice_action"]),
                         "notice_reason": sanitize_text(r["notice_reason"]),
-                        "notice_at": r["notice_at"],
-                        "held_updates": r["held_updates"],
-                        "last_held_at": r["last_held_at"],
                     })
 
         background_items: list[dict] = []
         if _table_exists(conn, "items") and bg_story_ids:
             for r in conn.execute(
-                "SELECT id,url,source_id,CAST(payload AS BLOB) AS pb,content_hash,cluster_key,"
-                "first_seen,last_seen,status,attempts,rejections,next_attempt_at,last_error,priority_score,story_id "
-                "FROM items WHERE story_id IS NOT NULL ORDER BY last_seen DESC, id LIMIT 200"
+                f"SELECT {_ITEM_COLS} FROM items WHERE story_id IS NOT NULL ORDER BY last_seen DESC, id LIMIT 200"
             ).fetchall():
-                if r["story_id"] in bg_story_ids and (ip := _safe_blob_json(r["pb"])) is not None:
+                if r["story_id"] in bg_story_ids and (ip := _safe_blob_json(r["payload_blob"])) is not None:
                     background_items.append(
                         _sanitize_item_row(r, ip, story_id_override=r["story_id"], status_override=r["status"])
                     )

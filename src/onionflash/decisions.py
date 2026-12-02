@@ -99,12 +99,11 @@ def _detail(row, code: str, review, extra: dict) -> dict:
         detail["verdicts"] = verdicts
     if criteria:
         detail["criteria"] = criteria
-    writer = review.get("writer") if isinstance(review, dict) else None
-    if isinstance(writer, dict) and writer.get("clears") and code.startswith(("published.", "skipped.", "held.")):
-        detail["writer_clears"] = writer["clears"]
-    prepared = review.get("prepared") if isinstance(review, dict) else None
-    if isinstance(prepared, dict) and prepared.get("mode") in {"story", "update"}:
-        detail["scope"] = prepared["mode"]
+    if isinstance(review, dict):
+        if isinstance(writer := review.get("writer"), dict) and writer.get("clears") and code.startswith(("published.", "skipped.", "held.")):
+            detail["writer_clears"] = writer["clears"]
+        if isinstance(prepared := review.get("prepared"), dict) and prepared.get("mode") in {"story", "update"}:
+            detail["scope"] = prepared["mode"]
     detail.update(_clean_extra(extra))
     return detail
 

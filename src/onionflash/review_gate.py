@@ -14,7 +14,6 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import copy
-import inspect
 import json
 import re
 import threading
@@ -35,14 +34,16 @@ from .deterministic.triage import (
     stale_release_issue_skip,
 )
 from .llm import AnalysisError, CompletionDeferred, RequestObserver, is_quoted_list_post, unquoted_mail_text
-from .schema import CATEGORIES, CONFIDENCES, PRIORITIES, PRODUCTS, SHA256_RE, STATES
+from .schema import CATEGORIES, CONFIDENCES, PRIORITIES, PRODUCTS, STATES
 from .store import ITEM_SAFE_COLUMNS, decode_item_row, item_hash, item_hash_fields, set_job_stage
 from .util import (
     _DIRAUTH_LABELS, _GITLAB_OWN, _PRODUCT_NAMES, after, cve_ids, digest,
     dirauth_user_set, effective_authority, folded_labels, gitlab_refs, has_invalid_text_chars,
-    is_dirauth_item, is_hackerone_item, is_housekeeping_item, is_trove_item, is_within_skipped_cooldown as _is_within_skipped_cooldown, parse_point_version as _parse_point_version,
+    is_dirauth_item, is_hackerone_item, is_housekeeping_item, is_sha256, is_trove_item,
+    is_within_skipped_cooldown as _is_within_skipped_cooldown, parse_point_version as _parse_point_version,
     mandatory_news_rule, normalize_evidence, now_iso, parse_utc, release_mentions,
-    safe_canonical_url, saved_object, strict_json, thread_subject, tor_core_user_set, trove_ids,
+    safe_canonical_url, saved_object, strict_json, supports_kwarg, thread_subject,
+    tor_core_user_set, trove_ids,
 )
 
 REVIEW_STATE_VERSION = 2
@@ -90,16 +91,19 @@ HOLDS = {
 }
 
 
-def _is_sha256(value: object) -> bool:
-    return isinstance(value, str) and bool(SHA256_RE.fullmatch(value))
+def _collection_users(config):
+    coll = config.get("collection") or {} if isinstance(config, dict) else {}
+    return coll.get("dirauth_gitlab_users"), coll.get("tor_core_gitlab_users")
+
+
+def _is_specialist_record(record) -> bool:
+    return isinstance(record, dict) and record.get("specialists") == len(review.SPECIALISTS)
 
 
 def _prepare(store, config, row, draft, at):
-    coll = config.get("collection") or {} if isinstance(config, dict) else {}
     kwargs = {}
     if "prepare_candidate" not in vars(store):
-        kwargs["dirauth_users"] = coll.get("dirauth_gitlab_users")
-        kwargs["tor_core_users"] = coll.get("tor_core_gitlab_users")
+        kwargs["dirauth_users"], kwargs["tor_core_users"] = _collection_users(config)
     return store.prepare_candidate(row, draft, at, **kwargs)
 
 
@@ -130,9 +134,7 @@ def _load_job(db, item_id: str):
 
 
 def _max_review_requests(record=None, *, specialists: int = 1) -> int:
-    if specialists == len(review.SPECIALISTS) or (
-        isinstance(record, dict) and record.get("specialists") == len(review.SPECIALISTS)
-    ):
+    if specialists == len(review.SPECIALISTS) or _is_specialist_record(record):
         return MAX_SPECIALIST_REVIEW_REQUESTS
     return MAX_REVIEW_REQUESTS
 
@@ -140,7 +142,7 @@ def _max_review_requests(record=None, *, specialists: int = 1) -> int:
 def _carried_requests(record):
     """A different automatic review target invalidates proof, not spent requests."""
     ReviewRequests(record)
-    extra = {"specialists": record["specialists"]} if record.get("specialists") == len(review.SPECIALISTS) else {}
+    extra = {"specialists": record["specialists"]} if _is_specialist_record(record) else {}
     if type(record.get("specialist_upgrade_at")) is int and extra:
         extra["specialist_upgrade_at"] = record["specialist_upgrade_at"]
     return {**extra,
@@ -211,7 +213,15 @@ def reset_review_work(store, item_id):
         return
     raw_row = store.db.execute(f"SELECT {ITEM_SAFE_COLUMNS} FROM items WHERE id=?", (item_id,)).fetchone()
     item, item_payload = decode_item_row(raw_row)
-    valid_hashes = _valid_item_hashes(item_payload) if item_payload is not None else set()
+    if item is None or item_payload is None:
+        store.db.execute("DELETE FROM review_jobs WHERE item_id=?", (item_id,))
+        return
+    valid_hashes = _valid_item_hashes(item_payload)
+    cur_hash = item["content_hash"]
+
+    def _stale_row(r):
+        return r is not None and (not isinstance(r, dict) or r.get("content_hash") != cur_hash)
+
     missing_proof = (
         isinstance(saved_record, dict)
         and saved_record.get("input_hash") is None
@@ -223,22 +233,17 @@ def reset_review_work(store, item_id):
         or (
             isinstance(saved_record, dict)
             and (
-                ((ih := saved_record.get("input_hash")) is not None and (not _is_sha256(ih) or ih not in valid_hashes))
-                or ((ir := saved_record.get("input_row")) is not None and (not isinstance(ir, dict) or ir.get("content_hash") != item["content_hash"]))
+                ((ih := saved_record.get("input_hash")) is not None and (not is_sha256(ih) or ih not in valid_hashes))
+                or _stale_row(saved_record.get("input_row"))
             )
         )
-        or (
-            isinstance(saved_env, dict)
-            and (er := saved_env.get("row")) is not None
-            and (not isinstance(er, dict) or er.get("content_hash") != item["content_hash"])
-        )
-    ) if item is not None else True
+        or (isinstance(saved_env, dict) and _stale_row(saved_env.get("row")))
+    )
     if (
-        item_payload is None
-        or stale_source
+        stale_source
         or not _valid_saved_draft(draft)
-        or not _is_sha256(job["writer_key"])
-        or not _is_sha256(job["policy_hash"])
+        or not is_sha256(job["writer_key"])
+        or not is_sha256(job["policy_hash"])
         or not _valid_timestamp(job["prepared_at"])
     ):
         store.db.execute("DELETE FROM review_jobs WHERE item_id=?", (item_id,))
@@ -276,7 +281,7 @@ def _save(store, row, writer_key, policy_hash, stage, draft, prepared, record, o
 
 def _policy_copies(record, policy):
     """Check retained policy metadata without interpreting older verdict schemas."""
-    if not _is_sha256(policy):
+    if not is_sha256(policy):
         raise ValueError()
     pending = [record]
     while pending:
@@ -325,6 +330,7 @@ def _saved_job(store, row, config):
     job, draft, prepared, record = _load_job(store.db, row["id"])
     if job is None:
         return None, None, None, None, False
+    policy = review.policy_hash(config)
     try:
         if (record is None or (draft is not None) != bool(job["has_draft"])
                 or (prepared is not None) != bool(job["has_envelope"])):
@@ -335,7 +341,7 @@ def _saved_job(store, row, config):
                 raise ValueError()
             if (value["id"] != row["id"] or payload.get("id") != value["id"]
                     or payload.get("url") != value["url"] or payload.get("source_id") != value["source_id"]
-                    or not _is_sha256(value["content_hash"])
+                    or not is_sha256(value["content_hash"])
                     or value["content_hash"] not in _valid_item_hashes(payload)):
                 raise ValueError()
             return value["content_hash"], payload
@@ -347,28 +353,27 @@ def _saved_job(store, row, config):
             if type(marker) is not int or marker != 1:
                 raise ValueError()
             ReviewRequests(record)
-        elif {"input_proof", "request_budget", "untrusted_proposals"} & set(record):
-            # These fields were never emitted by a merged version-one producer.
-            raise ValueError()
-        if "input_hash" in record and not _is_sha256(record["input_hash"]):
-            raise ValueError()
-        if version == REVIEW_STATE_VERSION:
-            if "input_hash" not in record:
+            if not is_sha256(record.get("input_hash")):
                 raise ValueError()
             proof_row = record.get("input_row") if prepared is None else prepared["row"]
-        elif "input_row" in record and "input_hash" not in record:
-            # Older records carried their complete source in the record.
-            proof_row = record["input_row"]
-        elif ("input_hash" in record and "input_row" not in record
-                and job["policy_hash"] != review.policy_hash(config)):
-            # Compact legacy records can use their retained envelope as proof.
-            # A hash alone cannot distinguish an old source from damaged state.
-            if prepared is None:
-                raise AnalysisError("Saved source proof is unavailable; an explicit retry is required",
-                                    code="app.source_proof_unavailable")
-            proof_row = prepared["row"]
         else:
-            raise ValueError()
+            if {"input_proof", "request_budget", "untrusted_proposals"} & set(record):
+                # These fields were never emitted by a merged version-one producer.
+                raise ValueError()
+            if "input_hash" in record and not is_sha256(record["input_hash"]):
+                raise ValueError()
+            if "input_row" in record and "input_hash" not in record:
+                # Older records carried their complete source in the record.
+                proof_row = record["input_row"]
+            elif "input_hash" in record and "input_row" not in record and job["policy_hash"] != policy:
+                # Compact legacy records can use their retained envelope as proof.
+                # A hash alone cannot distinguish an old source from damaged state.
+                if prepared is None:
+                    raise AnalysisError("Saved source proof is unavailable; an explicit retry is required",
+                                        code="app.source_proof_unavailable")
+                proof_row = prepared["row"]
+            else:
+                raise ValueError()
         source_hash, proof_payload = _source_identity(proof_row)
         if "input_hash" in record and record["input_hash"] != source_hash:
             raise ValueError()
@@ -380,7 +385,7 @@ def _saved_job(store, row, config):
                 raise ValueError()
         _, row_payload = _source_identity(row)
         same_source = item_hash(proof_payload) == item_hash(row_payload)
-        if (not _is_sha256(job["writer_key"])
+        if (not is_sha256(job["writer_key"])
                 or not _valid_timestamp(job["prepared_at"])
                 or not isinstance(record.get("writer"), dict) or record["writer"].get("key") != job["writer_key"]):
             raise ValueError()
@@ -396,7 +401,7 @@ def _saved_job(store, row, config):
             raise ValueError()
     except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
         raise AnalysisError("Saved review job is damaged", code="app.damaged_job") from None
-    if job["policy_hash"] == review.policy_hash(config):
+    if job["policy_hash"] == policy:
         validate_review_state(record, job["stage"], record.get("candidate", (prepared or {}).get("candidate")), prepared)
     return job, draft, prepared, record, same_source
 
@@ -435,9 +440,9 @@ def _story_urls(story: dict) -> set[str]:
     return {u for src in (story.get("sources") or ()) if isinstance(src, dict) and (u := safe_canonical_url(src.get("url")))}
 
 
-def _story_gitlab_refs(story: dict) -> set[str]:
+def _story_gitlab_refs(story: dict, *, text: str | None = None) -> set[str]:
     """Project-qualified GitLab issue and merge-request URLs derived from citation URLs."""
-    text = _story_text(story)
+    text = _story_text(story) if text is None else text
     src_urls = [
         src["url"]
         for src in (
@@ -462,7 +467,7 @@ def _specific_story_overlap(story_a: dict, story_b: dict) -> bool:
     """Require concrete shared identifiers before merging two published stories."""
     urls_a, urls_b = _story_urls(story_a), _story_urls(story_b)
     text_a, text_b = _story_text(story_a), _story_text(story_b)
-    refs_a, refs_b = _story_gitlab_refs(story_a), _story_gitlab_refs(story_b)
+    refs_a, refs_b = _story_gitlab_refs(story_a, text=text_a), _story_gitlab_refs(story_b, text=text_b)
     prods_a, prods_b = set(story_a.get("products") or ()), set(story_b.get("products") or ())
     if prods_a and prods_b and not (prods_a & prods_b) and not (urls_a & urls_b) and not (refs_a & refs_b):
         return False
@@ -779,19 +784,23 @@ def next_step(reviews, candidate, prepared, *, specialists: int = 1):
             return "hold", (stage, "disagreed_news")
     if _can_route(candidate, prepared, result, result.get("same_story")):
         return "route", result["same_story"]
+    def _approve_or_repair(need_verify: bool, check_refs: bool = False):
+        if check_refs and not result["criteria"]["source_support"]["source_refs"]:
+            return "hold", (stage, "model_hold")
+        if (stage == "verification" or check_refs) and (held := review.final_holds(candidate, prepared)):
+            return "hold", ("final_check", held[0])
+        if not review.release_labels_match_state(candidate):
+            # A review told the problem may repair it, if the repair can still be verified within the limit.
+            if latest.get("issue") or len(reviews) > MAX_VERIFY_REPAIRS:
+                return "hold", (stage, "release_labels")
+            return "repair", candidate
+        return ("verify" if need_verify else "approve"), candidate
+
     if mandatory and failed == {"news_value"} and verdict in {"skip", "revise", "hold"}:
         if stage == "review" and not later:
             return "verify", candidate
         if stage == "verification":
-            if not result["criteria"]["source_support"]["source_refs"]:
-                return "hold", (stage, "model_hold")
-            if held := review.final_holds(candidate, prepared):
-                return "hold", ("final_check", held[0])
-            if not review.release_labels_match_state(candidate):
-                if latest.get("issue") or len(reviews) > MAX_VERIFY_REPAIRS:
-                    return "hold", (stage, "release_labels")
-                return "repair", candidate
-            return ("verify" if needs_specialist_verify else "approve"), candidate
+            return _approve_or_repair(needs_specialist_verify, check_refs=True)
         return "hold", (stage, "model_hold")
     # An official item that fails only news value is the operator's to judge, once a fresh
     # verification has passed its facts; a duplicate still skips.
@@ -821,14 +830,7 @@ def next_step(reviews, candidate, prepared, *, specialists: int = 1):
     if verdict == "approve":
         if result.get("model_verdict") in {"skip", "revise"}:
             return "hold", (stage, "model_hold")
-        if stage == "verification" and (held := review.final_holds(candidate, prepared)):
-            return "hold", ("final_check", held[0])
-        if not review.release_labels_match_state(candidate):
-            # A review told the problem may repair it, if the repair can still be verified within the limit.
-            if latest.get("issue") or len(reviews) > MAX_VERIFY_REPAIRS:
-                return "hold", (stage, "release_labels")
-            return "repair", candidate
-        return ("verify" if (stage == "review" or needs_specialist_verify) else "approve"), candidate
+        return _approve_or_repair(stage == "review" or needs_specialist_verify)
     if verdict != "revise" or (later and failed & review.EDITORIAL_CRITERIA and not disputed):
         return "hold", (stage, "release_labels" if latest.get("issue") else "model_hold")
     if _literal_tag(prepared):
@@ -848,7 +850,7 @@ def next_step(reviews, candidate, prepared, *, specialists: int = 1):
 
 
 def _next_step(reviews, candidate, prepared, *, specialists: int = 1):
-    if specialists != 1 and _supports_kwarg(next_step, "specialists"):
+    if specialists != 1 and supports_kwarg(next_step, "specialists"):
         return next_step(reviews, candidate, prepared, specialists=specialists)
     return next_step(reviews, candidate, prepared)
 
@@ -1100,18 +1102,22 @@ def _pending_reask(record, stage, candidate, prepared):
     return True
 
 
+def _other_active_requests(record: dict, proposals: list[dict], *, exclude=None) -> set[int]:
+    return (
+        {e.get("request") for e in record.get("reviews", ()) if e is not exclude}
+        | {p.get("request") for p in proposals if p.get("disposition") != "discarded_context"}
+    )
+
+
 def _validate_specialist_entry(record: dict, entry: dict, proposals: list[dict]) -> None:
     """Validate one saved 3-specialist verification entry and cross-check it against its merged result."""
-    if (record.get("specialists") != len(review.SPECIALISTS)
+    if (not _is_specialist_record(record)
             or entry.get("stage") != "verification"
             or "tiebreaker" in entry or "issue" in entry
             or not isinstance(entry["specialists"], list)
             or [spec.get("specialist") for spec in entry["specialists"] if isinstance(spec, dict)] != list(review.SPECIALISTS)):
         raise ValueError()
-    other_requests = (
-        {e.get("request") for e in record["reviews"] if e is not entry}
-        | {p.get("request") for p in proposals if p.get("disposition") != "discarded_context"}
-    )
+    other_requests = _other_active_requests(record, proposals, exclude=entry)
     spec_reqs: list[int] = []
     for spec in entry["specialists"]:
         if (not isinstance(spec, dict)
@@ -1158,7 +1164,7 @@ def validate_review_state(record, stage, candidate, prepared, *, allow_cached=Tr
             raise ValueError()
         for entry in record["reviews"]:
             if (not isinstance(entry, dict) or entry.get("stage") not in {"review", "verification"}
-                    or not _is_sha256(entry.get("candidate_hash"))
+                    or not is_sha256(entry.get("candidate_hash"))
                     or ("tiebreaker" in entry and (entry["tiebreaker"] is not True
                                                   or entry.get("stage") != "verification"
                                                   or "issue" in entry))):
@@ -1173,13 +1179,13 @@ def validate_review_state(record, stage, candidate, prepared, *, allow_cached=Tr
                     or type(proposal["request"]) is not int or not 1 <= proposal["request"] <= budget["reserved"]
                     or proposal["stage"] not in {"review", "verify", "repair", "tiebreak"}
                     or proposal["mode"] not in {"story", "update"}
-                    or not _is_sha256(proposal["candidate_before_hash"])
-                    or (proposal["candidate_after_hash"] is not None and not _is_sha256(proposal["candidate_after_hash"]))
+                    or not is_sha256(proposal["candidate_before_hash"])
+                    or (proposal["candidate_after_hash"] is not None and not is_sha256(proposal["candidate_after_hash"]))
                     or type(proposal["accepted"]) is not bool or proposal["disposition"] not in dispositions
                     or type(proposal["reask_trigger"]) is not bool
                     or not isinstance(proposal["context"], dict)
                     or set(proposal["context"]) != {"source_hash", "coverage_hash", "binding_hash", "policy_hash"}
-                    or not all(_is_sha256(value) for value in proposal["context"].values())
+                    or not all(is_sha256(value) for value in proposal["context"].values())
                     or not isinstance(proposal["changed_fields"], list)
                     or proposal["changed_fields"] != sorted(set(proposal["changed_fields"]))
                     or set(proposal["changed_fields"]) - set(candidate_mod.UPDATE_FIELDS if proposal["mode"] == "update" else review.EDITABLE)):
@@ -1228,7 +1234,7 @@ def validate_review_state(record, stage, candidate, prepared, *, allow_cached=Tr
             base_keys = {"trigger", "candidate_hash", "context", "failed_specialist", "completed"}
             multi_keys = base_keys | {"pending_specialists"}
             has_multi = isinstance(wave, dict) and set(wave) == multi_keys
-            if (stage != "verify" or record.get("specialists") != len(review.SPECIALISTS)
+            if (stage != "verify" or not _is_specialist_record(record)
                     or correction is None
                     or not isinstance(wave, dict)
                     or set(wave) not in (base_keys, multi_keys)
@@ -1253,10 +1259,7 @@ def validate_review_state(record, stage, candidate, prepared, *, allow_cached=Tr
                     raise ValueError()
             elif comp_specs != [s for s in review.SPECIALISTS if s != wave["failed_specialist"]]:
                 raise ValueError()
-            other_requests = (
-                {e.get("request") for e in record["reviews"]}
-                | {p.get("request") for p in proposals if p.get("disposition") != "discarded_context"}
-            )
+            other_requests = _other_active_requests(record, proposals)
             wave_reqs: list[int] = []
             max_comp_req = budget["reserved"] if has_multi else wave["trigger"] - 1
             for comp in wave["completed"]:
@@ -1289,8 +1292,10 @@ def validate_review_state(record, stage, candidate, prepared, *, allow_cached=Tr
 def _validate_candidate_path(record, stage, candidate, prepared, *, allow_cached):
     """Reconstruct the exact edited text; removing a pending flag cannot bless it."""
     context = _context(prepared, record["policy_hash"])
+    mode = prepared.get("mode", "story")
     current = prepared.get("candidate", record.get("candidate"))
-    expected_stage, trusted, seen = "review", [], {digest(current)}
+    cur_hash = digest(current)
+    expected_stage, trusted, seen = "review", [], {cur_hash}
     last_action, last_value = None, None
     events = _active_events(record)
     if (any(type(number) is not int or not 1 <= number <= record["request_budget"]["reserved"] for number, _, _ in events)
@@ -1299,35 +1304,37 @@ def _validate_candidate_path(record, stage, candidate, prepared, *, allow_cached
     for _, proposal, entry in sorted(events, key=lambda value: value[0]):
         if proposal:
             if (entry["context"] != context or entry["stage"] != expected_stage
-                    or entry["mode"] != prepared.get("mode", "story") or entry["candidate_before_hash"] != digest(current)):
+                    or entry["mode"] != mode or entry["candidate_before_hash"] != cur_hash):
                 raise ValueError()
             if entry["candidate_after_hash"] is not None:
                 after = review.apply_repair(current, entry["repair"], update=entry["mode"] == "update", packet=prepared.get("packet"))
-                if (digest(after) != entry["candidate_after_hash"]
+                after_hash = digest(after)
+                if (after_hash != entry["candidate_after_hash"]
                         or entry["changed_fields"] != sorted(key for key in current if after.get(key) != current[key])):
                     raise ValueError()
             if entry["accepted"]:
-                if (_literal_tag(prepared) or digest(after) in seen
+                if (_literal_tag(prepared) or after_hash in seen
                         or not _allowed_proposal(current, after, prepared, entry["repair"])):
                     raise ValueError()
-                current, expected_stage = after, "verify"
-                seen.add(digest(current))
+                current, cur_hash, expected_stage = after, after_hash, "verify"
+                seen.add(cur_hash)
         else:
-            if (_entry_stage(entry) != expected_stage or entry["candidate_hash"] != digest(current)
+            if (_entry_stage(entry) != expected_stage or entry["candidate_hash"] != cur_hash
                     or any(entry.get(key) != value for key, value in context.items())):
                 raise ValueError()
             trusted.append(entry)
             action, value = _next_step(trusted, current, prepared, specialists=record.get("specialists", 1))
             last_action, last_value = action, value
             if action in {"verify", "repair", "tiebreak"}:
-                if digest(value) != digest(current) and digest(value) in seen:
+                val_hash = digest(value)
+                if val_hash != cur_hash and val_hash in seen:
                     expected_stage = "held"
                 else:
-                    current, expected_stage = value, action
-                    seen.add(digest(current))
+                    current, cur_hash, expected_stage = value, val_hash, action
+                    seen.add(cur_hash)
             else:
                 expected_stage = OUTCOME_STAGES[action]
-    if (digest(current) != digest(candidate)
+    if (cur_hash != digest(candidate)
             or (not allow_cached and digest(record.get("candidate")) != digest(candidate))):
         raise ValueError()
     # A zero-call cache hit records its validated proof separately from the
@@ -1427,14 +1434,35 @@ def recovery_status(record):
             "unresolved_inconsistency": unresolved}
 
 
+def _new_validation_reask(trigger: int) -> dict:
+    return {"trigger": trigger, "attempts": [], "response": None, "transport_failed": False}
+
+
+def _untrusted_proposal_event(request_num: int, stage: str, mode: str, before_hash: str, context: dict, *,
+                              reask_trigger: bool = False, reask_response: bool = False) -> dict:
+    return {
+        "error": review.INCONSISTENT_VERDICT,
+        "request": request_num,
+        "stage": stage,
+        "mode": mode,
+        "candidate_before_hash": before_hash,
+        "candidate_after_hash": None,
+        "context": context,
+        "changed_fields": [],
+        "repair": None,
+        "accepted": False,
+        "disposition": "unusable",
+        "reask_trigger": reask_trigger,
+        "reask_response": reask_response,
+    }
+
+
 def _handle_inconsistent_review(stage, candidate, prepared, record, requests, failed, seen, waiting, *, correction, on_reask=None):
     """Record an inconsistent review reply and return ('verify', repaired) or ('reask', candidate)."""
-    event = {"error": review.INCONSISTENT_VERDICT, "request": requests.state["reserved"], "stage": stage,
-             "mode": prepared.get("mode", "story"),
-             "candidate_before_hash": digest(candidate), "candidate_after_hash": None,
-             "context": _context(prepared, record["policy_hash"]), "changed_fields": [],
-             "repair": None, "accepted": False, "disposition": "unusable",
-             "reask_trigger": False, "reask_response": correction}
+    event = _untrusted_proposal_event(
+        requests.state["reserved"], stage, prepared.get("mode", "story"), digest(candidate),
+        _context(prepared, record["policy_hash"]), reask_response=correction,
+    )
     requests.state["inconsistent_requests"].append(event["request"])
     record.setdefault("untrusted_proposals", []).append(event)
     try:
@@ -1456,8 +1484,7 @@ def _handle_inconsistent_review(stage, candidate, prepared, record, requests, fa
     except review.ReviewError:
         if requests.state["validation_reask"] is None and requests.state["reserved"] < requests.max_requests:
             event["reask_trigger"] = True
-            requests.state["validation_reask"] = {"trigger": event["request"], "attempts": [],
-                                                   "response": None, "transport_failed": False}
+            requests.state["validation_reask"] = _new_validation_reask(event["request"])
             if on_reask is not None:
                 on_reask(event["request"])
             requests.persist()
@@ -1468,6 +1495,24 @@ def _handle_inconsistent_review(stage, candidate, prepared, record, requests, fa
         waiting["disposition"] = "superseded_unverified"
     event.update(accepted=True, disposition="pending")
     return "verify", repaired
+
+
+def _record_review_and_step(
+    record, candidate, prepared, entry: dict, *, waiting=None, seen=None, stage_label=None, specialists: int | None = None,
+):
+    if waiting is not None:
+        if entry["stage"] != "verification" or entry["candidate_hash"] != waiting["candidate_after_hash"]:
+            raise AnalysisError("Proposal verification identity changed", code="app.damaged_job")
+        waiting["disposition"] = "checked_" + entry["result"]["verdict"]
+    record["reviews"].append(entry)
+    spec_count = record.get("specialists", 1) if specialists is None else specialists
+    action, value = _next_step(record["reviews"], candidate, prepared, specialists=spec_count)
+    if action in {"verify", "repair"} and digest(value) != digest(candidate):
+        seen_set = _seen_candidates(record, candidate, prepared) if seen is None else seen
+        if digest(value) in seen_set:
+            label = stage_label or ("verification" if entry["stage"] == "verification" else "review")
+            return "hold", (label, "repeated_repair")
+    return action, value
 
 
 def _issue_for_review(stage: str, candidate: dict, prepared: dict) -> str | None:
@@ -1499,7 +1544,7 @@ def advance_review(reviewer, stage, candidate, prepared, record, requests):
                                  **({"validation_error": review.INCONSISTENT_VERDICT} if correction else {}),
                                  **({"update": True} if prepared.get("mode") == "update" else {}),
                                  **({"tiebreaker": True}
-                                    if stage == "tiebreak" and _supports_kwarg(reviewer.review, "tiebreaker")
+                                    if stage == "tiebreak" and supports_kwarg(reviewer.review, "tiebreaker")
                                     else {}))
     except review.InconsistentReview as exc:
         if requests.actual == before:
@@ -1522,16 +1567,12 @@ def advance_review(reviewer, stage, candidate, prepared, record, requests):
              **({"issue": "release_labels"} if stage == "repair" else {}),
              **({"tiebreaker": True} if stage == "tiebreak" else {}),
              **({"reask_response": True} if correction else {}),
-             "candidate_hash": digest(candidate), "request": requests.state["reserved"], "result": result}
-    if waiting is not None:
-        if entry["stage"] != "verification" or entry["candidate_hash"] != waiting["candidate_after_hash"]:
-            raise AnalysisError("Proposal verification identity changed", code="app.damaged_job")
-        waiting["disposition"] = "checked_" + entry["result"]["verdict"]
-    record["reviews"].append({**entry, **_context(prepared, record["policy_hash"])})
-    action, value = _next_step(record["reviews"], candidate, prepared, specialists=record.get("specialists", 1))
-    if action in {"verify", "repair"} and digest(value) != digest(candidate) and digest(value) in seen:
-        return "hold", ("verification" if stage in {"verify", "tiebreak"} else "review", "repeated_repair")
-    return action, value
+             "candidate_hash": digest(candidate), "request": requests.state["reserved"], "result": result,
+             **_context(prepared, record["policy_hash"])}
+    return _record_review_and_step(
+        record, candidate, prepared, entry, waiting=waiting, seen=seen,
+        stage_label="verification" if stage in {"verify", "tiebreak"} else "review",
+    )
 
 
 def _verified(reviews) -> bool:
@@ -1707,9 +1748,9 @@ def _deterministic_skip(config, store, row, item, observed, *, existing=candidat
 
 def _not_recent(config, store, row, item, observed, *, existing=candidate_mod._UNSET) -> str | None:
     """Ignore, before any model call, an item that would start a story from an old development."""
-    coll = config.get('collection') or {} if isinstance(config, dict) else {}
-    dirauth_users = dirauth_user_set(coll.get('dirauth_gitlab_users'))
-    tor_core_users = tor_core_user_set(coll.get('tor_core_gitlab_users'))
+    raw_dirauth, raw_tor_core = _collection_users(config)
+    dirauth_users = dirauth_user_set(raw_dirauth)
+    tor_core_users = tor_core_user_set(raw_tor_core)
     if existing is candidate_mod._UNSET:
         existing = candidate_mod.existing_story(store.db, row)
     if _eval_recency_skip(store.db, row, item, existing=existing, dirauth_users=dirauth_users, tor_core_users=tor_core_users) is None:
@@ -1792,14 +1833,6 @@ class _WorkerRequestObserver(RequestObserver):
             self._can_refund = False
 
 
-def _supports_kwarg(fn, name: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    return any(param.name == name or param.kind == inspect.Parameter.VAR_KEYWORD for param in params)
-
-
 def _writer_cache_options(writer) -> tuple[int, bool | None]:
     """Return `(best_of, quote_digest)` matching how `writer` builds drafts."""
     best_of = getattr(writer, "best_of", 1)
@@ -1815,8 +1848,19 @@ def _writer_metadata_impact(writer) -> bool:
 
 
 def _require_specialist_support(rev) -> None:
-    if rev is None or not _supports_kwarg(rev.review, "specialist"):
+    if rev is None or not supports_kwarg(rev.review, "specialist"):
         raise TypeError("Reviewer does not accept required 'specialist' keyword argument")
+
+
+def _invoke_reviewer(rev, close_after: bool, invoke):
+    if close_after and hasattr(rev, "__enter__") and hasattr(rev, "__exit__"):
+        with rev:
+            return invoke()
+    try:
+        return invoke()
+    finally:
+        if close_after and hasattr(rev, "close"):
+            rev.close()
 
 
 def _call_reviewer_worker(reviewer_factory, candidate, prepared, obs: _WorkerRequestObserver, *,
@@ -1835,18 +1879,11 @@ def _call_reviewer_worker(reviewer_factory, candidate, prepared, obs: _WorkerReq
                 _require_specialist_support(rev)
                 kwargs["specialist"] = specialist
             issue = _issue_for_review("verify" if is_verify else "review", candidate, prepared)
-            if issue is not None and _supports_kwarg(rev.review, "issue"):
+            if issue is not None and supports_kwarg(rev.review, "issue"):
                 kwargs["issue"] = issue
             return rev.review(copy.deepcopy(candidate), copy.deepcopy(prepared["packet"]), **kwargs), None
 
-        if close_worker and hasattr(rev, "__enter__") and hasattr(rev, "__exit__"):
-            with rev:
-                return _invoke()
-        try:
-            return _invoke()
-        finally:
-            if close_worker and hasattr(rev, "close"):
-                rev.close()
+        return _invoke_reviewer(rev, close_worker, _invoke)
     except Exception as exc:
         return None, exc
 
@@ -1854,12 +1891,8 @@ def _call_reviewer_worker(reviewer_factory, candidate, prepared, obs: _WorkerReq
 def _reask_specialist_worker(reviewer_factory, reviewer, candidate, prepared, requests, *, specialist: str):
     """Run one validation-reask call for the single failed specialist lens."""
     obs = requests.callback(correction=True)
-    if reviewer_factory is not None:
-        rev = reviewer_factory()
-        close_after = True
-    else:
-        rev = reviewer
-        close_after = False
+    close_after = reviewer_factory is not None
+    rev = reviewer_factory() if close_after else reviewer
     kwargs = {
         "coverage": copy.deepcopy(prepared["coverage"]),
         "verification": True,
@@ -1872,20 +1905,12 @@ def _reask_specialist_worker(reviewer_factory, reviewer, candidate, prepared, re
     def _invoke():
         _require_specialist_support(rev)
         issue = _issue_for_review("verify", candidate, prepared)
-        if issue is not None and _supports_kwarg(rev.review, "issue"):
+        if issue is not None and supports_kwarg(rev.review, "issue"):
             kwargs["issue"] = issue
         return rev.review(copy.deepcopy(candidate), copy.deepcopy(prepared["packet"]), **kwargs)
 
     try:
-        if close_after and hasattr(rev, "__enter__") and hasattr(rev, "__exit__"):
-            with rev:
-                res = _invoke()
-        else:
-            try:
-                res = _invoke()
-            finally:
-                if close_after and hasattr(rev, "close"):
-                    rev.close()
+        res = _invoke_reviewer(rev, close_after, _invoke)
     except review.InconsistentReview as exc:
         return None, exc
     except Exception:
@@ -1896,6 +1921,15 @@ def _reask_specialist_worker(reviewer_factory, reviewer, candidate, prepared, re
     if requests.state["validation_reask"]["response"] != requests.state["reserved"]:
         raise AnalysisError("Validation response was not observed", code="app.damaged_job")
     return res, None
+
+
+def _specialist_request_numbers(base_offset: int, s_used_list: list[int], max_req: int) -> list[int]:
+    running = base_offset
+    req_nums: list[int] = []
+    for used in s_used_list:
+        running += used
+        req_nums.append(max(1, min(max_req, running)))
+    return req_nums
 
 
 def _pending_specialist_wave_data(
@@ -1952,15 +1986,7 @@ def _finish_specialist_wave(by_spec: dict[str, tuple[int, dict]], candidate, pre
         "specialists": meta,
         **ctx,
     }
-    if waiting is not None:
-        if ver_entry["candidate_hash"] != waiting["candidate_after_hash"]:
-            raise AnalysisError("Proposal verification identity changed", code="app.damaged_job")
-        waiting["disposition"] = "checked_" + merged["verdict"]
-    record["reviews"].append(ver_entry)
-    action, value = _next_step(record["reviews"], candidate, prepared, specialists=record.get("specialists", 1))
-    if action in {"verify", "repair"} and digest(value) != cand_hash and digest(value) in _seen_candidates(record, candidate, prepared):
-        return "hold", ("verification", "repeated_repair")
-    return action, value
+    return _record_review_and_step(record, candidate, prepared, ver_entry, waiting=waiting)
 
 
 def _enter_specialist_budget_hold(record: dict, waiting: dict | None, requests: ReviewRequests):
@@ -2103,7 +2129,7 @@ def _recover_specialist_inconsistency(
 def _run_pending_specialist_reasks(reviewer_factory, reviewer, candidate, prepared, record, requests,
                                    *, waiting=None, cand_hash: str, ctx: dict):
     """Drain all queued inconsistent specialists in `pending_specialist_wave`, up to budget."""
-    seen = _seen_candidates(record, candidate, prepared)
+    seen: set[str] | None = None
     while "pending_specialist_wave" in record:
         reask_state = requests.state["validation_reask"]
         if reask_state is not None and reask_state["response"] is not None:
@@ -2125,6 +2151,8 @@ def _run_pending_specialist_reasks(reviewer_factory, reviewer, candidate, prepar
         if reask_exc is not None:
             record.pop("pending_specialist_wave", None)
             if requests.state["reserved"] > trigger_req:
+                if seen is None:
+                    seen = _seen_candidates(record, candidate, prepared)
                 try:
                     return _handle_inconsistent_review(
                         "verify", candidate, prepared, record, requests, reask_exc,
@@ -2156,12 +2184,7 @@ def _run_pending_specialist_reasks(reviewer_factory, reviewer, candidate, prepar
             return _enter_specialist_budget_hold(record, waiting, requests)
         wave["failed_specialist"] = remaining[0]
         wave["pending_specialists"] = remaining[1:]
-        requests.state["validation_reask"] = {
-            "trigger": trigger_req,
-            "attempts": [],
-            "response": None,
-            "transport_failed": False,
-        }
+        requests.state["validation_reask"] = _new_validation_reask(trigger_req)
         requests.persist()
     raise AnalysisError("Pending specialist wave ended unexpectedly", code="app.damaged_job")
 
@@ -2193,7 +2216,7 @@ def _concise_worker_retry(
     """Run one durable concise retry on the main thread when a parallel worker truncated."""
     use_factory = reviewer_factory is not None
     rev = reviewer_factory() if use_factory else reviewer
-    if rev is None or not _supports_kwarg(rev.review, "concise_retry"):
+    if rev is None or not supports_kwarg(rev.review, "concise_retry"):
         if use_factory and hasattr(rev, "close"):
             rev.close()
         return None, None
@@ -2209,21 +2232,14 @@ def _concise_worker_retry(
     if specialist is not None:
         kwargs["specialist"] = specialist
     issue = _issue_for_review("verify" if is_verify else "review", candidate, prepared)
-    if issue is not None and _supports_kwarg(rev.review, "issue"):
+    if issue is not None and supports_kwarg(rev.review, "issue"):
         kwargs["issue"] = issue
 
     def _invoke():
         return rev.review(copy.deepcopy(candidate), copy.deepcopy(prepared["packet"]), **kwargs)
 
     try:
-        if use_factory and hasattr(rev, "__enter__") and hasattr(rev, "__exit__"):
-            with rev:
-                return _invoke(), None
-        try:
-            return _invoke(), None
-        finally:
-            if use_factory and hasattr(rev, "close"):
-                rev.close()
+        return _invoke_reviewer(rev, use_factory, _invoke), None
     except Exception as exc:
         return None, exc
 
@@ -2267,13 +2283,12 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
     inconsistent = [(idx, exc) for idx, exc in enumerate(excs)
                     if isinstance(exc, review.InconsistentReview) and (s_used_list[idx] > 0 or idx in spec_req_overrides)]
     if not inconsistent:
-        running = base_offset
-        by_spec = {}
         max_req = requests.state["reserved"]
-        for idx, (spec, used, res) in enumerate(zip(review.SPECIALISTS, s_used_list, results)):
-            running += used
-            req_num = spec_req_overrides.get(idx, max(1, min(max_req, running)))
-            by_spec[spec] = (req_num, res)
+        raw_reqs = _specialist_request_numbers(base_offset, s_used_list, max_req)
+        by_spec = {
+            spec: (spec_req_overrides.get(idx, req), res)
+            for idx, (spec, req, res) in enumerate(zip(review.SPECIALISTS, raw_reqs, results))
+        }
         return _finish_specialist_wave(
             by_spec, candidate, prepared, record, cand_hash, max_req, ctx, waiting, reasked=False,
         )
@@ -2302,43 +2317,25 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
             waiting=waiting, cand_hash=cand_hash, ctx=ctx,
         )
 
-    running = base_offset
-    wave_reqs: list[int] = []
-    for idx, used in enumerate(s_used_list):
-        running += used
-        wave_reqs.append(spec_req_overrides.get(idx, max(1, min(requests.state["reserved"], running))))
+    raw_reqs = _specialist_request_numbers(base_offset, s_used_list, requests.state["reserved"])
+    wave_reqs = [spec_req_overrides.get(idx, req) for idx, req in enumerate(raw_reqs)]
     ordered_inconsistent = sorted(inconsistent, key=lambda pair: (wave_reqs[pair[0]], pair[0]))
     can_reask = requests.state["reserved"] < requests.max_requests
     trigger_pos = ordered_inconsistent[-1][0]
+    mode = prepared.get("mode", "story")
     proposals = record.setdefault("untrusted_proposals", [])
     for idx, _exc in ordered_inconsistent:
         req_num = wave_reqs[idx]
         requests.state["inconsistent_requests"].append(req_num)
-        proposals.append({
-            "error": review.INCONSISTENT_VERDICT,
-            "request": req_num,
-            "stage": "verify",
-            "mode": prepared.get("mode", "story"),
-            "candidate_before_hash": cand_hash,
-            "candidate_after_hash": None,
-            "context": copy.deepcopy(ctx),
-            "changed_fields": [],
-            "repair": None,
-            "accepted": False,
-            "disposition": "unusable",
-            "reask_trigger": bool(can_reask and idx == trigger_pos),
-            "reask_response": False,
-        })
+        proposals.append(_untrusted_proposal_event(
+            req_num, "verify", mode, cand_hash, copy.deepcopy(ctx),
+            reask_trigger=bool(can_reask and idx == trigger_pos),
+        ))
     if not can_reask:
         return _enter_specialist_budget_hold(record, waiting, requests)
 
     trigger_req = wave_reqs[trigger_pos]
-    requests.state["validation_reask"] = {
-        "trigger": trigger_req,
-        "attempts": [],
-        "response": None,
-        "transport_failed": False,
-    }
+    requests.state["validation_reask"] = _new_validation_reask(trigger_req)
     failed_set = {idx for idx, _ in ordered_inconsistent}
     completed = [
         {
@@ -2433,84 +2430,27 @@ def _parallel_initial_review(reviewer_factory, candidate, prepared, record, requ
     cand_hash = digest(candidate)
     ctx = _context(prepared, record["policy_hash"])
 
-    if specialists == len(review.SPECIALISTS):
-        total_slots = 1 + len(review.SPECIALISTS)
-        for _ in range(total_slots):
-            requests.callback()(1)
-        obs_rev = _WorkerRequestObserver(lock, shared_used, total_slots)
-        obs_specs = [_WorkerRequestObserver(lock, shared_used, total_slots) for _ in review.SPECIALISTS]
-        with ThreadPoolExecutor(max_workers=total_slots) as pool:
-            fut_rev = pool.submit(_call_reviewer_worker, reviewer_factory, candidate, prepared, obs_rev, is_verify=False)
-            fut_specs = [
-                pool.submit(_call_reviewer_worker, reviewer_factory, candidate, prepared, obs, is_verify=True, specialist=spec)
-                for spec, obs in zip(review.SPECIALISTS, obs_specs)
-            ]
-            rev_res, rev_exc = fut_rev.result()
-            spec_outcomes = [fut.result() for fut in fut_specs]
-
-        r_used = obs_rev.used
-        s_used_list = [obs.used for obs in obs_specs]
-        total_s_used = sum(s_used_list)
-        requests.actual += r_used + total_s_used - total_slots
-        requests.state["reserved"] = base_reserved + r_used + total_s_used
-        rev_req = base_reserved + r_used
-        rev_retried = False
-        if (
-            rev_exc is not None
-            and getattr(rev_exc, "code", None) == "review.truncated"
-            and requests.state["reserved"] < requests.max_requests
-        ):
-            retry_res, retry_exc = _concise_worker_retry(
-                reviewer_factory, reviewer, candidate, prepared, requests, is_verify=False,
-            )
-            if retry_res is not None or retry_exc is not None:
-                rev_res, rev_exc = retry_res, retry_exc
-                rev_req = requests.state["reserved"]
-                rev_retried = True
-        if rev_exc is not None:
-            if isinstance(rev_exc, review.InconsistentReview) and r_used > 0:
-                step = _handle_inconsistent_review(
-                    "review", candidate, prepared, record, requests, rev_exc,
-                    _seen_candidates(record, candidate, prepared), None, correction=False,
-                )
-                return ("review", candidate) if step[0] == "reask" else step
-            requests.persist()
-            raise rev_exc
-
-        rev_entry = {"stage": "review", "candidate_hash": cand_hash,
-                     "request": rev_req, "result": rev_res, **ctx}
-        record["reviews"].append(rev_entry)
-        seen = _seen_candidates(record, candidate, prepared)
-        action, value = _next_step(record["reviews"], candidate, prepared, specialists=specialists)
-        if action in {"verify", "repair"} and digest(value) != cand_hash and digest(value) in seen:
-            action, value = "hold", ("review", "repeated_repair")
-
-        if not (action == "verify" and digest(value) == cand_hash):
-            return action, value
-
-        on_verify()
-        if rev_retried:
-            return "verify", value
-        return _resolve_specialist_wave(
-            spec_outcomes, s_used_list, candidate, prepared, record, requests,
-            base_offset=base_reserved + r_used, cand_hash=cand_hash, ctx=ctx,
-            on_non_inconsistent=save_verify, reviewer_factory=reviewer_factory, reviewer=reviewer,
-        )
-
-    requests.callback()(1)
-    requests.callback()(1)
-    obs_rev = _WorkerRequestObserver(lock, shared_used, 2)
-    obs_ver = _WorkerRequestObserver(lock, shared_used, 2)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    multi = specialists == len(review.SPECIALISTS)
+    spec_names = review.SPECIALISTS if multi else (None,)
+    total_slots = 1 + len(spec_names)
+    for _ in range(total_slots):
+        requests.callback()(1)
+    obs_rev = _WorkerRequestObserver(lock, shared_used, total_slots)
+    obs_specs = [_WorkerRequestObserver(lock, shared_used, total_slots) for _ in spec_names]
+    with ThreadPoolExecutor(max_workers=total_slots) as pool:
         fut_rev = pool.submit(_call_reviewer_worker, reviewer_factory, candidate, prepared, obs_rev, is_verify=False)
-        fut_ver = pool.submit(_call_reviewer_worker, reviewer_factory, candidate, prepared, obs_ver, is_verify=True)
+        fut_specs = [
+            pool.submit(_call_reviewer_worker, reviewer_factory, candidate, prepared, obs, is_verify=True, specialist=spec)
+            for spec, obs in zip(spec_names, obs_specs)
+        ]
         rev_res, rev_exc = fut_rev.result()
-        ver_res, ver_exc = fut_ver.result()
+        spec_outcomes = [fut.result() for fut in fut_specs]
 
-    r_used, v_used = obs_rev.used, obs_ver.used
-    requests.actual += r_used + v_used - 2
-    requests.state["reserved"] = base_reserved + r_used + v_used
+    r_used = obs_rev.used
+    s_used_list = [obs.used for obs in obs_specs]
+    total_s_used = sum(s_used_list)
+    requests.actual += r_used + total_s_used - total_slots
+    requests.state["reserved"] = base_reserved + r_used + total_s_used
     rev_req = base_reserved + r_used
     rev_retried = False
     if (
@@ -2535,20 +2475,25 @@ def _parallel_initial_review(reviewer_factory, candidate, prepared, record, requ
         requests.persist()
         raise rev_exc
 
-    rev_entry = {"stage": "review", "candidate_hash": cand_hash,
-                 "request": rev_req, "result": rev_res, **ctx}
-    record["reviews"].append(rev_entry)
-    seen = _seen_candidates(record, candidate, prepared)
-    action, value = _next_step(record["reviews"], candidate, prepared, specialists=specialists)
-    if action in {"verify", "repair"} and digest(value) != cand_hash and digest(value) in seen:
-        action, value = "hold", ("review", "repeated_repair")
-
+    rev_entry = {"stage": "review", "candidate_hash": cand_hash, "request": rev_req, "result": rev_res, **ctx}
+    action, value = _record_review_and_step(
+        record, candidate, prepared, rev_entry, specialists=specialists, stage_label="review",
+    )
     if not (action == "verify" and digest(value) == cand_hash):
         return action, value
 
     on_verify()
     if rev_retried:
         return "verify", value
+    if multi:
+        return _resolve_specialist_wave(
+            spec_outcomes, s_used_list, candidate, prepared, record, requests,
+            base_offset=base_reserved + r_used, cand_hash=cand_hash, ctx=ctx,
+            on_non_inconsistent=save_verify, reviewer_factory=reviewer_factory, reviewer=reviewer,
+        )
+
+    ver_res, ver_exc = spec_outcomes[0]
+    v_used = s_used_list[0]
     ver_req = base_reserved + r_used + v_used
     if (
         ver_exc is not None
@@ -2571,13 +2516,44 @@ def _parallel_initial_review(reviewer_factory, candidate, prepared, record, requ
         save_verify()
         raise ver_exc
 
-    ver_entry = {"stage": "verification", "candidate_hash": cand_hash,
-                 "request": ver_req, "result": ver_res, **ctx}
-    record["reviews"].append(ver_entry)
-    action, value = _next_step(record["reviews"], candidate, prepared, specialists=specialists)
-    if action in {"verify", "repair"} and digest(value) != cand_hash and digest(value) in _seen_candidates(record, candidate, prepared):
-        return "hold", ("verification", "repeated_repair")
-    return action, value
+    ver_entry = {"stage": "verification", "candidate_hash": cand_hash, "request": ver_req, "result": ver_res, **ctx}
+    return _record_review_and_step(
+        record, candidate, prepared, ver_entry, specialists=specialists, stage_label="verification",
+    )
+
+
+def _step_specialist_verify(reviewer_factory, reviewer, candidate, prepared, record, requests, *,
+                            specialists: int = 3, parallel_verify: bool = True):
+    """Run or resume a multi-specialist verification pass within budget."""
+    if record.get("pending_hold") == "specialist_budget":
+        return "hold", ("verification", "specialist_budget")
+    if _pending_reask(record, "verify", candidate, prepared):
+        reask_factory = reviewer_factory if (parallel_verify and reviewer_factory is not None) else None
+        if record.get("pending_specialist_wave"):
+            if (
+                requests.state["reserved"] < requests.max_requests
+                and (reask_factory is not None or (reviewer is not None and supports_kwarg(reviewer.review, "specialist")))
+            ):
+                return _resume_specialist_reask(
+                    reask_factory, reviewer, candidate, prepared, record, requests,
+                )
+            return "hold", ("verification", "specialist_budget")
+        if requests.state["reserved"] < requests.max_requests:
+            return advance_review(reviewer, "verify", candidate, prepared, record, requests)
+        return "hold", ("verification", "specialist_budget")
+    if requests.state["reserved"] + len(review.SPECIALISTS) > requests.max_requests:
+        return "hold", ("verification", "specialist_budget")
+    if parallel_verify and reviewer_factory is not None:
+        return _parallel_specialist_verify(
+            reviewer_factory, candidate, prepared, record, requests,
+            reviewer=reviewer, specialists=specialists,
+        )
+    if reviewer is not None and supports_kwarg(reviewer.review, "specialist"):
+        return _sequential_specialist_verify(
+            reviewer, candidate, prepared, record, requests,
+            specialists=specialists,
+        )
+    return "hold", ("verification", "specialist_budget")
 
 
 def _has_specialist_evidence(rec: dict, cand_hash: str, required: int, *, verdict_name: str | None = None) -> bool:
@@ -2743,12 +2719,10 @@ def process_item(config, store, row, writer, reviewer, observed=None, *, allow_n
         stage = job["stage"] if same else "review"
         fresh_prepared = {
             key: prepared[key]
-            for key in ("mode", "candidate", "packet", "coverage", "candidate_hash", "source_hash", "coverage_hash", "binding_hash")
+            for key in ("mode", "candidate", "packet", "coverage", "candidate_hash", "source_hash", "coverage_hash",
+                        "binding_hash", "dirauth_users", "tor_core_users")
+            if key in prepared
         }
-        if "dirauth_users" in prepared:
-            fresh_prepared["dirauth_users"] = prepared["dirauth_users"]
-        if "tor_core_users" in prepared:
-            fresh_prepared["tor_core_users"] = prepared["tor_core_users"]
         fresh = _new_record(row, record["writer"], policy_hash=policy, prepared=fresh_prepared)
         # A coverage change invalidates old reviews, not the request budget of
         # this source revision and policy. Explicit operator retry starts afresh.
@@ -2884,38 +2858,11 @@ def process_item(config, store, row, writer, reviewer, observed=None, *, allow_n
                             if target_id is not None
                             else ("hold", ("verification", "model_hold"))
                         )
-                    elif record.get("pending_hold") == "specialist_budget":
-                        action, value = "hold", ("verification", "specialist_budget")
-                    elif _pending_reask(record, stage, candidate, prepared):
-                        reask_factory = reviewer_factory if (parallel_verify and reviewer_factory is not None) else None
-                        if record.get("pending_specialist_wave"):
-                            if (
-                                requests.state["reserved"] < requests.max_requests
-                                and (reask_factory is not None or _supports_kwarg(reviewer.review, "specialist"))
-                            ):
-                                action, value = _resume_specialist_reask(
-                                    reask_factory, reviewer, candidate, prepared, record, requests,
-                                )
-                            else:
-                                action, value = "hold", ("verification", "specialist_budget")
-                        elif requests.state["reserved"] < requests.max_requests:
-                            action, value = advance_review(reviewer, stage, candidate, prepared, record, requests)
-                        else:
-                            action, value = "hold", ("verification", "specialist_budget")
-                    elif requests.state["reserved"] + len(review.SPECIALISTS) > requests.max_requests:
-                        action, value = "hold", ("verification", "specialist_budget")
-                    elif parallel_verify and reviewer_factory is not None:
-                        action, value = _parallel_specialist_verify(
-                            reviewer_factory, candidate, prepared, record, requests,
-                            reviewer=reviewer, specialists=effective_specialists,
-                        )
-                    elif _supports_kwarg(reviewer.review, "specialist"):
-                        action, value = _sequential_specialist_verify(
-                            reviewer, candidate, prepared, record, requests,
-                            specialists=effective_specialists,
-                        )
                     else:
-                        action, value = "hold", ("verification", "specialist_budget")
+                        action, value = _step_specialist_verify(
+                            reviewer_factory, reviewer, candidate, prepared, record, requests,
+                            specialists=effective_specialists, parallel_verify=parallel_verify,
+                        )
                 else:
                     action, value = advance_review(reviewer, stage, candidate, prepared, record, requests)
             except review.ReviewLimitReached as exc:
@@ -2972,29 +2919,37 @@ def _valid_coverage_entry(entry: object) -> bool:
     )
 
 
+def _cov_key(entry: dict) -> tuple[str, str | None, bool]:
+    updated_at = entry.get("updated_at") if isinstance(entry.get("updated_at"), str) else None
+    return (entry["id"], updated_at, bool(entry.get("retracted")))
+
+
 def _new_coverage(old_coverage, current_coverage) -> list[dict]:
     old_recent = old_coverage.get("recent") if isinstance(old_coverage, dict) else None
-    seen = {
-        (e["id"], e.get("updated_at") if isinstance(e.get("updated_at"), str) else None, bool(e.get("retracted")))
-        for e in (old_recent if isinstance(old_recent, list) else ())
-        if _valid_coverage_entry(e)
-    }
+    seen = {_cov_key(e) for e in (old_recent if isinstance(old_recent, list) else ()) if _valid_coverage_entry(e)}
     curr_recent = current_coverage.get("recent") if isinstance(current_coverage, dict) else None
     out = []
     for e in (curr_recent if isinstance(curr_recent, list) else ()):
         if not _valid_coverage_entry(e):
             continue
-        retracted = bool(e.get("retracted"))
-        updated_at = e.get("updated_at") if isinstance(e.get("updated_at"), str) else None
-        if (e["id"], updated_at, retracted) not in seen:
-            out.append({"id": e["id"], "title": e["title"], "updated_at": updated_at, **({"retracted": True} if retracted else {})})
+        cid, updated_at, retracted = _cov_key(e)
+        if (cid, updated_at, retracted) not in seen:
+            out.append({"id": cid, "title": e["title"], "updated_at": updated_at, **({"retracted": True} if retracted else {})})
     return out
 
 
 def _check_approval(config, store, item_id: str) -> tuple[dict, tuple | None]:
-    def _refuse(reason: str, editorial_failures=(), new_coverage=()):
-        return {"eligible": False, "reason": reason, "hash": None,
-                "editorial_failures": list(editorial_failures), "new_coverage": list(new_coverage)}, None
+    editorial_failures: list[str] = []
+    new_coverage: list[dict] = []
+
+    def _refuse(reason: str, *, include_details: bool = True):
+        return {
+            "eligible": False,
+            "reason": reason,
+            "hash": None,
+            "editorial_failures": list(editorial_failures) if include_details else [],
+            "new_coverage": list(new_coverage) if include_details else [],
+        }, None
 
     item_row = store.db.execute(f"SELECT {ITEM_SAFE_COLUMNS} FROM items WHERE id=?", (item_id,)).fetchone()
     job, draft, saved_env, record = _load_job(store.db, item_id)
@@ -3020,19 +2975,19 @@ def _check_approval(config, store, item_id: str) -> tuple[dict, tuple | None]:
     policy = review.policy_hash(config)
     if (job["policy_hash"] != policy or record.get("policy_hash") != policy
             or any(entry.get("policy_hash") != policy for entry in reviews)):
-        return _refuse("An earlier review policy or packet reviewed it; retry it", editorial_failures)
+        return _refuse("An earlier review policy or packet reviewed it; retry it")
     try:
         prepared = _prepare(store, config, row, draft, job["prepared_at"])
     except Exception:
-        return _refuse("Its story or sources changed since the review; retry it", editorial_failures)
+        return _refuse("Its story or sources changed since the review; retry it")
     if prepared["locked"]:
-        return _refuse("Its story is editorially locked", editorial_failures)
+        return _refuse("Its story is editorially locked")
     held_prepared = record.get("prepared")
     if not isinstance(held_prepared, dict):
-        return _refuse("Saved review record cannot be read", editorial_failures)
+        return _refuse("Saved review record cannot be read")
     new_coverage = _new_coverage(held_prepared.get("coverage"), prepared["coverage"])
     if prepared["packet"]["missing_sources"]:
-        return _refuse("Final review held: " + HOLDS["missing_sources"], editorial_failures, new_coverage)
+        return _refuse("Final review held: " + HOLDS["missing_sources"])
     saved_binding = saved_env.get("binding") if isinstance(saved_env.get("binding"), dict) else {}
     try:
         stale_binding = (
@@ -3045,60 +3000,59 @@ def _check_approval(config, store, item_id: str) -> tuple[dict, tuple | None]:
                                *(["mode"] if "mode" in saved_binding else [])))
         )
     except (TypeError, KeyError, AttributeError):
-        return _refuse("Saved review record cannot be read", editorial_failures, new_coverage)
+        return _refuse("Saved review record cannot be read")
     if stale_binding:
-        return _refuse("Its story or sources changed since the review; retry it", editorial_failures, new_coverage)
+        return _refuse("Its story or sources changed since the review; retry it")
     if any(entry.get("source_hash") != prepared["source_hash"] for entry in reviews):
-        return _refuse("An earlier review policy or packet reviewed it; retry it", editorial_failures, new_coverage)
+        return _refuse("An earlier review policy or packet reviewed it; retry it")
     is_update = prepared.get("mode") == "update"
     try:
         validated = [review.validate_review(entry["result"], prepared["packet"],
                                             update=is_update, coverage=held_prepared.get("coverage"))
                      for entry in reviews]
     except (AnalysisError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        return _refuse("Saved review record cannot be read", editorial_failures, new_coverage)
+        return _refuse("Saved review record cannot be read")
     if any(result["criteria"]["new_information"]["outcome"] != "pass" for result in validated):
-        return _refuse("A review failed new_information (already covered); dismiss it", editorial_failures, new_coverage)
+        return _refuse("A review failed new_information (already covered); dismiss it")
     candidate = record.get("candidate")
     try:
         candidate_mod.validate_approved(prepared["candidate"], candidate, "update" if is_update else "story")
     except candidate_mod.ReviewRequired as exc:
         msg = ("No fresh verification reviewed this exact text"
                if "complete public candidate" in str(exc) else "Saved review record cannot be read")
-        return _refuse(msg, editorial_failures, new_coverage)
+        return _refuse(msg)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        return _refuse("Saved review record cannot be read", editorial_failures, new_coverage)
+        return _refuse("Saved review record cannot be read")
     candidate_hash = digest(candidate)
     reviews_of_text = [(entry, result) for entry, result in zip(reviews, validated) if entry.get("candidate_hash") == candidate_hash]
     if not any(entry.get("stage") == "verification" for entry, _ in reviews_of_text):
-        return _refuse("No fresh verification reviewed this exact text", editorial_failures, new_coverage)
+        return _refuse("No fresh verification reviewed this exact text")
     failed_facts = [
         name for name in review.CRITERIA
         if name not in review.EDITORIAL_CRITERIA
         and any(result["criteria"][name]["outcome"] != "pass" for _, result in reviews_of_text)
     ]
     if failed_facts:
-        return _refuse(f"A review failed {', '.join(failed_facts)}; dismiss or retry it", editorial_failures, new_coverage)
+        return _refuse(f"A review failed {', '.join(failed_facts)}; dismiss or retry it")
     try:
         if (record.get("verified_facts") is not True or not _verified(reviews)
                 or any(not result["criteria"]["source_support"]["source_refs"] for _, result in reviews_of_text)):
-            return _refuse("No fresh verification with cited sources approved the facts; retry or dismiss it",
-                           editorial_failures, new_coverage)
+            return _refuse("No fresh verification with cited sources approved the facts; retry or dismiss it")
         if held := review.final_holds(candidate, prepared):
-            return _refuse("Final review held: " + HOLDS[held[0]], editorial_failures, new_coverage)
+            return _refuse("Final review held: " + HOLDS[held[0]])
         if not review.release_labels_match_state(candidate):
-            return _refuse("Final review held: " + HOLDS["release_labels"], editorial_failures, new_coverage)
+            return _refuse("Final review held: " + HOLDS["release_labels"])
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        return _refuse("Saved review record cannot be read", editorial_failures, new_coverage)
+        return _refuse("Saved review record cannot be read")
     if not editorial_failures:
-        return _refuse("Only a held news-value dispute can be approved", editorial_failures, new_coverage)
+        return _refuse("Only a held news-value dispute can be approved")
     try:
         validate_review_state(record, "held", record.get("candidate", saved_env.get("candidate")), saved_env)
         needs_check = proposal_needs_check(record)
     except (AnalysisError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        return _refuse("Saved proposal or review state cannot be read")
+        return _refuse("Saved proposal or review state cannot be read", include_details=False)
     if needs_check:
-        return _refuse("An untrusted proposal still needs a fresh valid review")
+        return _refuse("An untrusted proposal still needs a fresh valid review", include_details=False)
     exact_entries = [entry for entry, _ in reviews_of_text]
     approval_hash = digest(["approve-as-reviewed", prepared["binding_hash"], candidate_hash, policy, digest(exact_entries)])
     return {"eligible": True, "reason": None, "hash": approval_hash,

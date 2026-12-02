@@ -14,7 +14,10 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from helpers import DATE, ROOT, ApprovingReviewer, _ClientBase, _meter_request, analysis, load_evaluator, make_config, verdict, write_toml
+from helpers import (
+    DATE, ROOT, ApprovingReviewer, ScriptedReviewer, Writer, _ClientBase, _meter_request,
+    analysis, load_evaluator, make_config, verdict, write_toml,
+)
 from onionflash import review_gate
 from onionflash.config import DEFAULTS
 from onionflash.review import CRITERIA, RELEASE_ISSUE, _packet_refs, final_holds, release_labels_match_state, validate_review
@@ -1181,62 +1184,35 @@ def test_evaluate_review_specialists_initial_reask_and_low_budget_hold(evaluatio
     lock = threading.Lock()
     calls = []
 
-    class _InitialReaskReviewer(_ClientBase):
-        """Raise InconsistentReview on first initial review, then approve on validation reask and specialists."""
+    def _initial_reask_step(_cand, _packet, *, verification=False, update=False,
+                            specialist=None, validation_error=None, **_kw):
+        with lock:
+            calls.append((verification, specialist, validation_error))
+        if not verification and validation_error is None:
+            raise review_mod.InconsistentReview()
+        return verdict("approve", update=update)
 
-        last_decoded = None
-
-        def __init__(self, *args, **kwargs):
-            """Accept standard evaluation reviewer initialization args."""
-            pass
-
-        def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
-                   specialist=None, validation_error=None, on_request=None):
-            """Handle initial reask and specialist verification calls."""
-            if on_request:
-                on_request(1)
-            with lock:
-                calls.append((verification, specialist, validation_error))
-            if not verification and validation_error is None:
-                raise review_mod.InconsistentReview()
-            if validation_error is not None and on_request and hasattr(on_request, "response_received"):
-                on_request.response_received()
-            return verdict("approve", update=update)
-
-    monkeypatch.setattr(module, "EvaluationReviewer", _InitialReaskReviewer)
+    monkeypatch.setattr(module, "EvaluationReviewer", ScriptedReviewer.cls_for(_initial_reask_step))
     res_reask = module.evaluate(config, [clean_case], tmp_path / "reask.jsonl", specialists=3)
     assert res_reask["errors"] == 0 and res_reask["matched"] == 1
     assert any(err == review_mod.INCONSISTENT_VERDICT for _, _, err in calls)
 
     # 2) If stage=='verify' in specialist mode cannot fit all specialists within MAX_SPECIALIST_REVIEW_REQUESTS, hold fail-closed.
-    class _LoopingRepairReviewer(_ClientBase):
-        """Force one verify repair so the next verify wave lacks specialist budget."""
-
-        last_decoded = None
-
-        def __init__(self, *args, **kwargs):
-            """Accept standard evaluation reviewer initialization args."""
-            pass
-
-        def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
-                   specialist=None, validation_error=None, on_request=None):
-            """Return majority verify revision on first wave so follow-up wave hits specialist budget cap."""
-            if on_request:
-                on_request(1)
-            if not verification:
-                return verdict("approve", update=update)
-            if specialist in {"grounding_status", "attribution_scope_advice"}:
-                return verdict(
-                    "revise",
-                    criterion="scope_timing",
-                    reason="Refine summary detail.",
-                    repair={"why_it_matters": "Operator note revision."},
-                )
+    def _looping_repair_step(_cand, _packet, *, verification=False, update=False, specialist=None, **_kw):
+        if not verification:
             return verdict("approve", update=update)
+        if specialist in {"grounding_status", "attribution_scope_advice"}:
+            return verdict(
+                "revise",
+                criterion="scope_timing",
+                reason="Refine summary detail.",
+                repair={"why_it_matters": "Operator note revision."},
+            )
+        return verdict("approve", update=update)
 
     monkeypatch.setattr(gate_mod, "MAX_SPECIALIST_REVIEW_REQUESTS", 6)
     monkeypatch.setattr(module, "MAX_SPECIALIST_REVIEW_REQUESTS", 6, raising=False)
-    monkeypatch.setattr(module, "EvaluationReviewer", _LoopingRepairReviewer)
+    monkeypatch.setattr(module, "EvaluationReviewer", ScriptedReviewer.cls_for(_looping_repair_step))
     res_low = module.evaluate(config, [clean_case], tmp_path / "low_budget.jsonl", specialists=3)
     assert res_low["errors"] == 0 and res_low["matched"] == 0
     assert res_low["holds"].get("held.verification.specialist_budget") == 1
@@ -1272,31 +1248,24 @@ def test_evaluate_parallel_concurrency_matches_sequential(tmp_path, monkeypatch)
         def __init__(self, *args, **kwargs):
             pass
 
-        def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
-                   specialist=None, validation_error=None, on_request=None):
-            if on_request:
-                on_request(1)
-            if review_barrier is not None:
-                review_barrier.wait()
-            return verdict("approve", update=update)
+    def _par_rev_step(*_a, update=False, **_kw):
+        if review_barrier is not None:
+            review_barrier.wait()
+        return verdict("approve", update=update)
 
-    class _FakeWriter(_ClientBase):
-        def __init__(self, *args, **kwargs):
-            pass
+    def _par_draft(incoming, _prior=None):
+        nonlocal draft_calls
+        with draft_lock:
+            draft_calls += 1
+        return analysis(
+            title=incoming["title"],
+            summary=incoming["content"],
+            why_it_matters="",
+            evidence=[incoming["content"][:40]],
+        )
 
-        def analyze(self, item, prior=None):
-            nonlocal draft_calls
-            with draft_lock:
-                draft_calls += 1
-            return analysis(
-                title=item["title"],
-                summary=item["content"],
-                why_it_matters="",
-                evidence=[item["content"][:40]],
-            )
-
-    monkeypatch.setattr(module, "EvaluationReviewer", _FakeRev)
-    monkeypatch.setattr(module, "Analyzer", _FakeWriter)
+    monkeypatch.setattr(module, "EvaluationReviewer", ScriptedReviewer.cls_for(_par_rev_step))
+    monkeypatch.setattr(module, "Analyzer", Writer.cls_for(_par_draft))
 
     seq_out = tmp_path / "seq.jsonl"
     par_out = tmp_path / "par.jsonl"
@@ -1353,27 +1322,8 @@ def test_evaluate_parallel_preserves_shared_writer_errors_deadline_summary_and_s
     cases = module.expand(corpus)[:2]
     shared_pair = [{**cases[0], "id": "err-a"}, {**cases[0], "id": "err-b"}]
 
-    class _FakeRev(_ClientBase):
-        last_decoded = None
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def review(self, cand, packet, *, coverage=None, verification=False, issue=None, update=False,
-                   specialist=None, validation_error=None, on_request=None):
-            if on_request:
-                on_request(1)
-            return verdict("approve", update=update)
-
-    class _TypeErrorWriter(_ClientBase):
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def analyze(self, item, prior=None):
-            raise TypeError("boom type error")
-
-    monkeypatch.setattr(module, "EvaluationReviewer", _FakeRev)
-    monkeypatch.setattr(module, "Analyzer", _TypeErrorWriter)
+    monkeypatch.setattr(module, "EvaluationReviewer", ScriptedReviewer.cls_for(lambda *_a, update=False, **_kw: verdict("approve", update=update)))
+    monkeypatch.setattr(module, "Analyzer", Writer.cls_for(lambda *_a: (_ for _ in ()).throw(TypeError("boom type error"))))
 
     err_out = tmp_path / "shared_err.jsonl"
     err_res = module.evaluate(config, shared_pair, err_out, draft=True, concurrency=2)

@@ -8,11 +8,11 @@ import pytest
 from helpers import (
     DATE, DEFAULTS, LATER, FakeClient, Response, Reviewer, Writer, analysis, decision_codes,
     enrich_with_client, gitlab_source, gql_note, gql_notes_response, insert_approval, item_row,
-    list_rss, make_config, make_note, pending, public_dns, run_gate, seed_source_story, source,
+    list_rss, make_config, make_note, patch_job, pending, public_dns, run_gate, seed_source_story, source,
     verdict,
 )
 from onionflash import (
-    analyze, candidate as candidate_mod, collect, comments, editorial, llm, rejection, review,
+    analyze, candidate as candidate_mod, collect, comments, llm, rejection, review,
     review_gate, source_packet,
 )
 from onionflash.schema import CATEGORIES, CONFIDENCES, STATES
@@ -910,10 +910,7 @@ def test_mandatory_revise_verification_paths_and_legacy_review_job_compat(tmp_pa
         rec_obj.pop("hold_reason", None)
         with store.db:
             store.db.execute("UPDATE items SET status='pending', attempts=0 WHERE id=?", (r4["id"],))
-            store.db.execute(
-                "UPDATE review_jobs SET stage='verify', envelope_json=?, record_json=? WHERE item_id=?",
-                (json.dumps(env_obj), json.dumps(rec_obj), r4["id"]),
-            )
+        patch_job(store, r4["id"], stage="verify", envelope=env_obj, record=rec_obj)
         assert review_gate.approval(cfg, store, r4["id"])["eligible"] is False
         requeued = item_row(store, r4)
         res4 = run_gate(cfg, store, requeued, Writer(draft), Reviewer(verdict(), verdict()), LATER)
