@@ -49,7 +49,7 @@ from .nondeterministic.prompts import (
 )
 from .transport import FetchError, HttpClient
 from .util import (
-    LIST_ARCHIVE_HOST, _url_host, digest, effective_authority, gitlab_repo_name,
+    LIST_ARCHIVE_HOST, _url_host, advisory_ids, digest, effective_authority, gitlab_repo_name,
     mandatory_news_rule, normalize_evidence as _plain, saved_object, software_from_url,
     tag_enrichment_kind,
 )
@@ -132,33 +132,18 @@ POLISH_SCHEMA = {
     "required": ["title", "summary", "why_it_matters"],
 }
 POLISH_PROMPT = build_polish_prompt()
+_METADATA_IMPACT_FIELDS = ("category", "priority", "confidence", "state", "products", "tags", "why_it_matters")
 METADATA_IMPACT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "properties": {
-        "category": {"type": "string", "enum": CATEGORIES},
-        "priority": {"type": "string", "enum": PRIORITIES},
-        "confidence": {"type": "string", "enum": CONFIDENCES},
-        "state": {"type": "string", "enum": STATES},
-        "products": {
-            "type": "array",
-            "items": {"type": "string", "enum": PRODUCTS},
-            "maxItems": 5,
-        },
-        "tags": {
-            "type": "array",
-            "items": {"type": "string", "enum": CATEGORIES},
-            "maxItems": 8,
-        },
-        "why_it_matters": {"type": "string", "maxLength": 500},
-    },
-    "required": ["category", "priority", "confidence", "state", "products", "tags", "why_it_matters"],
+    "properties": {k: SCHEMA["properties"][k] for k in _METADATA_IMPACT_FIELDS},
+    "required": list(_METADATA_IMPACT_FIELDS),
 }
 METADATA_IMPACT_PROMPT = build_metadata_impact_prompt()
 IMPACT_REASK_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "properties": {"why_it_matters": {"type": "string", "maxLength": 500}},
+    "properties": {"why_it_matters": SCHEMA["properties"]["why_it_matters"]},
     "required": ["why_it_matters"],
 }
 IMPACT_REASK_PROMPT = build_impact_reask_prompt()
@@ -269,6 +254,25 @@ def _row_comments_truncated(row: dict, item: dict | None) -> bool:
     return False
 
 
+def _validate_writer_options(
+    best_of: object,
+    quote_digest: object,
+    metadata_impact_pass: object = False,
+    *,
+    allow_none_quote_digest: bool = True,
+) -> None:
+    if type(best_of) is not int or best_of < 1:
+        raise ValueError("best_of must be a positive integer")
+    if not (allow_none_quote_digest and quote_digest is None) and type(quote_digest) is not bool:
+        raise ValueError("quote_digest must be a boolean")
+    if type(metadata_impact_pass) is not bool:
+        raise ValueError("metadata_impact_pass must be a boolean")
+
+
+def _non_reasoning(llm: dict) -> dict:
+    return writer_settings({**llm, "writer_reasoning": False})
+
+
 def cache_key(
     row: dict,
     llm: dict,
@@ -280,64 +284,55 @@ def cache_key(
     metadata_impact_pass: bool = False,
 ) -> str:
     """Bind cached drafts to the active writer contract and update context."""
-    if type(best_of) is not int or best_of < 1:
-        raise ValueError("best_of must be a positive integer")
-    if quote_digest is not None and type(quote_digest) is not bool:
-        raise ValueError("quote_digest must be a boolean")
-    if type(metadata_impact_pass) is not bool:
-        raise ValueError("metadata_impact_pass must be a boolean")
+    _validate_writer_options(best_of, quote_digest, metadata_impact_pass)
     digest_mode = _digest_mode(best_of, quote_digest)
     prompt = SYSTEM_PROMPT if prior is None else UPDATE_PROMPT
     schema = SCHEMA if prior is None else UPDATE_SCHEMA
     effective = writer_settings(llm)
-    contract = _llm_contract(effective)
-    identity = [row["content_hash"], contract, PROMPT_VERSION, prompt,
-                json.dumps(schema, ensure_ascii=False, allow_nan=False)]
+    schema_json = lambda s: json.dumps(s, ensure_ascii=False, allow_nan=False)
+    identity = [row["content_hash"], _llm_contract(effective), PROMPT_VERSION, prompt, schema_json(schema)]
     if prior is None:
         identity.extend([
             POLISH_PROMPT,
-            json.dumps(POLISH_SCHEMA, ensure_ascii=False, allow_nan=False),
+            schema_json(POLISH_SCHEMA),
             IMPACT_REASK_PROMPT,
-            json.dumps(IMPACT_REASK_SCHEMA, ensure_ascii=False, allow_nan=False),
+            schema_json(IMPACT_REASK_SCHEMA),
         ])
         if metadata_impact_pass:
-            metadata_effective = writer_settings({**llm, "writer_reasoning": False})
             identity.extend([
                 "metadata_impact_pass",
-                _llm_contract(metadata_effective),
+                _llm_contract(_non_reasoning(llm)),
                 METADATA_IMPACT_PROMPT,
-                json.dumps(METADATA_IMPACT_SCHEMA, ensure_ascii=False, allow_nan=False),
+                schema_json(METADATA_IMPACT_SCHEMA),
             ])
-        if digest_mode != "none":
-            identity.extend(["comments_truncated", _row_comments_truncated(row, item)])
     else:
         # Category and this source predicate also shape the update grammar.
         identity.extend([prior_context(prior), prior.get("category"), _all_merge_sources(prior), UPDATE_INPUT_VERSION])
-        if digest_mode != "none":
-            identity.extend(["comments_truncated", _row_comments_truncated(row, item)])
+    if digest_mode != "none":
+        identity.extend(["comments_truncated", _row_comments_truncated(row, item)])
     if best_of != 1:
         selector_effective = (
             copy.deepcopy(effective)
             if effective.get("writer_reasoning")
-            else {**writer_settings({**llm, "writer_reasoning": False}), "temperature": 0}
+            else {**_non_reasoning(llm), "temperature": 0}
         )
         identity.extend([
             "best_of",
             best_of,
             _llm_contract(selector_effective),
             SELECTOR_PROMPT,
-            json.dumps(SELECTOR_SCHEMA, ensure_ascii=False, allow_nan=False),
+            schema_json(SELECTOR_SCHEMA),
         ])
     if digest_mode == "deterministic":
         identity.extend(["quote_digest", "deterministic"])
     elif digest_mode == "llm":
-        digest_effective = {**writer_settings({**llm, "writer_reasoning": False}), "temperature": 0}
+        digest_effective = {**_non_reasoning(llm), "temperature": 0}
         digest_effective["max_output_tokens"] = max(int(digest_effective["max_output_tokens"]), 1400)
         identity.extend([
             "quote_digest",
             _llm_contract(digest_effective),
             _comments.THREAD_DIGEST_PROMPT,
-            json.dumps(_comments.THREAD_DIGEST_SCHEMA, ensure_ascii=False, allow_nan=False),
+            schema_json(_comments.THREAD_DIGEST_SCHEMA),
         ])
     return digest(identity)
 
@@ -552,7 +547,6 @@ def tag_notice(item: dict) -> dict:
     }
 
 
-_ADVISORY_ID_RE = re.compile(r"\b(?:TROVE|CVE)-\d{4}-\d+\b", re.IGNORECASE)
 def _claimed_done_words(*texts: str) -> set[str]:
     """Return unexcused completed-action verbs present across draft or polished text fields."""
     return set(_det_claimed_done_verbs(*texts, include_merged=True))
@@ -600,9 +594,7 @@ _SOFTWARE_TITLE_RE = {
 def _title_names_software(title: str, products: list[str] | tuple[str, ...] | None) -> bool:
     """Return whether `title` names any concrete software slug in `products` (True when none apply)."""
     concrete = [slug for slug in (products or ()) if slug in _SOFTWARE_TITLE_RE]
-    if not concrete:
-        return True
-    return any(_SOFTWARE_TITLE_RE[slug].search(title) for slug in concrete)
+    return not concrete or any(_SOFTWARE_TITLE_RE[slug].search(title) for slug in concrete)
 
 
 def _is_non_vuln_survey_post(result: dict, source: dict) -> bool:
@@ -615,6 +607,15 @@ def _is_non_vuln_survey_post(result: dict, source: dict) -> bool:
     return not _SURVEY_VULN_SIGNAL_RE.search(_util._source_full_text(source))
 
 
+def _finalize_category_tags(result: dict, tags: list[str], *, prepend: str | None = None) -> None:
+    allowed_tags = SCHEMA["properties"]["tags"]["items"]["enum"]
+    if prepend and prepend not in tags and prepend in allowed_tags:
+        tags = [prepend, *tags][: SCHEMA["properties"]["tags"]["maxItems"]]
+    if not tags and result["category"] in allowed_tags:
+        tags = [result["category"]]
+    result["tags"] = tags
+
+
 def _normalize_non_vuln_survey_labels(result: dict, source: dict, schema: dict) -> None:
     """Reclassify non-vulnerability survey/census stories off `security` across all story-draft paths."""
     if not (result.get("category") == "security" or "security" in result.get("tags", ())):
@@ -623,6 +624,7 @@ def _normalize_non_vuln_survey_labels(result: dict, source: dict, schema: dict) 
         return
     allowed_categories = schema["properties"]["category"]["enum"]
     tags = [tag for tag in result["tags"] if tag != "security"]
+    prepend: str | None = None
     if result["category"] == "security":
         products = set(result.get("products") or ())
         if products & _CLIENT_SOFTWARE_PRODUCTS and "feature" in allowed_categories:
@@ -632,11 +634,8 @@ def _normalize_non_vuln_survey_labels(result: dict, source: dict, schema: dict) 
         else:
             replacement = next((cat for cat in allowed_categories if cat != "security"), allowed_categories[0])
         result["category"] = replacement
-        if replacement not in tags and replacement in SCHEMA["properties"]["tags"]["items"]["enum"]:
-            tags = [replacement, *tags][: SCHEMA["properties"]["tags"]["maxItems"]]
-    if not tags and result["category"] in SCHEMA["properties"]["tags"]["items"]["enum"]:
-        tags = [result["category"]]
-    result["tags"] = tags
+        prepend = replacement
+    _finalize_category_tags(result, tags, prepend=prepend)
 
 
 def _normalize_priority_label(result: dict, source: dict, schema: dict) -> None:
@@ -680,6 +679,7 @@ def _normalize_editorial_labels(result: dict, source: dict, schema: dict) -> Non
     else:
         has_signal = _util.has_dirauth_signal(source)
         tags = list(result["tags"]) if has_signal else [tag for tag in result["tags"] if tag != "directory-authority"]
+        prepend: str | None = None
         if result["category"] == "directory-authority":
             fallback = next((tag for tag in tags if tag != "directory-authority" and tag in allowed_categories), None)
             if fallback is None:
@@ -688,11 +688,8 @@ def _normalize_editorial_labels(result: dict, source: dict, schema: dict) -> Non
                     next((cat for cat in allowed_categories if cat != "directory-authority"), allowed_categories[0]),
                 )
             result["category"] = fallback
-            if fallback not in tags:
-                tags = [fallback, *tags][: SCHEMA["properties"]["tags"]["maxItems"]]
-        if not tags and result["category"] in SCHEMA["properties"]["tags"]["items"]["enum"]:
-            tags = [result["category"]]
-        result["tags"] = tags
+            prepend = fallback
+        _finalize_category_tags(result, tags, prepend=prepend)
     if "products" in result:
         max_products = schema.get("properties", {}).get("products", {}).get("maxItems")
         inferred_products = _util.infer_story_products(
@@ -749,15 +746,12 @@ class Analyzer(CompletionClient):
         metadata_impact_pass: bool = False,
         request_semaphore: threading.Semaphore | None = None,
     ):
-        if type(best_of) is not int or best_of < 1:
-            raise ValueError("best_of must be a positive integer")
-        if type(quote_digest) is not bool:
-            raise ValueError("quote_digest must be a boolean")
-        if type(metadata_impact_pass) is not bool:
-            raise ValueError("metadata_impact_pass must be a boolean")
+        _validate_writer_options(
+            best_of, quote_digest, metadata_impact_pass, allow_none_quote_digest=False
+        )
         self._base_config = copy.deepcopy(config)
         super().__init__({**config, "llm": writer_settings(config["llm"])}, deadline=deadline)
-        self._polish_llm = writer_settings({**config["llm"], "writer_reasoning": False})
+        self._polish_llm = _non_reasoning(config["llm"])
         self.editorial_polish = bool(editorial_polish)
         self.best_of = best_of
         self.quote_digest = quote_digest
@@ -858,6 +852,9 @@ class Analyzer(CompletionClient):
         with self._request_semaphore:
             return _invoke()
 
+    def _within_deadline(self) -> bool:
+        return self.deadline is None or self.clock() < self.deadline
+
     def _validate_candidate(
         self,
         reply: dict,
@@ -916,7 +913,7 @@ class Analyzer(CompletionClient):
         digest_llm = {**self._non_thinking_llm(min_output_tokens=1400), "temperature": 0}
 
         def _digest_call(d_prompt: str, d_payload: dict, d_schema: dict, d_name: str) -> dict:
-            if self.deadline is not None and self.clock() >= self.deadline:
+            if not self._within_deadline():
                 raise CompletionDeferred("Run completion admission window has ended")
             return self._complete_with_settings(digest_llm, d_prompt, d_payload, d_schema, d_name)
 
@@ -976,7 +973,7 @@ class Analyzer(CompletionClient):
                 ),
             )
         )
-        if self.deadline is not None and self.clock() >= self.deadline:
+        if not self._within_deadline():
             return fallback_idx
         selector_schema = copy.deepcopy(SELECTOR_SCHEMA)
         selector_schema["properties"]["winner"]["enum"] = list(range(1, len(candidates) + 1))
@@ -1150,9 +1147,7 @@ class Analyzer(CompletionClient):
                 strip_at_handles(merged["why_it_matters"]),
                 confidence=str(merged.get("confidence") or "reported"),
             )
-        draft_ids = {m.upper() for m in _ADVISORY_ID_RE.findall(str(draft.get("title") or ""))}
-        merged_ids = {m.upper() for m in _ADVISORY_ID_RE.findall(str(merged.get("title") or ""))}
-        if draft_ids - merged_ids:
+        if advisory_ids(draft.get("title")) - advisory_ids(merged.get("title")):
             raise AnalysisError("Polish dropped advisory identifier")
         if source.get("kind") == "gitlab_issue":
             draft_done = _claimed_done_words(
@@ -1268,6 +1263,23 @@ class Analyzer(CompletionClient):
             raise AnalysisError("Metadata/impact introduced platform component conflation")
         return validate_analysis(merged, source, base_schema), stated
 
+    def _run_optional_pass(
+        self, fn, result: dict, clears: int, *, post_strip: bool = False
+    ) -> tuple[dict, int]:
+        if not self._within_deadline():
+            return result, clears
+        try:
+            updated, stated = fn(result)
+        except CompletionDeferred:
+            return result, clears
+        except AnalysisError as exc:
+            if exc.retryable:
+                raise
+            return result, clears
+        if post_strip:
+            strip_unreleased_tag(updated)
+        return updated, int(clears or (updated["why_it_matters"] != stated.strip()))
+
     def polish_draft(self, draft: dict, bounded: dict, source: dict, base_schema: dict = SCHEMA) -> dict:
         """Polish `title`, `summary`, and `why_it_matters` while retaining validated labels and evidence."""
         polished, _ = self._polish_with_stated(draft, bounded, source, base_schema)
@@ -1285,10 +1297,7 @@ class Analyzer(CompletionClient):
         with self._state_lock:
             self.clears = 0
         effective_best_of = self.best_of if best_of is None else best_of
-        if type(effective_best_of) is not int or effective_best_of < 1:
-            raise ValueError("best_of must be a positive integer")
-        if quote_digest is not None and type(quote_digest) is not bool:
-            raise ValueError("quote_digest must be a boolean")
+        _validate_writer_options(effective_best_of, quote_digest)
         digest_mode = _digest_mode(effective_best_of, quote_digest, default_quote_digest=self.quote_digest)
         is_update = prior is not None
         if item["kind"] == "tag" and item.get("tag_enriched") is not True:
@@ -1303,10 +1312,9 @@ class Analyzer(CompletionClient):
             bounded["tag_enriched"] = True
             if kind := tag_enrichment_kind(item):
                 bounded["tag_enrichment_kind"] = kind
-        if item.get("prerelease") is True:
-            bounded["prerelease"] = True
-        if item.get("github_bare_tag") is True:
-            bounded["github_bare_tag"] = True
+        for flag in ("prerelease", "github_bare_tag"):
+            if item.get(flag) is True:
+                bounded[flag] = True
         if (rule := mandatory_news_rule({**item, "authority": auth})) is not None:
             bounded["mandatory_news_rule"] = rule
         bounded["content"], notes = analysis_context(item)
@@ -1342,9 +1350,7 @@ class Analyzer(CompletionClient):
                     raw_title = str(slot_reply.get("title") or "") if isinstance(slot_reply, dict) else ""
                     validated = self._validate_candidate(slot_reply, source, base_schema, schema, is_update=is_update)
                     return (*validated, raw_title), None
-                except BaseException as exc:
-                    if not isinstance(exc, Exception):
-                        raise
+                except Exception as exc:
                     return None, exc
 
             if self._use_parallel_workers():
@@ -1357,10 +1363,15 @@ class Analyzer(CompletionClient):
             valid = [outcome for outcome, err in outcomes if err is None and outcome is not None]
             errors = [err for _, err in outcomes if err is not None]
             if not valid:
-                retryable = next((e for e in errors if isinstance(e, AnalysisError) and e.retryable), None)
-                first_analysis = next((e for e in errors if isinstance(e, AnalysisError)), None)
-                non_deferred = next((e for e in errors if not isinstance(e, CompletionDeferred)), None)
-                raise (retryable or first_analysis or non_deferred or errors[0])
+                raise min(
+                    errors,
+                    key=lambda e: (
+                        0 if isinstance(e, AnalysisError) and e.retryable
+                        else 1 if isinstance(e, AnalysisError)
+                        else 2 if not isinstance(e, CompletionDeferred)
+                        else 3
+                    ),
+                )
             if len(valid) == 1:
                 result, clears, stated_clean, _ = valid[0]
             else:
@@ -1381,7 +1392,7 @@ class Analyzer(CompletionClient):
                 and _impact_clearing_reasons(
                     stated_clean, source, result.get("products") or [source.get("product", "")]
                 ) == {"unattributed_advice"}
-                and (self.deadline is None or self.clock() < self.deadline)
+                and self._within_deadline()
             ):
                 rewritten = self._reask_why_it_matters(result, stated_clean, bounded, source)
                 if rewritten:
@@ -1389,38 +1400,24 @@ class Analyzer(CompletionClient):
                     clears = 0
                 else:
                     clears = 1
+            normalized_labels = False
             if getattr(self, "metadata_impact_pass", False):
                 _normalize_editorial_labels(result, source, schema)
-                if self.deadline is None or self.clock() < self.deadline:
-                    try:
-                        refined, mi_stated = self._refine_metadata_and_impact(
-                            result, bounded, source, base_schema, schema
-                        )
-                    except CompletionDeferred:
-                        pass
-                    except AnalysisError as exc:
-                        if exc.retryable:
-                            raise
-                    else:
-                        result = refined
-                        clears = int(clears or (result["why_it_matters"] != mi_stated.strip()))
-            with self._state_lock:
-                self.clears = clears
+                normalized_labels = True
+                result, clears = self._run_optional_pass(
+                    lambda cand: self._refine_metadata_and_impact(cand, bounded, source, base_schema, schema),
+                    result,
+                    clears,
+                )
             if getattr(self, "editorial_polish", False):
-                _normalize_editorial_labels(result, source, schema)
-                if self.deadline is None or self.clock() < self.deadline:
-                    try:
-                        polished, polish_stated = self._polish_with_stated(result, bounded, source, base_schema)
-                    except CompletionDeferred:
-                        pass
-                    except AnalysisError as exc:
-                        if exc.retryable:
-                            raise
-                    else:
-                        strip_unreleased_tag(polished)
-                        result = polished
-                        with self._state_lock:
-                            self.clears = int(self.clears or (result["why_it_matters"] != polish_stated.strip()))
+                if not normalized_labels:
+                    _normalize_editorial_labels(result, source, schema)
+                result, clears = self._run_optional_pass(
+                    lambda cand: self._polish_with_stated(cand, bounded, source, base_schema),
+                    result,
+                    clears,
+                    post_strip=True,
+                )
             _normalize_non_vuln_survey_labels(result, source, schema)
             _normalize_editorial_state(result, source, schema)
             _normalize_priority_label(result, source, schema)
@@ -1447,8 +1444,9 @@ class Analyzer(CompletionClient):
                 if resolved_wim != result["why_it_matters"]:
                     result["why_it_matters"] = resolved_wim
                     if wim_stated:
-                        with self._state_lock:
-                            self.clears = 1
+                        clears = 1
+            with self._state_lock:
+                self.clears = clears
         return result
 
 
@@ -1517,7 +1515,8 @@ def _writer_schema(
             unquoted_raw = bounded.get("unquoted_content")
             unquoted_plain = _plain(unquoted_raw) if isinstance(unquoted_raw, str) and unquoted_raw else ""
         priority = [exc for exc in excerpts if _plain(exc) in unquoted_plain][: MAX_EVIDENCE_CHOICES // 2] if unquoted_plain else []
-        rest = [exc for exc in excerpts if exc not in set(priority)]
+        priority_set = set(priority)
+        rest = [exc for exc in excerpts if exc not in priority_set]
         slots = MAX_EVIDENCE_CHOICES - len(priority)
         sampled = ([rest[i * (len(rest) - 1) // (slots - 1)] for i in range(slots)]
                    if slots > 1 and len(rest) > slots else rest[:slots])

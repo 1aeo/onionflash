@@ -1159,10 +1159,10 @@ class Reviewer(CompletionClient):
         if (not update and prior_id is None and result["verdict"] == "skip" and result["same_story"] is None
                 and result["criteria"]["news_value"]["outcome"] == "pass"
                 and result["criteria"]["new_information"]["outcome"] == "fail"):
-            reason = result["criteria"]["new_information"]["reason"]
-            named_live = [rid for rid in recent_ids if rid in reason]
-            if len(named_live) == 1 and not any(rid in reason for rid in retracted_ids):
-                result = {**result, "same_story": named_live[0]}
+            if inferred := _unique_live_story_id(
+                result["criteria"]["new_information"]["reason"], recent_ids, retracted_ids
+            ):
+                result = {**result, "same_story": inferred}
         if result["verdict"] == "skip" and not _skip_stands(result["criteria"], coverage, result.get("same_story"), update=update):
             # The record keeps the verdict that this fixed rule replaced.
             result = {**result, "verdict": "hold", "same_story": None, "model_verdict": "skip"}
@@ -1204,17 +1204,13 @@ class Reviewer(CompletionClient):
         return result
 
 
+def _unique_live_story_id(reason: str, recent_ids, retracted_ids) -> str | None:
+    named = [rid for rid in recent_ids if rid in reason]
+    return named[0] if len(named) == 1 and not any(rid in reason for rid in retracted_ids) else None
+
+
 def _merge_refs(*ref_lists: list[str]) -> list[str]:
-    merged: list[str] = []
-    seen: set[str] = set()
-    for refs in ref_lists:
-        for ref in refs:
-            if ref not in seen:
-                seen.add(ref)
-                merged.append(ref)
-                if len(merged) >= 12:
-                    return merged
-    return merged
+    return list(dict.fromkeys(ref for refs in ref_lists for ref in refs))[:12]
 
 
 def _in_specialist_domain(specialist: str, criterion: str, verdict_result: dict) -> bool:
@@ -1381,16 +1377,17 @@ def merge_specialist_verdicts(
             if isinstance(sid, str) and sid in recent_ids:
                 votes[sid] = votes.get(sid, 0) + 1
             elif not update and prior_id is None and res["criteria"]["new_information"]["outcome"] == "fail":
-                reason = res["criteria"]["new_information"]["reason"]
-                named = [rid for rid in recent_ids if rid in reason]
-                if len(named) == 1 and not any(r in reason for r in retracted_ids):
-                    votes[named[0]] = votes.get(named[0], 0) + 1
+                if inferred := _unique_live_story_id(
+                    res["criteria"]["new_information"]["reason"], recent_ids, retracted_ids
+                ):
+                    votes[inferred] = votes.get(inferred, 0) + 1
         top = [sid for sid, count in votes.items() if count >= maj]
         if len(top) == 1:
             agreed_same_story = top[0]
 
     failed_factual = [c for c in FACTUAL_CRITERIA if criteria_out[c]["outcome"] != "pass"]
     failed_editorial = [c for c in EDITORIAL_CRITERIA if criteria_out[c]["outcome"] != "pass"]
+    merged: dict = {"criteria": criteria_out, "verdict": "hold", "same_story": None, "repair": None}
 
     if not failed_factual and not failed_editorial:
         standalone_approvers = sum(
@@ -1415,50 +1412,37 @@ def merge_specialist_verdicts(
             )
         )
         if approvers < maj:
-            non_approving_fails = [
-                crit
+            non_approving = [
+                (crit, res["criteria"][crit])
                 for _, res in pairs
                 if res["verdict"] != "approve"
                 for crit in CRITERIA
                 if res["criteria"][crit]["outcome"] != "pass"
             ]
-            crit = non_approving_fails[0] if non_approving_fails else "source_support"
-            chosen_non = next(
-                (
-                    res["criteria"][crit]
-                    for _, res in pairs
-                    if res["verdict"] != "approve" and res["criteria"][crit]["outcome"] != "pass"
-                ),
-                None,
-            )
-            criteria_out[crit] = (
-                dict(chosen_non)
-                if chosen_non is not None
-                else {
-                    **criteria_out[crit],
+            if non_approving:
+                crit, chosen_crit = non_approving[0]
+                criteria_out[crit] = dict(chosen_crit)
+            else:
+                criteria_out["source_support"] = {
+                    **criteria_out["source_support"],
                     "outcome": "insufficient",
                     "reason": "Fewer than two specialists approved the candidate.",
                 }
-            )
-            merged = {"criteria": criteria_out, "verdict": "hold", "same_story": None, "repair": None}
         elif not criteria_out["source_support"]["source_refs"]:
             criteria_out["source_support"] = {
                 **criteria_out["source_support"],
                 "outcome": "insufficient",
                 "reason": "No packet source reference cited.",
             }
-            merged = {"criteria": criteria_out, "verdict": "hold", "same_story": None, "repair": None}
         else:
             merged = {"criteria": criteria_out, "verdict": "approve", "same_story": agreed_same_story, "repair": None}
             if standalone_approvers < maj and wire_norm_model_verdict is not None:
                 merged["model_verdict"] = wire_norm_model_verdict
     elif not unrelated_holds and any(criteria_out[c]["outcome"] == "fail" for c in EDITORIAL_CRITERIA):
-        same_story = agreed_same_story
-        if _skip_stands(criteria_out, coverage, same_story, update=update):
-            merged = {"criteria": criteria_out, "verdict": "skip", "same_story": same_story, "repair": None}
+        if _skip_stands(criteria_out, coverage, agreed_same_story, update=update):
+            merged = {"criteria": criteria_out, "verdict": "skip", "same_story": agreed_same_story, "repair": None}
         else:
-            merged = {"criteria": criteria_out, "verdict": "hold", "same_story": None, "repair": None,
-                      "model_verdict": "skip"}
+            merged["model_verdict"] = "skip"
     elif failed_factual and not unrelated_holds:
         active_pairs = [(spec, res) for spec, res in pairs
                         if any(res["criteria"][c]["outcome"] != "pass" for c in failed_factual)]
@@ -1487,13 +1471,9 @@ def merge_specialist_verdicts(
             try:
                 apply_repair(candidate, combined, update=update)
             except ReviewError:
-                merged = {"criteria": criteria_out, "verdict": "hold", "same_story": None, "repair": None}
+                pass
             else:
                 merged = {"criteria": criteria_out, "verdict": "revise", "same_story": agreed_same_story,
                           "repair": combined}
-        else:
-            merged = {"criteria": criteria_out, "verdict": "hold", "same_story": None, "repair": None}
-    else:
-        merged = {"criteria": criteria_out, "verdict": "hold", "same_story": None, "repair": None}
 
     return validate_review(merged, packet, update=update, coverage=coverage)

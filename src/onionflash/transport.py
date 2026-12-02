@@ -11,26 +11,26 @@ from __future__ import annotations
 import ipaddress
 import json
 import random
-import re
 import socket
 import ssl
 import time
 import zlib
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterable
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpcore
 import httpx
 
-from .util import backoff_seconds, is_valid_domain
+from .util import UTC, _UrlError, backoff_seconds, header_ci, validate_url_parts
 
 
 RETRY_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _SAFE_CROSS_ORIGIN_HEADERS = frozenset({"accept", "accept-encoding", "user-agent"})
+_WBITS = {"gzip": 16 + zlib.MAX_WBITS, "x-gzip": 16 + zlib.MAX_WBITS, "deflate": zlib.MAX_WBITS}
 _RELAY_6TO4 = ipaddress.ip_network("192.88.99.0/24")
 _GLOBAL_UNICAST_V6 = ipaddress.ip_network("2000::/3")
 
@@ -89,10 +89,11 @@ class AddressPolicy:
             return False
         if ip.is_multicast or ip.is_unspecified:
             return False
-        if isinstance(ip, ipaddress.IPv6Address) and ip.scope_id is not None:
-            return False
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            return self.permits(ip.ipv4_mapped)
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.scope_id is not None:
+                return False
+            if ip.ipv4_mapped:
+                return self.permits(ip.ipv4_mapped)
         if any(ip.version == net.version and ip in net for net in self.networks):
             return True
         if not ip.is_global:
@@ -252,8 +253,8 @@ def retry_delay(attempt: int, settings: dict, retry_after: str | None = None,
             try:
                 moment = parsedate_to_datetime(retry_after)
                 if moment.tzinfo is None:
-                    moment = moment.replace(tzinfo=timezone.utc)
-                value = (moment - (now or datetime.now(timezone.utc))).total_seconds()
+                    moment = moment.replace(tzinfo=UTC)
+                value = (moment - (now or datetime.now(UTC))).total_seconds()
             except (ValueError, TypeError, OverflowError):
                 value = 0.0
         if value > 0:
@@ -263,10 +264,8 @@ def retry_delay(attempt: int, settings: dict, retry_after: str | None = None,
 
 def is_event_stream(headers: Any) -> bool:
     """Return whether HTTP headers declare an SSE text/event-stream content type."""
-    for key, value in headers.items():
-        if key.lower() == "content-type":
-            return value.split(";", 1)[0].strip().lower() == "text/event-stream"
-    return False
+    content_type = header_ci(headers, "content-type")
+    return content_type is not None and content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
 
 
 class HttpClient:
@@ -300,53 +299,23 @@ class HttpClient:
         self.close()
 
     def _parse_url(self, value: str) -> tuple[str, str]:
-        if (
-            not isinstance(value, str)
-            or len(value) > 8192
-            or "\\" in value
-            or any(ord(c) < 33 or ord(c) == 127 or c in "\ufffe\uffff" for c in value)
-        ):
-            raise FetchError("invalid destination URL")
         try:
-            value.encode("utf-8")
-            parts = urlsplit(value)
-            host, port = parts.hostname, parts.port
-            allowed_schemes = {"http", "https"} if self.allow_http else {"https"}
-            if (not host or parts.username is not None or parts.password is not None or "%" in host
-                    or parts.scheme not in allowed_schemes or (port is not None and not 1 <= port <= 65535)):
-                raise ValueError
-            # IDNA normalization is performed by HTTPX before the actual lookup.
-            parsed_url = httpx.URL(urlunsplit((parts.scheme, parts.netloc, parts.path or "/", parts.query, "")))
-            host_name = parsed_url.raw_host.decode("ascii").lower()
-            if "%" in host_name or host_name.endswith(".."):
-                raise ValueError
-            clean_host = host_name[:-1] if host_name.endswith(".") else host_name
-            if not clean_host:
-                raise ValueError
-            try:
-                ip = ipaddress.ip_address(clean_host)
-            except ValueError:
-                if all(re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", part) for part in clean_host.split(".")):
-                    raise ValueError
-                if not self.policy.networks:
-                    if "." not in clean_host or clean_host == "localhost" or clean_host.endswith((".localhost", ".local", ".internal")):
-                        raise FetchError("destination address is not permitted")
-                    if not is_valid_domain(clean_host):
-                        raise ValueError
-                elif not (
-                    is_valid_domain(clean_host)
-                    if "." in clean_host
-                    else re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", clean_host)
-                ):
-                    raise ValueError
-                if clean_host != host_name:
-                    parsed_url = parsed_url.copy_with(host=clean_host)
-            else:
-                if clean_host != host_name or not self.policy.permits(ip):
-                    raise FetchError("destination address is not permitted")
-            return str(parsed_url), host_name
-        except (ValueError, httpx.InvalidURL, UnicodeError):
+            validated = validate_url_parts(
+                value,
+                allow_http=self.allow_http,
+                max_len=8192,
+                allow_local=bool(self.policy.networks),
+                address_policy=self.policy,
+                include_path_query=True,
+            )
+        except _UrlError as exc:
+            if exc.code in {"local", "private", "ip_dot"}:
+                raise FetchError("destination address is not permitted") from None
             raise FetchError("invalid destination URL") from None
+        parsed_url = validated.httpx_url
+        if validated.clean_host != validated.raw_host:
+            parsed_url = parsed_url.copy_with(host=validated.clean_host)
+        return str(parsed_url), validated.raw_host
 
     def _url(self, value: str) -> str:
         return self._parse_url(value)[0]
@@ -361,8 +330,11 @@ class HttpClient:
             self.deadline_reached = True
             raise DeadlineReached(request_started=self._request_started)
 
-    def _iter_body(self, response: httpx.Response, *, limit: int):
+    def _iter_body(self, response: httpx.Response, *, limit: int | None = None):
         """Yield bounded, decompressed body chunks from an HTTP response stream."""
+        if limit is None:
+            limit = int(self.settings.get("max_response_bytes", 4 * 1024 * 1024))
+
         def check_size(size: int) -> None:
             """Raise FetchError when size exceeds the configured byte limit."""
             if size > limit:
@@ -384,10 +356,9 @@ class HttpClient:
                 raise FetchError("invalid response length") from None
             check_size(declared)
         encoding = response.headers.get("content-encoding", "identity").lower().strip()
-        wbits = {"gzip": 16 + zlib.MAX_WBITS, "x-gzip": 16 + zlib.MAX_WBITS, "deflate": zlib.MAX_WBITS}
-        if encoding not in {*wbits, "", "identity"}:
+        if encoding not in {*_WBITS, "", "identity"}:
             raise FetchError("unsupported content encoding")
-        decoder = zlib.decompressobj(wbits[encoding]) if encoding in wbits else None
+        decoder = zlib.decompressobj(_WBITS[encoding]) if encoding in _WBITS else None
         raw_size, decoded_size, deflate_fallback = 0, 0, encoding == "deflate"
         try:
             for chunk in response.iter_raw(chunk_size=None):
@@ -428,8 +399,7 @@ class HttpClient:
             raise FetchError("invalid compressed response") from None
 
     def _body(self, response: httpx.Response) -> bytes:
-        limit = int(self.settings.get("max_response_bytes", 4 * 1024 * 1024))
-        return b"".join(self._iter_body(response, limit=limit))
+        return b"".join(self._iter_body(response))
 
     def request(self, method: str, url: str, headers: dict[str, str] | None = None,
                 json_body: Any = None, *, stream_reader: Callable[[Iterable[bytes]], bytes] | None = None,
@@ -440,8 +410,7 @@ class HttpClient:
             raise FetchError("unsupported request method")
         self.deadline_reached = False  # describes this request only, e.g. the last fallback
         self._request_started = False
-        if self.deadline is not None:
-            self._check_deadline()
+        self._check_deadline()
         start_url, start_lookup_host = self._parse_url(url)
         start_headers = {"user-agent": self.settings.get("user_agent", "OnionFlash"),
                          "accept-encoding": "gzip, deflate"}
@@ -464,11 +433,12 @@ class HttpClient:
                     # make independently configured source requests stateful.
                     self._client.cookies.clear()
                     self._request_started = True
+                    origin = self._origin(current)
                     if self._injected_transport:
-                        self.policy.addresses(lookup_host, self._origin(current)[2])
+                        self.policy.addresses(lookup_host, origin[2])
                         self._check_deadline()
                     extensions: dict[str, Any] = {"onionflash_deadline": deadline}
-                    if lookup_host != self._origin(current)[1]:
+                    if lookup_host != origin[1]:
                         extensions["onionflash_lookup_host"] = lookup_host
                     with self._client.stream(active_method, current, headers=active_headers, json=payload,
                                              extensions=extensions) as response:
@@ -483,7 +453,7 @@ class HttpClient:
                             parsed_location = urlsplit(location)
                             if not parsed_location.scheme and not parsed_location.netloc and lookup_host.endswith("."):
                                 next_lookup_host = lookup_host
-                            if self._origin(destination) != self._origin(current):
+                            if self._origin(destination) != origin:
                                 if active_method != "GET":
                                     raise FetchError("cross-origin request-body redirect refused")
                                 active_headers = {k: v for k, v in active_headers.items() if k in _SAFE_CROSS_ORIGIN_HEADERS}
@@ -499,8 +469,7 @@ class HttpClient:
                         if response.status_code in {204, 205, 304}:
                             body = b""
                         elif stream_reader is not None and is_event_stream(response.headers):
-                            wire_limit = (int(stream_limit) if stream_limit is not None
-                                          else int(self.settings.get("max_response_bytes", 4 * 1024 * 1024)))
+                            wire_limit = int(stream_limit) if stream_limit is not None else None
                             body = stream_reader(self._iter_body(response, limit=wire_limit))
                         else:
                             body = self._body(response)

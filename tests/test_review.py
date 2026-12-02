@@ -817,11 +817,6 @@ def test_skip_stands_distinguishes_negated_unrelated_event_phrases():
     assert review._skip_stands(pos_reply["criteria"], coverage, update=True) is False
 
 
-def _specialist_verdict(action="approve", **kwargs):
-    """Build a valid review verdict dict for specialist merge tests."""
-    return verdict(action, **kwargs)
-
-
 def test_reviewer_specialist_prompts_validation_and_policy_hash(monkeypatch):
     """Specialist lenses inject domain guidance, preserve default None, and affect policy_hash."""
     assert review.REVIEW_VERSION == "onionflash-review-26"
@@ -846,7 +841,7 @@ def test_reviewer_specialist_prompts_validation_and_policy_hash(monkeypatch):
 
     reviewer = wire_reviewer(
         cfg,
-        *[_specialist_verdict("approve") for _ in range(4)],
+        *[verdict("approve") for _ in range(4)],
         monkeypatch=monkeypatch,
     )
 
@@ -870,9 +865,9 @@ def test_reviewer_specialist_prompts_validation_and_policy_hash(monkeypatch):
 
 def test_merge_specialist_verdicts_approves_unanimous_and_unions_refs():
     """Three clean specialist approvals produce approve and union packet source_refs."""
-    v1 = _specialist_verdict("approve", ref="S1")
-    v2 = _specialist_verdict("approve", ref="S1:P1")
-    v3 = _specialist_verdict("approve", ref="S1")
+    v1 = verdict("approve", ref="S1")
+    v2 = verdict("approve", ref="S1:P1")
+    v3 = verdict("approve", ref="S1")
 
     merged = review.merge_specialist_verdicts([v1, v2, v3], _candidate(), _packet())
     assert merged["verdict"] == "approve"
@@ -884,10 +879,10 @@ def test_merge_specialist_verdicts_factual_fail_closed_and_outlier_rules():
     """Primary factual or majority factual failures fail closed; lone out-of-domain factual failure does not."""
     cand = _candidate()
     pkt = _packet()
-    clean = _specialist_verdict("approve")
+    clean = verdict("approve")
 
     # Primary factual defect in grounding_status (`status`) blocks approval.
-    v_ground_hold = _specialist_verdict(
+    v_ground_hold = verdict(
         "hold",
         criterion="status",
         reason="Candidate claims patch shipped when discussion is still open.",
@@ -901,7 +896,7 @@ def test_merge_specialist_verdicts_factual_fail_closed_and_outlier_rules():
     assert merged_hold["criteria"]["status"]["outcome"] == "fail"
 
     # Primary factual defect in attribution_scope_advice (`operational_advice`) blocks approval.
-    v_attr_hold = _specialist_verdict(
+    v_attr_hold = verdict(
         "hold",
         criterion="operational_advice",
         reason="Candidate invents unattributed operator remediation advice.",
@@ -915,7 +910,7 @@ def test_merge_specialist_verdicts_factual_fail_closed_and_outlier_rules():
     assert merged_attr["criteria"]["operational_advice"]["outcome"] == "fail"
 
     # Lone out-of-domain factual objection from `novelty_news` does not cause false alarm.
-    v_ood_factual = _specialist_verdict(
+    v_ood_factual = verdict(
         "hold",
         criterion="source_support",
         reason="Out-of-domain concern while factual lenses approved.",
@@ -928,12 +923,12 @@ def test_merge_specialist_verdicts_factual_fail_closed_and_outlier_rules():
     assert merged_ood["verdict"] == "approve"
 
     # Two specialists failing the same factual criterion fail closed even if outside primary.
-    v_scope_ood = _specialist_verdict(
+    v_scope_ood = verdict(
         "hold",
         criterion="status",
         reason="Status overstated.",
     )
-    v_news_ood = _specialist_verdict(
+    v_news_ood = verdict(
         "hold",
         criterion="status",
         reason="Status overstated.",
@@ -951,10 +946,10 @@ def test_merge_specialist_verdicts_non_conflicting_revise_vs_conflict_hold():
     """Single-domain factual revise merges safely; conflicting edits fail closed to hold."""
     cand = _candidate()
     pkt = _packet()
-    clean = _specialist_verdict("approve")
+    clean = verdict("approve")
 
     # Single primary specialist proposing a clean repair returns revise with repair intact.
-    v_revise = _specialist_verdict(
+    v_revise = verdict(
         "revise",
         criterion="scope_timing",
         reason="Clear unsupported impact line.",
@@ -969,13 +964,13 @@ def test_merge_specialist_verdicts_non_conflicting_revise_vs_conflict_hold():
     assert merged_rev["repair"] == {"why_it_matters": ""}
 
     # Conflicting fixes on the same non-impact field fail closed to hold instead of overwriting.
-    v_fix_a = _specialist_verdict(
+    v_fix_a = verdict(
         "revise",
         criterion="source_support",
         reason="Trim summary wording.",
         repair={"summary": "Version A summary."},
     )
-    v_fix_b = _specialist_verdict(
+    v_fix_b = verdict(
         "revise",
         criterion="actor_and_action",
         reason="Different summary wording.",
@@ -993,10 +988,10 @@ def test_merge_specialist_verdicts_editorial_skip_requires_majority_and_story_ro
     """Lone editorial skip is ignored; majority skip stands and respects update/same_story rules."""
     cand = _candidate()
     pkt = _packet()
-    clean = _specialist_verdict("approve")
+    clean = verdict("approve")
 
     # Lone editorial skip outlier must not veto newsroom approval.
-    v_lone_skip = _specialist_verdict(
+    v_lone_skip = verdict(
         "skip",
         criterion="news_value",
         reason="Routine bugfix.",
@@ -1009,8 +1004,8 @@ def test_merge_specialist_verdicts_editorial_skip_requires_majority_and_story_ro
     assert merged_pass["verdict"] == "approve"
 
     # Majority (2 of 3) editorial skip stands.
-    v_skip_a = _specialist_verdict("skip", criterion="news_value", reason="Routine minor build tweak.")
-    v_skip_b = _specialist_verdict("skip", criterion="news_value", reason="Low impact maintenance.")
+    v_skip_a = verdict("skip", criterion="news_value", reason="Routine minor build tweak.")
+    v_skip_b = verdict("skip", criterion="news_value", reason="Low impact maintenance.")
     merged_skip = review.merge_specialist_verdicts(
         [copy.deepcopy(clean), v_skip_a, v_skip_b],
         cand,
@@ -1028,14 +1023,14 @@ def test_merge_specialist_verdicts_editorial_skip_requires_majority_and_story_ro
             "sources": [{"url": STORY["sources"][0]["url"], "title": STORY["sources"][0]["title"]}],
         }]
     )
-    upd_clean = _specialist_verdict("approve", update=True)
-    upd_skip_1 = _specialist_verdict(
+    upd_clean = verdict("approve", update=True)
+    upd_skip_1 = verdict(
         "skip",
         criterion="new_information",
         update=True,
         reason=f"Same ongoing work as {live_id}; no user-visible change.",
     )
-    upd_skip_2 = _specialist_verdict(
+    upd_skip_2 = verdict(
         "skip",
         criterion="new_information",
         update=True,
@@ -1051,13 +1046,13 @@ def test_merge_specialist_verdicts_editorial_skip_requires_majority_and_story_ro
     assert merged_upd_skip["verdict"] == "skip"
 
     # Story-mode routing requires majority same_story agreement.
-    r_skip_1 = _specialist_verdict(
+    r_skip_1 = verdict(
         "skip",
         criterion="new_information",
         same_story=live_id,
         reason=f"Duplicates {live_id}.",
     )
-    r_skip_2 = _specialist_verdict(
+    r_skip_2 = verdict(
         "skip",
         criterion="new_information",
         same_story=live_id,
@@ -1084,18 +1079,18 @@ def test_review_validation_catches_incomplete_fragment_and_unattributed_advice(m
 
     reviewer = wire_reviewer(
         _cfg_llm(),
-        _specialist_verdict("revise", criterion="scope_timing", repair={"why_it_matters": fragment}),
-        _specialist_verdict(
+        verdict("revise", criterion="scope_timing", repair={"why_it_matters": fragment}),
+        verdict(
             "revise",
             criterion="operational_advice",
             repair={"why_it_matters": "Operators should switch to 64-bit builds immediately."},
         ),
-        _specialist_verdict(
+        verdict(
             "revise",
             criterion="scope_timing",
             repair={"why_it_matters": "Operators should configure the relay."},
         ),
-        _specialist_verdict(
+        verdict(
             "revise",
             criterion="scope_timing",
             repair={"why_it_matters": "Operators should configure the relay."},
@@ -1169,9 +1164,9 @@ def test_merge_specialist_verdicts_prevents_triple_hold_approve_and_losing_route
     pkt = _packet()
     cand = _candidate()
 
-    v_ground = _specialist_verdict("hold", criterion="actor_and_action", reason="Unclear actor.")
-    v_attr = _specialist_verdict("hold", criterion="status", reason="Unclear status.")
-    v_nov = _specialist_verdict("hold", criterion="technical_details", reason="Unclear version.")
+    v_ground = verdict("hold", criterion="actor_and_action", reason="Unclear actor.")
+    v_attr = verdict("hold", criterion="status", reason="Unclear status.")
+    v_nov = verdict("hold", criterion="technical_details", reason="Unclear version.")
     merged_holds = review.merge_specialist_verdicts([v_ground, v_attr, v_nov], cand, pkt)
     assert merged_holds["verdict"] == "hold"
     review.validate_review(merged_holds, pkt)
@@ -1421,13 +1416,13 @@ def test_tiebreaker_prompt_internal_plumbing_guidance_and_insufficient_splits(mo
     assert "source authority and tor-dev eligibility rules" in review.NEWS_TIEBREAK_PROMPT
 
     v_app = verdict("approve")
-    v_skip_nv = _specialist_verdict("skip", criterion="news_value", reason="Internal crate plumbing.")
-    v_hold_nv = _specialist_verdict(
+    v_skip_nv = verdict("skip", criterion="news_value", reason="Internal crate plumbing.")
+    v_hold_nv = verdict(
         "hold",
         criterion="news_value",
         criteria={"news_value": {"outcome": "insufficient", "reason": "Borderline news value."}},
     )
-    v_hold_ni = _specialist_verdict(
+    v_hold_ni = verdict(
         "hold",
         criterion="new_information",
         criteria={"new_information": {"outcome": "insufficient", "reason": "Unclear prior overlap."}},
@@ -1729,7 +1724,7 @@ def test_attribution_domain_expansion_and_eval_accuracy_prompt_rules():
     """Route attribution_scope_advice impact/overclaim checks in domain and pin upstream_state/overclaim prompt rules."""
     pkt = _packet()
     cand = _candidate()
-    clean = _specialist_verdict("approve")
+    clean = verdict("approve")
 
     # attribution_scope_advice failing uncertainty_attribution with overclaim/requested/network-wide/incident or why_it_matters repair is in-domain.
     for reason in (
@@ -1737,13 +1732,13 @@ def test_attribution_domain_expansion_and_eval_accuracy_prompt_rules():
         "Frames a code revert as a network-wide incident.",
         "Overclaim in why_it_matters omits preconditions.",
     ):
-        v_attr = _specialist_verdict("hold", criterion="uncertainty_attribution", reason=reason)
+        v_attr = verdict("hold", criterion="uncertainty_attribution", reason=reason)
         assert review._in_specialist_domain("attribution_scope_advice", "uncertainty_attribution", v_attr) is True
         merged = review.merge_specialist_verdicts([copy.deepcopy(clean), v_attr, copy.deepcopy(clean)], cand, pkt)
         assert merged["verdict"] == "hold"
         assert merged["criteria"]["uncertainty_attribution"]["outcome"] == "fail"
 
-    v_attr_repair = _specialist_verdict(
+    v_attr_repair = verdict(
         "revise",
         criterion="uncertainty_attribution",
         reason="Clear ungrounded line.",
@@ -1755,7 +1750,7 @@ def test_attribution_domain_expansion_and_eval_accuracy_prompt_rules():
     assert merged_rep["repair"] == {"why_it_matters": ""}
 
     # Out-of-domain failure from attribution_scope_advice without matching tokens or why_it_matters repair does not hold.
-    v_attr_unrelated = _specialist_verdict("hold", criterion="uncertainty_attribution", reason="Generic doubt about source date.")
+    v_attr_unrelated = verdict("hold", criterion="uncertainty_attribution", reason="Generic doubt about source date.")
     assert review._in_specialist_domain("attribution_scope_advice", "uncertainty_attribution", v_attr_unrelated) is False
     merged_ood = review.merge_specialist_verdicts([copy.deepcopy(clean), v_attr_unrelated, copy.deepcopy(clean)], cand, pkt)
     assert merged_ood["verdict"] == "approve"

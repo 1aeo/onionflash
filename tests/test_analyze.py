@@ -9,9 +9,9 @@ import pytest
 
 from helpers import (
     DATE, LATER, NON_RELEASE_CATEGORIES, NON_TAG_STATES, ApprovingReviewer, FakeClient, FakeLLM,
-    Reviewer, Writer, analysis, completion, decision_rows, finish_reviewed, item, list_rss,
-    make_note, patch_cli_pipeline, pending, public_dns, response, run_gate, seed_story, source,
-    update_analysis, verdict, wire_analyzer, write_toml,
+    Reviewer, Writer, analysis, completion, decision_rows, finish_reviewed, httpx_completion, item,
+    list_rss, make_note, patch_cli_pipeline, patch_llm_transport, pending, public_dns, response,
+    run_gate, seed_story, source, update_analysis, verdict, wire_analyzer, write_toml,
 )
 from onionflash import analyze, candidate, cli, collect, decisions, rejection, source_packet
 from onionflash.analyze import (
@@ -105,7 +105,7 @@ def capture(monkeypatch):
 
         def _reply(request):
             observed.append(request)
-            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]})
+            return httpx_completion({})
 
         client.client = HttpClient(client.http_settings, transport=httpx.MockTransport(_reply), resolver=public_dns)
         try:
@@ -1224,10 +1224,7 @@ def test_unquoted_mail_text_keeps_from_prose_and_dated_headings_before_quotes(st
             published_at=LATER,
             updated_at=LATER,
         )
-        row = pending(store, reply, at=LATER, ready=LATER)
-        with store.db:
-            store.db.execute("UPDATE items SET story_id=? WHERE id=?", (seeded["id"], row["id"]))
-        row = {**row, "story_id": seeded["id"]}
+        row = pending(store, reply, at=LATER, ready=LATER, target=seeded["id"])
         mode, filtered = candidate.own_update_input(store.db, row, json.loads(row["payload"]))
         assert mode == "update" and filtered["content"] == expected_kept
 
@@ -1839,15 +1836,9 @@ def test_best_of_three_parallel_drafting_selector_and_polish(monkeypatch):
             }
         else:
             raise AssertionError(f"Unexpected schema {name}")
-        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(reply)}}]})
+        return httpx_completion(reply)
 
-    monkeypatch.setattr(
-        llm_mod,
-        "HttpClient",
-        lambda settings, **kwargs: HttpClient(
-            settings, **kwargs, transport=httpx.MockTransport(_handle), resolver=public_dns
-        ),
-    )
+    patch_llm_transport(monkeypatch, _handle)
 
     with Analyzer(cfg, editorial_polish=True, best_of=3) as writer:
         out = writer.analyze(src)
@@ -2098,15 +2089,9 @@ def test_best_of_three_clears_tracking_reasoning_profile_and_deadline_guards(mon
             seen_drafts.append(body["temperature"])
             if len(seen_drafts) == 3:
                 clock_now[0] = 200.0
-        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(clean_draft)}}]})
+        return httpx_completion(clean_draft)
 
-    monkeypatch.setattr(
-        llm_mod,
-        "HttpClient",
-        lambda settings, **kwargs: HttpClient(
-            settings, **kwargs, transport=httpx.MockTransport(_handle_r), resolver=public_dns
-        ),
-    )
+    patch_llm_transport(monkeypatch, _handle_r)
     clock_now[0] = 0.0
     with Analyzer(cfg_r, deadline=150.0, best_of=3) as w_r:
         w_r.clock = lambda: clock_now[0]
@@ -2251,7 +2236,7 @@ def test_selector_inherits_writer_reasoning_profile_and_cache_key(monkeypatch):
                     reply = {"winner": 2, "reason": "Clearer candidate."}
                 else:
                     raise AssertionError(f"Unexpected schema {name}")
-                return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(reply)}}]})
+                return httpx_completion(reply)
 
             return HttpClient(settings, **kwargs, transport=httpx.MockTransport(_handle), resolver=public_dns)
 

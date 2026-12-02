@@ -8,7 +8,6 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import contextlib
 import copy
 import fcntl
-import inspect
 import json
 import logging
 import os
@@ -28,9 +27,9 @@ from .llm import CompletionDeferred
 from .publication import build
 from .review import Reviewer, ReviewLimitReached
 from .review_gate import process_item, status as review_status
-from .store import Store, reconcile_story_states, source_due
+from .store import ITEM_SAFE_COLUMNS, Store, decode_item_row, reconcile_story_states, source_due
 from .transport import HttpClient
-from .util import after, digest, now_iso
+from .util import after, digest, now_iso, sig_params, supports_kwarg
 
 MAX_CONCURRENT_LLM_ITEMS = 4
 REFRESH_RESERVE_MIN_BUDGET_SECONDS = 120
@@ -179,16 +178,21 @@ def _effective_config(config: dict, store: Store) -> tuple[dict, list[str]]:
     return {**config, "collection": eff_collection}, tor_core_users
 
 
+_ANALYZER_OPTIONS = {
+    "editorial_polish": True,
+    "metadata_impact_pass": True,
+    "best_of": 3,
+    "quote_digest": True,
+}
+
+
 def _draft_cache_options(analyzer=None) -> tuple[int, bool | None]:
     """Return `(best_of, quote_digest)` matching `_new_analyzer` or a supplied writer instance."""
     if analyzer is not None:
         return review_gate._writer_cache_options(analyzer)
-    try:
-        params = inspect.signature(Analyzer).parameters
-    except (TypeError, ValueError):
-        params = {}
-    best_of = 3 if "best_of" in params else 1
-    quote_digest: bool | None = True if "quote_digest" in params else None
+    params = sig_params(Analyzer)
+    best_of = int(_ANALYZER_OPTIONS["best_of"]) if "best_of" in params else 1
+    quote_digest: bool | None = bool(_ANALYZER_OPTIONS["quote_digest"]) if "quote_digest" in params else None
     return best_of, quote_digest
 
 
@@ -196,11 +200,7 @@ def _draft_metadata_impact(analyzer=None) -> bool:
     """Return whether `_new_analyzer` or a supplied writer instance runs the metadata and impact pass."""
     if analyzer is not None:
         return review_gate._writer_metadata_impact(analyzer)
-    try:
-        params = inspect.signature(Analyzer).parameters
-    except (TypeError, ValueError):
-        params = {}
-    return "metadata_impact_pass" in params
+    return bool(_ANALYZER_OPTIONS["metadata_impact_pass"]) if "metadata_impact_pass" in sig_params(Analyzer) else False
 
 
 def _new_analyzer(
@@ -210,20 +210,11 @@ def _new_analyzer(
     request_semaphore: threading.Semaphore | None = None,
 ):
     """Construct `Analyzer`, opting into polish, best-of-3, quote-digest, and metadata/impact when supported."""
+    params = sig_params(Analyzer)
     kwargs: dict[str, object] = {"deadline": deadline}
-    try:
-        params = inspect.signature(Analyzer).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "editorial_polish" in params:
-        kwargs["editorial_polish"] = True
-    if _draft_metadata_impact():
-        kwargs["metadata_impact_pass"] = True
-    best_of, quote_digest = _draft_cache_options()
-    if "best_of" in params:
-        kwargs["best_of"] = best_of
-    if "quote_digest" in params and quote_digest is not None:
-        kwargs["quote_digest"] = quote_digest
+    for key, val in _ANALYZER_OPTIONS.items():
+        if key in params:
+            kwargs[key] = val
     if request_semaphore is not None and "request_semaphore" in params:
         kwargs["request_semaphore"] = request_semaphore
     return Analyzer(config, **kwargs)
@@ -233,10 +224,7 @@ def _parallel_verify_kwargs(use_parallel: bool, reviewer_factory) -> dict:
     """Return opt-in parallel verification kwargs when `process_item` supports them."""
     if not use_parallel:
         return {}
-    try:
-        params = inspect.signature(process_item).parameters
-    except (TypeError, ValueError):
-        return {}
+    params = sig_params(process_item)
     if "parallel_verify" in params and "reviewer_factory" in params:
         kwargs: dict[str, object] = {"parallel_verify": True, "reviewer_factory": reviewer_factory}
         if "specialists" in params:
@@ -266,6 +254,16 @@ def _classify_pending_row(
     coll = run_config.get("collection") or {}
     dirauth_users = coll.get("dirauth_gitlab_users")
     tor_core_users = coll.get("tor_core_gitlab_users")
+
+    def _retired_result() -> tuple[str, object]:
+        if execute_gates:
+            status_out = review_gate._ignore_at_gate(
+                store, row, observed or now_iso(),
+                "Retired story; never recreated", "skipped.gate.retired_story", clear_story=True,
+            )
+            return "done", {"status": status_out, "cache_hit": False}
+        return "skip", None
+
     try:
         item_payload = json.loads(row["payload"])
         existing = candidate_mod.existing_story(store.db, row)
@@ -276,39 +274,20 @@ def _classify_pending_row(
             )
             is not None
         ):
-            if execute_gates:
-                status_out = review_gate._ignore_at_gate(
-                    store,
-                    row,
-                    observed or now_iso(),
-                    "Retired story; never recreated",
-                    "skipped.gate.retired_story",
-                    clear_story=True,
-                )
-                return "done", {"status": status_out, "cache_hit": False}
-            return "skip", None
+            return _retired_result()
         if item_payload.get("kind") == "tag" and item_payload.get("tag_enriched") is not True:
             return ("ready", row) if execute_gates else ("skip", None)
         job, saved_draft, _saved_prepared, saved_record, same_source = review_gate._saved_job(
             store, row, run_config
         )
+        stamp = (observed or now_iso()) if execute_gates else None
         if execute_gates:
-            stamp = observed or now_iso()
             if skipped := review_gate._not_recent(run_config, store, row, item_payload, stamp, existing=existing):
                 return "done", {"status": skipped, "cache_hit": False}
             if skipped_det := review_gate._deterministic_skip(
                 run_config, store, row, item_payload, stamp, existing=existing
             ):
                 return "done", {"status": skipped_det, "cache_hit": False}
-            if existing is not None and candidate_mod.relation(json.loads(existing["payload"]), item_payload, store.db) == "citation":
-                cited = store.add_citation(row, existing["id"], stamp)
-                return "done", {"status": cited["status"], "cache_hit": False}
-            own_state, writer_item = candidate_mod.own_update_input(store.db, row, item_payload, existing=existing)
-            if own_state == "skip":
-                status_out = review_gate._ignore_at_gate(
-                    store, row, stamp, "No new content after story update", "skipped.gate.no_new_content"
-                )
-                return "done", {"status": status_out, "cache_hit": False}
         else:
             developed = review_gate.developed_at(item_payload)
             if not (
@@ -330,31 +309,27 @@ def _classify_pending_row(
                 is not None
             ):
                 return "skip", None
-            if (
-                existing is not None
-                and candidate_mod.relation(json.loads(existing["payload"]), item_payload, store.db) == "citation"
-            ):
-                return "skip", None
-            own_state, writer_item = candidate_mod.own_update_input(
-                store.db, row, item_payload, existing=existing
-            )
-            if own_state == "skip":
-                return "skip", None
+        if (
+            existing is not None
+            and candidate_mod.relation(json.loads(existing["payload"]), item_payload, store.db) == "citation"
+        ):
+            if execute_gates:
+                cited = store.add_citation(row, existing["id"], stamp)
+                return "done", {"status": cited["status"], "cache_hit": False}
+            return "skip", None
+        own_state, writer_item = candidate_mod.own_update_input(store.db, row, item_payload, existing=existing)
+        if own_state == "skip":
+            if execute_gates:
+                status_out = review_gate._ignore_at_gate(
+                    store, row, stamp, "No new content after story update", "skipped.gate.no_new_content"
+                )
+                return "done", {"status": status_out, "cache_hit": False}
+            return "skip", None
         prior = candidate_mod.update_target(store.db, row, existing=existing)
     except sqlite3.Error:
         raise
     except editorial.RetiredStory:
-        if execute_gates:
-            status_out = review_gate._ignore_at_gate(
-                store,
-                row,
-                observed or now_iso(),
-                "Retired story; never recreated",
-                "skipped.gate.retired_story",
-                clear_story=True,
-            )
-            return "done", {"status": status_out, "cache_hit": False}
-        return "skip", None
+        return _retired_result()
     except candidate_mod.StaleCandidate:
         return ("done", {"status": "stale", "cache_hit": False}) if execute_gates else ("skip", None)
     except (AnalysisError, ValueError, TypeError, KeyError):
@@ -471,22 +446,36 @@ def _persist_draft_outcome(
     if retryable and endpoint_failures >= 2:
         return "skipped_breaker", endpoint_failures
     if dispatch_context is not None:
-        cur = store.db.execute(
-            "SELECT id,url,source_id,payload,content_hash,cluster_key,first_seen,last_seen,"
-            "status,attempts,rejections,next_attempt_at,last_error,priority_score,story_id "
-            "FROM items WHERE id=? AND content_hash=? AND status='pending'",
+        raw_cur = store.db.execute(
+            f"SELECT {ITEM_SAFE_COLUMNS} FROM items WHERE id=? AND content_hash=? AND status='pending'",
             (row["id"], row["content_hash"]),
         ).fetchone()
-        if cur is None:
+        cur_row, cur_payload_obj = decode_item_row(raw_cur)
+        if cur_row is None or cur_payload_obj is None:
             report["review_stale"] += 1
             return "handled", endpoint_failures + retryable
         cur_kind, cur_payload = _classify_pending_row(
-            run_config, store, dict(cur), policy, execute_gates=False,
+            run_config, store, cur_row, policy, execute_gates=False,
             best_of=best_of, quote_digest=quote_digest, metadata_impact_pass=metadata_impact_pass,
         )
         if cur_kind != "draft" or cur_payload[5] != dispatch_context:
             report["review_stale"] += 1
             return "handled", endpoint_failures + retryable
+    return "handled", _defer_row(run_config, store, row, exc, report, endpoint_failures, observed=observed)
+
+
+def _defer_row(
+    run_config: dict,
+    store: Store,
+    row: dict,
+    exc: Exception,
+    report: dict,
+    endpoint_failures: int,
+    *,
+    observed: str | None = None,
+) -> int:
+    is_analysis = isinstance(exc, AnalysisError)
+    retryable = is_analysis and exc.retryable
     deferred = store.defer(
         row["id"],
         str(exc) if is_analysis else _unexpected_error(exc),
@@ -498,8 +487,7 @@ def _persist_draft_outcome(
     )
     report["analysis_failed"] += deferred
     report["review_stale"] += not deferred
-    endpoint_failures += retryable
-    return "handled", endpoint_failures
+    return endpoint_failures + retryable
 
 
 def _effective_concurrency(run_config: dict) -> int:
@@ -560,20 +548,7 @@ def _run_process_item(
     except sqlite3.Error:
         raise
     except Exception as exc:
-        is_analysis = isinstance(exc, AnalysisError)
-        retryable = is_analysis and exc.retryable
-        deferred = store.defer(
-            row["id"],
-            str(exc) if is_analysis else _unexpected_error(exc),
-            run_config["llm"],
-            now_iso(),
-            terminal=not retryable,
-            code=exc.code if is_analysis else "app.unexpected",
-            expected_row=row,
-        )
-        report["analysis_failed"] += deferred
-        report["review_stale"] += not deferred
-        endpoint_failures += retryable
+        endpoint_failures = _defer_row(run_config, store, row, exc, report, endpoint_failures)
     return endpoint_failures, False
 
 
@@ -602,18 +577,48 @@ def _run_sliding_window(
     stopped_dispatch = False
     draft_semaphore = threading.Semaphore(concurrency)
 
-    def _fill_window() -> None:
+    def _deadline_hit() -> bool:
         nonlocal budget_reached, stopped_dispatch
+        if time.monotonic() < run_deadline:
+            return False
+        report["budget_reached"] = True
+        budget_reached = True
+        stopped_dispatch = True
+        return True
+
+    def _cancel_in_flight() -> None:
+        for rem_fut in list(in_flight):
+            rem_fut.cancel()
+
+    def _finish_future(fut: Future, d_row: dict, writer_key: str, carry: dict | None, dispatch_context: str, *, shutting_down: bool = False) -> None:
+        nonlocal prefetched_calls, endpoint_failures, budget_reached, stopped_dispatch
+        if fut.cancelled():
+            return
+        draft, calls, clears, exc = fut.result()
+        prefetched_calls += calls
+        outcome, endpoint_failures = _persist_draft_outcome(
+            run_config, store, report, policy, d_row, writer_key, carry, draft, clears, exc,
+            endpoint_failures=endpoint_failures, dispatch_context=dispatch_context,
+            best_of=best_of, quote_digest=quote_digest, metadata_impact_pass=metadata_impact_pass,
+        )
+        if outcome == "budget_reached":
+            budget_reached = True
+            report["budget_reached"] = True
+            stopped_dispatch = True
+        elif not shutting_down:
+            if outcome == "ready":
+                ready_rows.append(d_row)
+            if endpoint_failures >= 2:
+                stopped_dispatch = True
+
+    def _fill_window() -> None:
         while (
             not stopped_dispatch
             and not budget_reached
             and endpoint_failures < 2
             and len(in_flight) < concurrency
         ):
-            if time.monotonic() >= run_deadline:
-                report["budget_reached"] = True
-                budget_reached = True
-                stopped_dispatch = True
+            if _deadline_hit():
                 return
             try:
                 row = next(pending_iter)
@@ -638,21 +643,12 @@ def _run_sliding_window(
         _fill_window()
         while ready_rows or in_flight:
             while ready_rows and not budget_reached:
-                if time.monotonic() >= run_deadline:
-                    report["budget_reached"] = True
-                    budget_reached = True
-                    stopped_dispatch = True
+                if _deadline_hit():
                     break
                 endpoint_failures, hit_budget = _run_process_item(
-                    run_config,
-                    store,
-                    ready_rows.popleft(),
-                    analyzer,
-                    reviewer,
-                    report,
+                    run_config, store, ready_rows.popleft(), analyzer, reviewer, report,
                     allow_network=endpoint_failures < 2 and not budget_reached,
-                    endpoint_failures=endpoint_failures,
-                    process_kwargs=process_kwargs,
+                    endpoint_failures=endpoint_failures, process_kwargs=process_kwargs,
                 )
                 if hit_budget:
                     budget_reached = True
@@ -663,73 +659,20 @@ def _run_sliding_window(
                 elif not stopped_dispatch:
                     _fill_window()
             if budget_reached:
-                for rem_fut in list(in_flight):
-                    rem_fut.cancel()
+                _cancel_in_flight()
                 break
             if not in_flight:
                 break
             done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
             for fut in done:
-                d_row, writer_key, carry, dispatch_context = in_flight.pop(fut)
-                if fut.cancelled():
-                    continue
-                draft, calls, clears, exc = fut.result()
-                prefetched_calls += calls
-                outcome, endpoint_failures = _persist_draft_outcome(
-                    run_config,
-                    store,
-                    report,
-                    policy,
-                    d_row,
-                    writer_key,
-                    carry,
-                    draft,
-                    clears,
-                    exc,
-                    endpoint_failures=endpoint_failures,
-                    dispatch_context=dispatch_context,
-                    best_of=best_of,
-                    quote_digest=quote_digest,
-                    metadata_impact_pass=metadata_impact_pass,
-                )
-                if outcome == "budget_reached":
-                    budget_reached = True
-                    report["budget_reached"] = True
-                    stopped_dispatch = True
-                elif outcome == "ready":
-                    ready_rows.append(d_row)
-                if endpoint_failures >= 2:
-                    stopped_dispatch = True
+                _finish_future(fut, *in_flight.pop(fut))
             if budget_reached or endpoint_failures >= 2:
-                for rem_fut in list(in_flight):
-                    rem_fut.cancel()
+                _cancel_in_flight()
             elif not stopped_dispatch:
                 _fill_window()
         # Save any already-running drafts that completed during shutdown without double-deferring.
         for rem_fut in list(in_flight):
-            if not rem_fut.cancelled():
-                d_row, writer_key, carry, dispatch_context = in_flight[rem_fut]
-                draft, calls, clears, exc = rem_fut.result()
-                prefetched_calls += calls
-                outcome, endpoint_failures = _persist_draft_outcome(
-                    run_config,
-                    store,
-                    report,
-                    policy,
-                    d_row,
-                    writer_key,
-                    carry,
-                    draft,
-                    clears,
-                    exc,
-                    endpoint_failures=endpoint_failures,
-                    dispatch_context=dispatch_context,
-                    best_of=best_of,
-                    quote_digest=quote_digest,
-                    metadata_impact_pass=metadata_impact_pass,
-                )
-                if outcome == "budget_reached":
-                    report["budget_reached"] = True
+            _finish_future(rem_fut, *in_flight[rem_fut], shutting_down=True)
         if endpoint_failures >= 2 and not budget_reached:
             for row in pending_iter:
                 if budget_reached or time.monotonic() >= run_deadline:
@@ -751,6 +694,32 @@ def _run_sliding_window(
                     budget_reached = True
                     break
     return prefetched_calls, endpoint_failures
+
+
+def _retry_unenriched_tags(client, source: dict, result: dict, run_collection: dict, store: Store, observed: str, record_items) -> None:
+    lookback_days = source.get("lookback_days", run_collection["lookback_days"])
+    since = after(-lookback_days * 86400, observed)
+    pending_tags = store.unenriched_tag_items(source["id"], since)
+    collected_ids = {it.get("id") for it in result["items"] if isinstance(it, dict)}
+    to_enrich = [it for it in pending_tags if it.get("id") not in collected_ids] if result["items"] else pending_tags
+    if not to_enrich:
+        return
+    try:
+        upgraded, checked_ids, failed_ids = enrich_stored_gitlab_tags_with_retries(
+            client, result.get("url") or source["url"], to_enrich, run_collection,
+        )
+        if upgraded:
+            record_items(source, upgraded)
+        if checked_ids:
+            store.mark_tag_enrich_checked(checked_ids)
+        if failed_ids:
+            store.mark_tag_enrich_failed(failed_ids, observed)
+    except sqlite3.Error:
+        raise
+    except Exception as tag_exc:
+        logging.getLogger(__name__).warning(
+            "GitLab tag backfill failed for %s: %s", source["id"], type(tag_exc).__name__,
+        )
 
 
 def run(config: dict, store: Store) -> dict:
@@ -832,32 +801,7 @@ def run(config: dict, store: Store) -> dict:
                             and not getattr(client, "deadline_reached", False)
                             and (client.deadline is None or time.monotonic() < client.deadline)
                         ):
-                            lookback_days = source.get("lookback_days", run_collection["lookback_days"])
-                            since = after(-lookback_days * 86400, observed)
-                            pending_tags = store.unenriched_tag_items(source["id"], since)
-                            collected_ids = {it.get("id") for it in result["items"] if isinstance(it, dict)}
-                            to_enrich = (
-                                [it for it in pending_tags if it.get("id") not in collected_ids]
-                                if result["items"]
-                                else pending_tags
-                            )
-                            if to_enrich:
-                                try:
-                                    upgraded, checked_ids, failed_ids = enrich_stored_gitlab_tags_with_retries(
-                                        client, result.get("url") or source["url"], to_enrich, run_collection
-                                    )
-                                    if upgraded:
-                                        record_items(source, upgraded)
-                                    if checked_ids:
-                                        store.mark_tag_enrich_checked(checked_ids)
-                                    if failed_ids:
-                                        store.mark_tag_enrich_failed(failed_ids, observed)
-                                except sqlite3.Error:
-                                    raise
-                                except Exception as tag_exc:
-                                    logging.getLogger(__name__).warning(
-                                        "GitLab tag backfill failed for %s: %s", source["id"], type(tag_exc).__name__,
-                                    )
+                            _retry_unenriched_tags(client, source, result, run_collection, store, observed, record_items)
                         report["entries_skipped"] += result.get("skipped", 0)
                         store.source_success(source, result, received, schedule_from=observed)
                         report["sources_ok"] += 1
@@ -997,22 +941,12 @@ def run(config: dict, store: Store) -> dict:
                     and time.monotonic() < run_deadline
                     and refresh_enabled
                 ):
-                    try:
-                        review_params = (
-                            inspect.signature(reviewer.review).parameters
-                            if Reviewer is _ORIG_REVIEWER and hasattr(reviewer, "review")
-                            else {}
-                        )
-                    except (AttributeError, TypeError, ValueError):
-                        review_params = {}
                     refresh_specialists = (
                         3
                         if (
                             Reviewer is _ORIG_REVIEWER
-                            and any(
-                                p.name == "specialist" or p.kind == inspect.Parameter.VAR_KEYWORD
-                                for p in review_params.values()
-                            )
+                            and hasattr(reviewer, "review")
+                            and supports_kwarg(reviewer.review, "specialist")
                             and hasattr(review, "SPECIALISTS")
                             and hasattr(review, "merge_specialist_verdicts")
                         )

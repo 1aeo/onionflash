@@ -9,8 +9,8 @@ import pytest
 from helpers import (
     DAMAGE, DATE, LATER, TOR_WORK_ITEM_URL, FakeClient, Reviewer, Writer, analysis, damage_item, decision_codes,
     editorial_act, enrich_with_client, finish_reviewed, gitlab_source, gql_note, gql_notes_response, invoke_cli, item,
-    item_row, job, job_record, make_config, pending, queued_row, run_gate, seed_ignored, seed_rejected, seed_story,
-    verdict, write_toml,
+    item_row, job, job_record, make_config, patch_job, pending, queued_row, run_gate, seed_ignored,
+    seed_rejected, seed_story, verdict, write_toml,
 )
 from onionflash import cli, editorial, rejection, review, review_gate
 from onionflash.analyze import AnalysisError, cache_key
@@ -589,8 +589,7 @@ def test_retracted_recent_story_and_damaged_criteria_do_not_crash_rejected_show_
     assert run_gate(cfg, store, bad_row, Writer(bad_draft), Reviewer(skip_news, skip_news), DATE)["status"] == "held"
     rec = job_record(store, bad_row["id"])
     rec["reviews"][0]["result"]["criteria"] = None
-    with store.db:
-        store.db.execute("UPDATE review_jobs SET record_json=? WHERE item_id=?", (json.dumps(rec), bad_row["id"]))
+    patch_job(store, bad_row["id"], record=rec)
     assert review_gate.approval(cfg, store, bad_row["id"])["eligible"] is False
     assert review_gate._new_coverage({"recent": "bad"}, {"recent": [123, {"id": 1}, {"id": "x", "title": "T", "retracted": True}]}) == [
         {"id": "x", "title": "T", "updated_at": None, "retracted": True}

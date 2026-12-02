@@ -661,21 +661,20 @@ def test_saved_job_validates_prepared_at_and_reset_review_work_guards_draft_and_
     cfg, store = llm_context
     row = pending(store)
     _pause_before_prepare(cfg, store, row, monkeypatch)
-    with store.db:
-        store.db.execute("UPDATE review_jobs SET prepared_at='not-a-timestamp' WHERE item_id=?", (row["id"],))
+    patch_job(store, row["id"], prepared_at="not-a-timestamp")
     assert_damaged_job(cfg, store, row)
 
     row_empty = pending(store, item(url="https://example.org/empty-draft"))
     _pause_before_prepare(cfg, store, row_empty, monkeypatch)
+    patch_job(store, row_empty["id"], draft="{}")
     with store.db:
-        store.db.execute("UPDATE review_jobs SET draft_json='{}' WHERE item_id=?", (row_empty["id"],))
         review_gate.reset_review_work(store, row_empty["id"])
     assert job(store, row_empty) is None
 
     row_corrupt_rec = pending(store, item(url="https://example.org/corrupt-rec"))
     _pause_before_prepare(cfg, store, row_corrupt_rec, monkeypatch)
+    patch_job(store, row_corrupt_rec["id"], record="{")
     with store.db:
-        store.db.execute("UPDATE review_jobs SET record_json='{' WHERE item_id=?", (row_corrupt_rec["id"],))
         review_gate.reset_review_work(store, row_corrupt_rec["id"])
     assert job(store, row_corrupt_rec) is not None and job_record(store, row_corrupt_rec)["input_hash"] == row_corrupt_rec["content_hash"]
 

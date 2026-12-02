@@ -6,7 +6,7 @@ import json
 import pytest
 
 from helpers import DATE, FakeLLM, analysis, completion, item, load_evaluator, make_config, update_analysis
-from onionflash import analyze, cli, llm, review_gate, util
+from onionflash import analyze, cli, review_gate
 from onionflash.analyze import Analyzer, cache_key
 from onionflash.config import DEFAULTS
 from onionflash.llm import (

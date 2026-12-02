@@ -18,7 +18,7 @@ import re
 import stat
 import tempfile
 
-from . import editorial, render, store as store_mod
+from . import editorial, render, schema, store as store_mod
 from .util import digest, now_iso, saved_object
 
 
@@ -27,7 +27,8 @@ def public_files() -> set[str]:
     return {"index.html", "feed.xml", "feed.json", "_headers", *render.ASSET_FILES}
 
 
-_ARTICLE = r"news/[A-Za-z0-9_-]{1,64}/(?:index\.html|story\.json)"
+_STORY_ID_BODY = schema.STORY_ID_RE.pattern.removesuffix(r"\Z")
+_ARTICLE = rf"news/{_STORY_ID_BODY}/(?:index\.html|story\.json)"
 _TOPIC = "(?:" + "|".join(re.escape(topic) for topic in render.CATEGORIES) + ")"
 _SOFTWARE = "(?:" + "|".join(re.escape(sw) for sw in render.SOFTWARE) + ")"
 _FILTER_PREFIX = (
@@ -257,6 +258,15 @@ def _decode_catalog_json(raw_payload: object, expected_sha256: object) -> object
         raise ValueError("Accepted public story snapshot is missing or changed") from exc
 
 
+def _render_and_verify_article(site: dict, base: str, story: dict, expected_id: str, mismatch_error: str) -> tuple[dict, str]:
+    if story["id"] != expected_id:
+        raise ValueError(mismatch_error)
+    article = render.article_html(site, base, story)
+    render.public_json_text(story).encode("utf-8")
+    article.encode("utf-8")
+    return story, article
+
+
 def _public_story(row, current: str | None = None, *, warn: bool = True) -> dict | None:
     """A verified catalog snapshot, checked again unless the `current` template rendered it."""
     story = _decode_catalog_json(row["public_json"], row["json_sha256"])
@@ -320,12 +330,7 @@ def _render_accepted(db, site: dict, base: str, accepted) -> tuple[dict, str]:
             story = render.prepare_story(after_obj, editorial=meta)
     else:
         story = _public_story(accepted)
-    if story["id"] != accepted["story_id"]:
-        raise ValueError("Accepted story identity differs from its catalog entry")
-    article = render.article_html(site, base, story)
-    render.public_json_text(story).encode("utf-8")
-    article.encode("utf-8")
-    return story, article
+    return _render_and_verify_article(site, base, story, accepted["story_id"], "Accepted story identity differs from its catalog entry")
 
 
 _NOT_OMITTED_SQL = (
@@ -335,39 +340,56 @@ _NOT_OMITTED_SQL = (
 )
 
 
-def _delete_story_indexes(db, story_id: str) -> int:
-    return (
+def _mark_catalog_dirty(db) -> None:
+    store_mod.bump_meta(db, "publication_catalog_revision")
+    store_mod.set_meta(db, publication_dirty="1")
+
+
+def _clear_story_indexes(db, story_id: str) -> int:
+    removed = (
         db.execute("DELETE FROM public_story_topics WHERE story_id=?", (story_id,)).rowcount
         + db.execute("DELETE FROM public_story_software WHERE story_id=?", (story_id,)).rowcount
     )
+    if removed:
+        _mark_catalog_dirty(db)
+    return removed
+
+
+def _sync_story_index(db, table: str, col: str, story: dict, values, *, force: bool) -> bool:
+    expected = [(val, story["id"], story["added_at"], story["updated_at"]) for val in values]
+    existing = {tuple(r) for r in db.execute(f"SELECT {col},story_id,added_at,updated_at FROM {table} WHERE story_id=?", (story["id"],))}
+    if not force and existing == set(expected):
+        return False
+    db.execute(f"DELETE FROM {table} WHERE story_id=?", (story["id"],))
+    db.executemany(f"INSERT INTO {table}({col},story_id,added_at,updated_at) VALUES(?,?,?,?)", expected)
+    return True
+
+
+def _filter_query_parts(topic: str | None, software: str | None, *, join_catalog: bool) -> tuple[str, str, tuple[str, ...]]:
+    cat_join = "JOIN public_catalog c ON c.story_id={alias}.story_id " if join_catalog else ""
+    if topic and software:
+        return (
+            f"FROM public_story_topics t CROSS JOIN public_story_software s ON s.story_id=t.story_id AND s.software=? {cat_join.format(alias='t')}WHERE t.topic=?",
+            "t.",
+            (software, topic),
+        )
+    if topic:
+        return f"FROM public_story_topics t {cat_join.format(alias='t')}WHERE t.topic=?", "t.", (topic,)
+    if software:
+        return f"FROM public_story_software s {cat_join.format(alias='s')}WHERE s.software=?", "s.", (software,)
+    return "FROM public_catalog c", "c.", ()
 
 
 def _filter_stats(
     db, *, topic: str | None = None, software: str | None = None, omitted_ids: list[str] = (), identity: str = ""
 ) -> tuple[int, str | None]:
-    if topic and software:
-        from_sql = (
-            "FROM public_story_topics t CROSS JOIN public_story_software s "
-            "ON s.story_id=t.story_id AND s.software=? WHERE t.topic=?"
-        )
-        col = "t.story_id"
-        updated_col = "t.updated_at"
-        params: list[object] = [software, topic]
-    elif topic:
-        from_sql = "FROM public_story_topics t WHERE t.topic=?"
-        col = "t.story_id"
-        updated_col = "t.updated_at"
-        params = [topic]
-    else:
-        from_sql = "FROM public_story_software s WHERE s.software=?"
-        col = "s.story_id"
-        updated_col = "s.updated_at"
-        params = [software]
+    from_sql, prefix, filter_params = _filter_query_parts(topic, software, join_catalog=False)
+    col = f"{prefix}story_id"
+    sep = " AND " if filter_params else " WHERE "
     omitted_sql = f" AND {_NOT_OMITTED_SQL.format(col=col)}" if omitted_ids else ""
-    if omitted_ids:
-        params.extend((identity, identity))
+    params: tuple[object, ...] = (*filter_params, identity, identity) if omitted_ids else filter_params
     return db.execute(
-        f"SELECT COUNT(*), MAX({updated_col}) {from_sql} AND {col} NOT IN (SELECT story_id FROM story_aliases){omitted_sql}",
+        f"SELECT COUNT(*), MAX({prefix}updated_at) {from_sql}{sep}{col} NOT IN (SELECT story_id FROM story_aliases){omitted_sql}",
         params,
     ).fetchone()
 
@@ -376,30 +398,15 @@ def _accepted(db, *, order: str = "added_at", batch_size: int = 100, topic: str 
     cursor = None
     secondary = "updated_at" if order == "added_at" else "published_at"
     current = store_mod.get_meta(db, "publication_template")
-    prefix = "t." if topic else ("s." if software else "c.")
-    if topic and software:
-        from_sql = (
-            "FROM public_story_topics t "
-            "CROSS JOIN public_story_software s ON s.story_id=t.story_id AND s.software=? "
-            "JOIN public_catalog c ON c.story_id=t.story_id WHERE t.topic=? AND "
-        )
-        filter_params: tuple[str, ...] = (software, topic)
-    elif topic:
-        from_sql = "FROM public_story_topics t JOIN public_catalog c ON c.story_id=t.story_id WHERE t.topic=? AND "
-        filter_params = (topic,)
-    elif software:
-        from_sql = "FROM public_story_software s JOIN public_catalog c ON c.story_id=s.story_id WHERE s.software=? AND "
-        filter_params = (software,)
-    else:
-        from_sql = "FROM public_catalog c WHERE "
-        filter_params = ()
+    from_sql, prefix, filter_params = _filter_query_parts(topic, software, join_catalog=True)
+    sep = " AND " if filter_params else " WHERE "
     while True:
         cursor_sql = f" AND ({prefix}{order},{prefix}{secondary},{prefix}story_id) < (?,?,?)" if cursor else ""
         params = (*filter_params, *(cursor or ()), batch_size)
         rows = db.execute(
             f"""SELECT c.story_id,c.published_at,c.updated_at,c.added_at,c.template_hash,c.json_sha256,
                        CASE WHEN typeof(c.public_json)='text' THEN CAST(c.public_json AS BLOB) END AS public_json
-                {from_sql}{prefix}story_id NOT IN (SELECT story_id FROM story_aliases){cursor_sql}
+                {from_sql}{sep}{prefix}story_id NOT IN (SELECT story_id FROM story_aliases){cursor_sql}
                 ORDER BY {prefix}{order} DESC,{prefix}{secondary} DESC,{prefix}story_id DESC LIMIT ?""",
             params,
         ).fetchall()
@@ -495,8 +502,8 @@ def _pointer(artifacts: Artifacts, db, site: dict, base: str, identity: str, sto
     pointer = render.pointer_json(base, story_id, survivor_id)
     with db:
         public_json, checksum = artifacts.write_article(story_id, article, pointer)
-        removed = _delete_story_indexes(db, story_id)
-        if accepted["json_sha256"] != checksum or accepted["template_hash"] == "" or removed:
+        removed = _clear_story_indexes(db, story_id)
+        if not removed and (accepted["json_sha256"] != checksum or accepted["template_hash"] == ""):
             store_mod.bump_meta(db, "publication_catalog_revision")
         db.execute(
             "UPDATE public_catalog SET template_hash=?,json_sha256=?,public_json=? WHERE story_id=?",
@@ -612,11 +619,10 @@ def build(config: dict, store, *, force: bool = False) -> dict:
                 _pointer(artifacts, db, site, base, identity, row["id"], alias[1])
             else:
                 with db:
-                    removed_indexes = _delete_story_indexes(db, row["id"])
+                    removed_indexes = _clear_story_indexes(db, row["id"])
                     _dequeue(db, row["id"])
-                    if removed_indexes or _catalog_row(db, row["id"]) is not None:
-                        store_mod.bump_meta(db, "publication_catalog_revision")
-                        store_mod.set_meta(db, publication_dirty="1")
+                    if not removed_indexes and _catalog_row(db, row["id"]) is not None:
+                        _mark_catalog_dirty(db)
             continue
         quarantined = False
         accepted = None
@@ -633,11 +639,9 @@ def build(config: dict, store, *, force: bool = False) -> dict:
                 if (parsed_payload := saved_object(row["payload"], allow_surrogates=True)) is None:
                     raise ValueError("Damaged story payload")
                 story = render.prepare_story(parsed_payload, editorial=editorial.public_metadata(db, row["id"]))
-                if story["id"] != row["id"]:
-                    raise ValueError("Story identity differs from its database row")
-                article = render.article_html(site, base, story)
-                render.public_json_text(story).encode("utf-8")
-                article.encode("utf-8")
+                story, article = _render_and_verify_article(
+                    site, base, story, row["id"], "Story identity differs from its database row",
+                )
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
             with db:
                 db.execute("UPDATE public_render_queue SET last_error=? WHERE story_id=?", (type(exc).__name__, row["id"]))
@@ -645,55 +649,27 @@ def build(config: dict, store, *, force: bool = False) -> dict:
             if accepted is not None or (accepted := _catalog_row(db, row["id"])) is None:
                 if accepted is not None:
                     with db:
-                        if _delete_story_indexes(db, row["id"]):
-                            store_mod.bump_meta(db, "publication_catalog_revision")
-                            store_mod.set_meta(db, publication_dirty="1")
+                        _clear_story_indexes(db, row["id"])
                 continue
             try:
                 story, article = _render_accepted(db, site, base, accepted)
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
                 with db:
-                    if _delete_story_indexes(db, row["id"]):
-                        store_mod.bump_meta(db, "publication_catalog_revision")
-                        store_mod.set_meta(db, publication_dirty="1")
+                    _clear_story_indexes(db, row["id"])
                 continue
             quarantined = True
         with db:
             public_json, checksum = artifacts.write_article(story["id"], article, story)
             previous = accepted or _catalog_row(db, story["id"])
-            expected_topics = [(topic, story["id"], story["added_at"], story["updated_at"]) for topic in story["tags"]]
-            topics_stale = previous is None or previous["json_sha256"] != checksum or {
-                tuple(topic_row)
-                for topic_row in db.execute(
-                    "SELECT topic,story_id,added_at,updated_at FROM public_story_topics WHERE story_id=?",
-                    (story["id"],),
-                )
-            } != set(expected_topics)
-            if topics_stale:
+            force_sync = previous is None or previous["json_sha256"] != checksum
+            topics_changed = _sync_story_index(
+                db, "public_story_topics", "topic", story, story["tags"], force=force_sync,
+            )
+            software_changed = _sync_story_index(
+                db, "public_story_software", "software", story, render.story_software(story), force=force_sync,
+            )
+            if topics_changed or software_changed:
                 store_mod.bump_meta(db, "publication_catalog_revision")
-                db.execute("DELETE FROM public_story_topics WHERE story_id=?", (story["id"],))
-                db.executemany(
-                    "INSERT INTO public_story_topics(topic,story_id,added_at,updated_at) VALUES(?,?,?,?)",
-                    expected_topics,
-                )
-            expected_software = [
-                (sw, story["id"], story["added_at"], story["updated_at"]) for sw in render.story_software(story)
-            ]
-            software_stale = previous is None or previous["json_sha256"] != checksum or {
-                tuple(sw_row)
-                for sw_row in db.execute(
-                    "SELECT software,story_id,added_at,updated_at FROM public_story_software WHERE story_id=?",
-                    (story["id"],),
-                )
-            } != set(expected_software)
-            if software_stale:
-                if not topics_stale:
-                    store_mod.bump_meta(db, "publication_catalog_revision")
-                db.execute("DELETE FROM public_story_software WHERE story_id=?", (story["id"],))
-                db.executemany(
-                    "INSERT INTO public_story_software(software,story_id,added_at,updated_at) VALUES(?,?,?,?)",
-                    expected_software,
-                )
             db.execute(
                 """INSERT INTO public_catalog(story_id,published_at,updated_at,added_at,source_hash,template_hash,json_sha256,public_json)
                    VALUES(?,?,?,?,'',?,?,?) ON CONFLICT(story_id) DO UPDATE SET
@@ -709,8 +685,7 @@ def build(config: dict, store, *, force: bool = False) -> dict:
             + db.execute("DELETE FROM public_story_software WHERE story_id IN (SELECT story_id FROM story_aliases)").rowcount
         )
         if removed_aliases:
-            store_mod.bump_meta(db, "publication_catalog_revision")
-            store_mod.set_meta(db, publication_dirty="1")
+            _mark_catalog_dirty(db)
     omitted_ids = _sync_catalog_checks(db, identity)
     total_catalog, active_catalog, latest = db.execute(
         """SELECT COUNT(*),

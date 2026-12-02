@@ -161,17 +161,13 @@ def _valid_prior_comments(raw_comments: object) -> list[dict]:
     return []
 
 
-def _body_chars(notes: list[dict]) -> int:
-    return sum(len(body) for n in notes if isinstance(n, dict) and isinstance(body := n.get("body"), str))
-
-
 def _tail_was_clipped(notes: list[dict]) -> bool:
     if not notes or not isinstance(tail := notes[-1], dict):
         return False
     clipped = tail.get("body_clipped")
     if type(clipped) is bool:
         return clipped
-    return _body_chars(notes) >= TOTAL_CHARS
+    return sum(len(body) for n in notes if isinstance(n, dict) and isinstance(body := n.get("body"), str)) >= TOTAL_CHARS
 
 
 def is_budget_clipped_prefix(prev_notes: dict[str, dict], curr_notes: list[dict]) -> bool:
@@ -263,15 +259,11 @@ def fetch_comments(client, source, item):
         if not isinstance(note, dict):
             raise CommentError("Public note visibility is unknown")
         if note.get("internal") is True or note.get("system") is True:
-            if isinstance(raw_id := note.get("id"), str) and (nkey := note_key(raw_id)):
+            raw_id = note.get("id") if isinstance(note.get("id"), str) else ""
+            if nkey := note_key(raw_id):
                 seen_node_keys.add(nkey)
             if isinstance(raw_created := note.get("createdAt"), str):
-                try:
-                    created_ts = timestamp(raw_created)
-                except ValueError:
-                    created_ts = ""
-                if created_ts and created_ts <= received:
-                    raw_id = note.get("id") if isinstance(note.get("id"), str) else ""
+                if (created_ts := timestamp(raw_created, "")) and created_ts <= received:
                     node_floor_keys.append(_note_sort_key({"id": raw_id, "created_at": created_ts}))
             continue
         if note.get("internal") is not False or note.get("system") is not False:
@@ -313,41 +305,50 @@ def fetch_comments(client, source, item):
         nkey = note_key(raw_note["id"])
         old_note = prior.get(nkey)
         raw_body = raw_note["body"]
-        raw_sha = _body_sha256(raw_body)
-        old_body = old_note.get("body") if old_note is not None and isinstance(old_note.get("body"), str) else None
-        old_full_sha = (
-            old_note["body_sha256"]
-            if old_note is not None and isinstance(old_note.get("body_sha256"), str)
-            else (_body_sha256(old_body) if old_note is not None and nkey != prev_tail_key and old_body is not None else None)
-        )
-        if old_note is not None and (
-            old_body == raw_body
-            or (old_full_sha is not None and old_full_sha == raw_sha)
-            or (
-                old_body is not None
-                and (
-                    (
-                        nkey == prev_tail_key
-                        and raw_body.startswith(old_body)
-                        and raw_note.get("edited_at") == old_note.get("edited_at")
-                    )
-                    or (
-                        0 < remaining < len(old_body)
-                        and len(raw_body) > remaining
-                        and len(selected) < MAX_COMMENTS
-                        and old_body.startswith(raw_body[:remaining])
+        raw_sha_val: str | None = None
+
+        def _raw_sha() -> str:
+            nonlocal raw_sha_val
+            if raw_sha_val is None:
+                raw_sha_val = _body_sha256(raw_body)
+            return raw_sha_val
+
+        old_full_sha = None
+        if old_note is not None:
+            old_body = old_note.get("body") if isinstance(old_note.get("body"), str) else None
+            old_full_sha = (
+                old_note["body_sha256"]
+                if isinstance(old_note.get("body_sha256"), str)
+                else (_body_sha256(old_body) if nkey != prev_tail_key and old_body is not None else None)
+            )
+            if (
+                old_body == raw_body
+                or (old_full_sha is not None and old_full_sha == _raw_sha())
+                or (
+                    old_body is not None
+                    and (
+                        (
+                            nkey == prev_tail_key
+                            and raw_body.startswith(old_body)
+                            and raw_note.get("edited_at") == old_note.get("edited_at")
+                        )
+                        or (
+                            0 < remaining < len(old_body)
+                            and len(raw_body) > remaining
+                            and len(selected) < MAX_COMMENTS
+                            and old_body.startswith(raw_body[:remaining])
+                        )
                     )
                 )
-            )
-        ):
-            _preserve_edited_at(raw_note, old_note)
+            ):
+                _preserve_edited_at(raw_note, old_note)
         if remaining <= 0 or len(selected) >= MAX_COMMENTS:
             continue
         was_clipped = len(raw_body) > remaining
         clipped = {**raw_note, "body": raw_body[:remaining]}
         if was_clipped:
             clipped["body_clipped"] = True
-            clipped["body_sha256"] = raw_sha
+            clipped["body_sha256"] = _raw_sha()
             clipped_baselines[nkey] = old_full_sha
         elif len(raw_body) == remaining:
             clipped["body_clipped"] = False
@@ -492,7 +493,8 @@ def _compose(
             if not isinstance(entry.get("edited_at"), str) or entry["edited_at"] <= prev_time:
                 entry["edited_at"] = max(checked, prev_time)
         composed_notes.append(entry)
-    if isinstance(notes, _CommentWindow) and window_truncated is None:
+    is_window = isinstance(notes, _CommentWindow)
+    if is_window and window_truncated is None:
         dirauth_source, dirauth_truncated, dirauth_floor, seen_node_keys = (
             notes.window_notes, notes.graphql_truncated, notes.graphql_floor_key, notes.seen_node_keys
         )
@@ -514,8 +516,7 @@ def _compose(
         result["dirauth_notes"] = dirauth_list
     else:
         result.pop("dirauth_notes", None)
-    fetched_state = notes.upstream_state if isinstance(notes, _CommentWindow) else ""
-    fetched_closed = notes.closed_at if isinstance(notes, _CommentWindow) else ""
+    fetched_state, fetched_closed = (notes.upstream_state, notes.closed_at) if is_window else ("", "")
     if fetched_state == "closed":
         was_closed = result.get("upstream_state") == "closed"
         closed_at = min(fetched_closed, checked) if fetched_closed else ""
@@ -871,14 +872,13 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
         " AND json_extract(s.payload,'$.state')='developing')"
     )
     developing = store.db.execute(
-        f"SELECT {columns} FROM items i LEFT JOIN comment_cache c ON c.item_id=i.id "
-        f"WHERE i.source_id=? AND {due}{unlocked} AND i.story_id IS NOT NULL AND {developing_expr} "
+        select + f" AND i.story_id IS NOT NULL AND {developing_expr} "
         "ORDER BY COALESCE(CASE WHEN c.source_key=? THEN c.checked_at END,'') ASC,i.last_seen DESC,i.id LIMIT ?",
         (*args, key, limit),
     ).fetchall()
-    published = list(developing)
-    if len(published) < limit:
-        rem = limit - len(published)
+    tail = []
+    if len(developing) < limit:
+        rem = limit - len(developing)
         tail = store.db.execute(
             select + f" AND i.story_id IS NOT NULL AND NOT {developing_expr} AND i.id>? ORDER BY i.id LIMIT ?",
             (*args, cursor, rem),
@@ -888,11 +888,9 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
                 select + f" AND i.story_id IS NOT NULL AND NOT {developing_expr} AND i.id<=? ORDER BY i.id LIMIT ?",
                 (*args, cursor, rem - len(tail)),
             ).fetchall()
-        published.extend(tail)
-    developing_ids = {row["id"] for row in developing}
     groups = (
         [(row, False) for row in recent],
-        [(row, "developing" if row["id"] in developing_ids else True) for row in published],
+        [*((row, "developing") for row in developing), *((row, True) for row in tail)],
     )
     if not recent_first:
         groups = groups[::-1]

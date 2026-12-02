@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
-import inspect
 import logging
 import re
 
@@ -22,13 +21,13 @@ from .llm import (
     validate_schema_field,
 )
 from .schema import FIELD_LIMITS
-from .util import LIST_ARCHIVE_HOST, _url_host, digest, safe_canonical_url
+from .util import LIST_ARCHIVE_HOST, _url_host, advisory_ids, digest, filter_kwargs, supports_kwarg
 
 REFRESH_VERSION = "onionflash-refresh-7"
 MAX_REFRESHES_PER_RUN = 4
+_LOG = logging.getLogger(__name__)
 _IMMUTABLE_LABEL_HOLDS = frozenset({"merge_state", "confirmed_source", "trove_category", "release_state"})
 
-_ADVISORY_ID_RE = re.compile(r"\b(?:TROVE|CVE)-\d{4}-\d+\b", re.IGNORECASE)
 _PROSE_ONLY_FIELDS = frozenset({"title", "summary", "why_it_matters"})
 _LOWERCASE_TITLE_IDENTIFIERS = frozenset({"oniux"})
 _LEADING_LOWERCASE_TOKEN_RE = re.compile(r"[a-z][A-Za-z0-9._:/-]*")
@@ -56,7 +55,7 @@ def policy_hash(config: dict) -> str:
 
 
 def _citation_key(url: object) -> str:
-    return source_packet._citation_url_key(url) or safe_canonical_url(url) or (url if isinstance(url, str) else "")
+    return source_packet._citation_url_key(url) or (url if isinstance(url, str) else "")
 
 
 def _has_text_passages(unit: dict) -> bool:
@@ -158,12 +157,7 @@ def _has_disallowed_lowercase_title(title: str, story_payload: dict, packet: dic
     stripped = title.strip()
     if not stripped or not (stripped[0].isascii() and stripped[0].islower()):
         return False
-    match = _LEADING_LOWERCASE_TOKEN_RE.match(stripped)
-    if match is None:
-        return True
-    token = match.group(0).rstrip(".,;:")
-    if not token:
-        return True
+    token = _LEADING_LOWERCASE_TOKEN_RE.match(stripped).group(0).rstrip(".,;:")
     if token in _LOWERCASE_TITLE_IDENTIFIERS:
         return False
     if not _IDENTIFIER_SHAPE_RE.search(token):
@@ -237,9 +231,7 @@ def _check_prose_invariants(cleaned: dict, story_payload: dict, packet: dict) ->
         raise AnalysisError("Refresh title must start with a capital letter or source-verbatim lowercase identifier", code="refresh.lowercase_title")
     if not is_complete_sentence(cleaned["summary"]):
         raise AnalysisError("Refresh summary must be a complete punctuated sentence", code="refresh.incomplete_sentence")
-    orig_ids = {m.upper() for m in _ADVISORY_ID_RE.findall(str(story_payload.get('title') or ''))}
-    new_ids = {m.upper() for m in _ADVISORY_ID_RE.findall(cleaned["title"])}
-    if orig_ids - new_ids:
+    if advisory_ids(story_payload.get("title")) - advisory_ids(cleaned["title"]):
         err = AnalysisError("Refresh dropped advisory identifier from title", code="refresh.dropped_advisory_id")
         err.draft = dict(cleaned)
         raise err
@@ -320,47 +312,37 @@ class StoryRefresher(CompletionClient):
             ],
         }
 
+    def _complete_prose(self, prompt: str, story_payload: dict, packet: dict, **extra: object) -> dict:
+        payload = {"current_story": self._story_context(story_payload), **extra, "packet": packet}
+        reply = self.complete(prompt, payload, REFRESH_SCHEMA, "onionflash_refresh")
+        return validate_refreshed_prose(reply, story_payload, packet)
+
     def synthesize(self, story_payload: dict, packet: dict) -> dict:
         """Draft and validate refreshed `title`, `summary`, and `why_it_matters` from `packet`."""
-        payload = {
-            "current_story": self._story_context(story_payload),
-            "packet": packet,
-        }
-        reply = self.complete(REFRESH_PROMPT, payload, REFRESH_SCHEMA, "onionflash_refresh")
-        return validate_refreshed_prose(reply, story_payload, packet)
+        return self._complete_prose(REFRESH_PROMPT, story_payload, packet)
 
     def repair(self, story: dict, draft: dict, review_result: dict, packet: dict) -> dict:
         """Synthesize a bounded feedback-guided prose repair after a fixable factual hold."""
         raw_criteria = review_result.get("criteria") if isinstance(review_result, dict) else None
         failed = decisions.failed_criteria(raw_criteria) if isinstance(raw_criteria, dict) else {}
-        payload = {
-            "current_story": self._story_context(story),
-            "previous_draft": {
-                "title": draft.get("title", "") if isinstance(draft, dict) else "",
-                "summary": draft.get("summary", "") if isinstance(draft, dict) else "",
-                "why_it_matters": draft.get("why_it_matters", "") if isinstance(draft, dict) else "",
-            },
-            "failed_criteria": failed,
-            "packet": packet,
+        previous_draft = {
+            k: draft.get(k, "") if isinstance(draft, dict) else "" for k in ("title", "summary", "why_it_matters")
         }
-        reply = self.complete(REFRESH_REPAIR_PROMPT, payload, REFRESH_SCHEMA, "onionflash_refresh")
-        return validate_refreshed_prose(reply, story, packet)
+        return self._complete_prose(
+            REFRESH_REPAIR_PROMPT,
+            story,
+            packet,
+            previous_draft=previous_draft,
+            failed_criteria=failed,
+        )
 
 
 def _review_with_signature(reviewer_obj, candidate_public: dict, packet: dict, *, specialist: str | None = None) -> dict:
     review_fn = reviewer_obj.review
-    try:
-        params = inspect.signature(review_fn).parameters
-    except (TypeError, ValueError):
-        params = {}
-    accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-    kwargs: dict[str, object] = {}
-    if "verification" in params or accepts_varkw:
-        kwargs["verification"] = True
-    if "coverage" in params or accepts_varkw:
-        kwargs["coverage"] = None
-    if specialist is not None and ("specialist" in params or accepts_varkw):
-        kwargs["specialist"] = specialist
+    kwargs = filter_kwargs(
+        review_fn,
+        {"verification": True, "coverage": None, **({"specialist": specialist} if specialist is not None else {})},
+    )
     return review_fn(candidate_public, packet, **kwargs)
 
 
@@ -373,15 +355,11 @@ def verify_refreshed_story(
     specialists: int = 1,
 ) -> dict:
     """Verify a candidate refreshed story via fresh `Reviewer.review(..., verification=True)` (or specialists)."""
-    try:
-        params = inspect.signature(reviewer.review).parameters
-    except (TypeError, ValueError):
-        params = {}
     spec_names = tuple(getattr(review_mod, "SPECIALISTS", ()))
     merge_fn = getattr(review_mod, "merge_specialist_verdicts", None)
     use_specialists = (
         specialists > 1
-        and any(p.name == "specialist" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        and supports_kwarg(reviewer.review, "specialist")
         and len(spec_names) >= 2
         and callable(merge_fn)
     )
@@ -408,13 +386,7 @@ def verify_refreshed_story(
             verdicts = [fut.result() for fut in [pool.submit(_run_one, s) for s in selected_specs]]
     else:
         verdicts = [_run_one(s) for s in selected_specs]
-    try:
-        merge_params = inspect.signature(merge_fn).parameters
-    except (TypeError, ValueError):
-        merge_params = {}
-    merge_kwargs: dict[str, object] = {}
-    if "specialists" in merge_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in merge_params.values()):
-        merge_kwargs["specialists"] = selected_specs
+    merge_kwargs = filter_kwargs(merge_fn, {"specialists": selected_specs})
     return merge_fn(verdicts, refreshed_candidate, packet, **merge_kwargs)
 
 
@@ -482,15 +454,39 @@ def refresh_story(
 
     def _within_repair_budget() -> bool:
         active_deadline = deadline if deadline is not None else getattr(refresher, "deadline", None)
-        clock = getattr(refresher, "clock", None)
-        return callable(getattr(refresher, "repair", None)) and (
-            active_deadline is None or not callable(clock) or clock() < active_deadline
-        )
+        return callable(getattr(refresher, "repair", None)) and not _past_deadline(refresher, active_deadline)
 
-    refreshed_fields: dict = {}
-    try:
+    def _build_candidate(fields_fn, fallback_title: str | None) -> tuple[dict | None, dict | None, dict | None]:
         try:
-            refreshed_fields = refresher.synthesize(story_payload, packet)
+            fields = fields_fn()
+            candidate_raw = {**copy.deepcopy(story_payload), **fields}
+            cand_public = render.prepare_story(
+                candidate_raw,
+                editorial=editorial.public_metadata(store.db, story_id),
+            )
+            return fields, cand_public, None
+        except CompletionDeferred:
+            raise
+        except AnalysisError as exc:
+            if exc.retryable:
+                raise
+            return None, None, _record_status(
+                "held",
+                code="held.refresh.invalid_output",
+                reason=exc.code,
+                extra={"title": fallback_title, "hold_code": exc.code},
+            )
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return None, None, _record_status(
+                "held",
+                code="held.refresh.invalid_output",
+                reason="invalid_candidate",
+                extra={"title": fallback_title, "hold_code": "invalid_candidate"},
+            )
+
+    def _synthesize_with_prose_repair() -> dict:
+        try:
+            return refresher.synthesize(story_payload, packet)
         except AnalysisError as exc:
             if (
                 exc.retryable
@@ -523,30 +519,11 @@ def refresh_story(
                         }
                     }
                 }
-            refreshed_fields = refresher.repair(story_payload, draft_for_repair, synthetic_repair_review, packet)
-        candidate_raw = {**copy.deepcopy(story_payload), **refreshed_fields}
-        refreshed_public = render.prepare_story(
-            candidate_raw,
-            editorial=editorial.public_metadata(store.db, story_id),
-        )
-    except CompletionDeferred:
-        raise
-    except AnalysisError as exc:
-        if exc.retryable:
-            raise
-        return _record_status(
-            "held",
-            code="held.refresh.invalid_output",
-            reason=exc.code,
-            extra={"title": title, "hold_code": exc.code},
-        )
-    except (ValueError, TypeError, KeyError, AttributeError):
-        return _record_status(
-            "held",
-            code="held.refresh.invalid_output",
-            reason="invalid_candidate",
-            extra={"title": title, "hold_code": "invalid_candidate"},
-        )
+            return refresher.repair(story_payload, draft_for_repair, synthetic_repair_review, packet)
+
+    refreshed_fields, refreshed_public, build_err = _build_candidate(_synthesize_with_prose_repair, title)
+    if build_err is not None:
+        return build_err
 
     primary_kind = (packet["sources"][0].get("kind") or "") if packet.get("sources") else ""
     prepared_for_holds = {
@@ -568,6 +545,14 @@ def refresh_story(
             cand_public["title"]
             if isinstance(cand_public.get("title"), str) and cand_public["title"]
             else title
+        )
+
+    def _record_final_hold(cand_public: dict, holds: list[str]) -> dict:
+        return _record_status(
+            "held",
+            code="held.refresh.final_check",
+            reason=f"final_check_{holds[0]}",
+            extra={"title": _title_for(cand_public), "hold_code": holds[0]},
         )
 
     def _verify_once(cand_public: dict) -> tuple[dict | None, dict | None]:
@@ -656,39 +641,14 @@ def refresh_story(
             k: {"outcome": "fail", "reason": v.removeprefix("fail: ").removeprefix("insufficient: "), "source_refs": []}
             for k, v in reason_criteria.items()
         }}
-        try:
-            repaired_fields = refresher.repair(story_payload, refreshed_fields, synthetic_review, packet)
-            repaired_raw = {**copy.deepcopy(story_payload), **repaired_fields}
-            repaired_public = render.prepare_story(
-                repaired_raw,
-                editorial=editorial.public_metadata(store.db, story_id),
-            )
-        except CompletionDeferred:
-            raise
-        except AnalysisError as exc:
-            if exc.retryable:
-                raise
-            return None, _record_status(
-                "held",
-                code="held.refresh.invalid_output",
-                reason=exc.code,
-                extra={"title": _title_for(refreshed_public), "hold_code": exc.code},
-            )
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return None, _record_status(
-                "held",
-                code="held.refresh.invalid_output",
-                reason="invalid_candidate",
-                extra={"title": _title_for(refreshed_public), "hold_code": "invalid_candidate"},
-            )
-        holds_repaired = _final_holds(repaired_public)
-        if holds_repaired:
-            return None, _record_status(
-                "held",
-                code="held.refresh.final_check",
-                reason=f"final_check_{holds_repaired[0]}",
-                extra={"title": _title_for(repaired_public), "hold_code": holds_repaired[0]},
-            )
+        _, repaired_public, repair_err = _build_candidate(
+            lambda: refresher.repair(story_payload, refreshed_fields, synthetic_review, packet),
+            _title_for(refreshed_public),
+        )
+        if repair_err is not None:
+            return None, repair_err
+        if holds_repaired := _final_holds(repaired_public):
+            return None, _record_final_hold(repaired_public, holds_repaired)
         return repaired_public, None
 
     # Round 1 verification
@@ -708,12 +668,7 @@ def refresh_story(
         if repair_err is not None:
             return repair_err
         if repaired_public is None:
-            return _record_status(
-                "held",
-                code="held.refresh.final_check",
-                reason=f"final_check_{holds[0]}",
-                extra={"title": _title_for(refreshed_public), "hold_code": holds[0]},
-            )
+            return _record_final_hold(refreshed_public, holds)
         refreshed_public = repaired_public
 
     elif verdict_name == "skip":
@@ -759,12 +714,7 @@ def refresh_story(
             if not repair_criteria:
                 if inline_holds:
                     if set(inline_holds) <= _IMMUTABLE_LABEL_HOLDS:
-                        return _record_status(
-                            "held",
-                            code="held.refresh.final_check",
-                            reason=f"final_check_{inline_holds[0]}",
-                            extra={"title": _title_for(refreshed_public), "hold_code": inline_holds[0]},
-                        )
+                        return _record_final_hold(refreshed_public, inline_holds)
                     repair_criteria = {
                         "status": f"fail: Final check rejected {', '.join(inline_holds)}; remove unstated completed-action verbs, shouting caps, or ungrounded claims."
                     }
@@ -775,12 +725,7 @@ def refresh_story(
                 return repair_err
             if repaired_public is None:
                 if inline_holds:
-                    return _record_status(
-                        "held",
-                        code="held.refresh.final_check",
-                        reason=f"final_check_{inline_holds[0]}",
-                        extra={"title": _title_for(refreshed_public), "hold_code": inline_holds[0]},
-                    )
+                    return _record_final_hold(refreshed_public, inline_holds)
                 return _record_verdict_rejection(verdict, refreshed_public)
             refreshed_public = repaired_public
     else:
@@ -791,16 +736,17 @@ def refresh_story(
     if err_outcome2 is not None:
         return err_outcome2
     if isinstance(verdict2, dict) and verdict2.get("verdict") == "approve":
-        holds2 = _final_holds(refreshed_public)
-        if holds2:
-            return _record_status(
-                "held",
-                code="held.refresh.final_check",
-                reason=f"final_check_{holds2[0]}",
-                extra={"title": _title_for(refreshed_public), "hold_code": holds2[0]},
-            )
+        if holds2 := _final_holds(refreshed_public):
+            return _record_final_hold(refreshed_public, holds2)
         return _commit_refresh(refreshed_public)
     return _record_verdict_rejection(verdict2, refreshed_public)
+
+
+def _past_deadline(obj: object, deadline: float | None) -> bool:
+    if deadline is None or obj is None:
+        return False
+    clock = getattr(obj, "clock", None)
+    return callable(clock) and clock() >= deadline
 
 
 def refresh_due_stories(
@@ -830,10 +776,9 @@ def refresh_due_stories(
     }
     if not allow_network or endpoint_failures >= 2 or max_refreshes <= 0:
         return stats
-    if deadline is not None and refresher is not None and getattr(refresher, "clock", None):
-        if refresher.clock() >= deadline:
-            stats["budget_reached"] = True
-            return stats
+    if _past_deadline(refresher, deadline):
+        stats["budget_reached"] = True
+        return stats
     current_policy_hash = policy_hash if policy_hash is not None else globals()['policy_hash'](config)
     candidates = store.refresh_candidates(limit=max_refreshes, policy_hash=current_policy_hash)
     if not candidates:
@@ -849,8 +794,7 @@ def refresh_due_stories(
         for entry in candidates:
             if stats["endpoint_failures"] >= 2:
                 break
-            clock = getattr(active_refresher, "clock", None)
-            if deadline is not None and callable(clock) and clock() >= deadline:
+            if _past_deadline(active_refresher, deadline):
                 stats["budget_reached"] = True
                 break
             stats["attempted"] += 1
@@ -875,7 +819,7 @@ def refresh_due_stories(
                 if exc.retryable:
                     stats["endpoint_failures"] += 1
                     continue
-                logging.getLogger(__name__).warning(
+                _LOG.warning(
                     "Living story refresh failed for %s (%s): %s",
                     entry.get("story_id"),
                     exc.code,
@@ -888,7 +832,7 @@ def refresh_due_stories(
         stats["calls"] = max(0, getattr(active_refresher, "calls", 0) - before_calls)
         if own_refresher:
             active_refresher.close()
-    logging.getLogger(__name__).info(
+    _LOG.info(
         "Living story refresh summary: attempted=%d refreshed=%d held=%d skipped=%d",
         stats["attempted"],
         stats["refreshed"],

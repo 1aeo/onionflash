@@ -7,8 +7,9 @@ import sqlite3
 import pytest
 
 from helpers import (
-    LATER, Writer, analysis, decision_codes, editorial_act, item, item_row, job, job_record, patch_cli_pipeline,
-    pending, run_gate as run, seed_source_story, update_analysis, verdict, wire_reviewer,
+    LATER, Writer, analysis, decision_codes, editorial_act, item, item_row, job, job_record,
+    mapped_item, patch_cli_pipeline, pending, run_gate as run, seed_source_story, update_analysis,
+    verdict, wire_reviewer,
 )
 from onionflash import candidate, cli, editorial, publication, review, review_gate
 from onionflash.analyze import cache_key
@@ -158,8 +159,7 @@ def test_early_skip_cannot_remove_a_newer_associated_job(llm_context, monkeypatc
     def _reassociate():
         nonlocal fired
         fired = True
-        with store.db:
-            store.db.execute("UPDATE items SET story_id=? WHERE id=?", (target["id"], row["id"]))
+        mapped_item(store, row, target["id"])
         current = item_row(store, row)
         with pytest.raises(AnalysisError):
             run(cfg, store, current, Writer(update_analysis(update=src["content"], evidence=[src["content"]])), inner)
@@ -313,8 +313,7 @@ def test_cli_does_not_apply_an_obsolete_failure_to_new_work(llm_context, monkeyp
 
     def _obsolete(_incoming, _prior=None):
         if mutation == "association":
-            with store.db:
-                store.db.execute("UPDATE items SET story_id=? WHERE id=?", (target["id"], old["id"]))
+            mapped_item(store, old, target["id"])
             draft = update_analysis(update=src["content"], evidence=[src["content"]])
         else:
             updated = {**src, "content": src["content"] + " A new revision adds detail.", "updated_at": LATER}

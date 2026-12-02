@@ -27,13 +27,12 @@ from .schema import (
     PRODUCTS,
     PUBLIC_STATES,
     SEMANTIC_FIELDS,
-    SHA256_RE,
     STORY_ID_RE,
     UPDATE_CHARS,
 )
 from .util import (
     _SURROGATE_RE, canonical_url, digest, gitlab_url_variants, has_invalid_text_chars,
-    now_iso, saved_object, strict_json, timestamp,
+    is_sha256, now_iso, saved_object, strict_json, timestamp,
 )
 
 FIELDS = frozenset({*SEMANTIC_FIELDS, "sources", "updates"})
@@ -144,7 +143,7 @@ def _id(value: str) -> str:
 
 
 def _require_expect_hash(expect_hash: object) -> None:
-    if not isinstance(expect_hash, str) or not SHA256_RE.fullmatch(expect_hash):
+    if not is_sha256(expect_hash):
         raise ValueError("A current expected story hash is required")
 
 
@@ -213,6 +212,29 @@ def requeue_items(db, item_ids: list[str]) -> None:
     db.execute(f"UPDATE items SET {RESET_PENDING_SQL} WHERE id IN ({marks})", item_ids)
 
 
+def _load_control(db, story_id: str) -> dict | None:
+    row = db.execute(
+        """SELECT story_id,revision,locked,retracted,held_updates,
+                  CASE WHEN typeof(notice_action)='text' THEN CAST(notice_action AS BLOB) END AS _notice_action,
+                  CASE WHEN typeof(notice_reason)='text' THEN CAST(notice_reason AS BLOB) END AS _notice_reason,
+                  CASE WHEN typeof(notice_at)='text' THEN CAST(notice_at AS BLOB) END AS _notice_at
+           FROM editorial_controls WHERE story_id=?""",
+        (story_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "story_id": row["story_id"],
+        "revision": row["revision"],
+        "locked": row["locked"],
+        "retracted": row["retracted"],
+        "held_updates": row["held_updates"],
+        "notice_action": _decode_utf8(row["_notice_action"]),
+        "notice_reason": _decode_utf8(row["_notice_reason"]),
+        "notice_at": _decode_utf8(row["_notice_at"]),
+    }
+
+
 def _published(db, story_id: str) -> dict | None:
     row = db.execute(
         "SELECT CASE WHEN typeof(public_json)='text' THEN CAST(public_json AS BLOB) END AS public_json,json_sha256 "
@@ -222,11 +244,9 @@ def _published(db, story_id: str) -> dict | None:
     if row is None:
         return None
     raw_blob = row["public_json"]
-    if raw_blob is None or hashlib.sha256(raw_blob).hexdigest() != row["json_sha256"]:
-        raise ValueError("Published story snapshot failed its integrity check")
-    if (raw_text := _decode_utf8(raw_blob)) is None:
-        raise ValueError("Published story snapshot failed its integrity check")
     try:
+        if raw_blob is None or hashlib.sha256(raw_blob).hexdigest() != row["json_sha256"] or (raw_text := _decode_utf8(raw_blob)) is None:
+            raise ValueError
         public = json.loads(raw_text)
     except (ValueError, RecursionError) as exc:
         raise ValueError("Published story snapshot failed its integrity check") from exc
@@ -308,12 +328,7 @@ def _snapshot(db, story_id: str, expect_hash: str | None = None) -> dict:
     ).fetchone()
     if row is None:
         raise ValueError("Unknown story; restore its stored record before editing")
-    payload_text = None
-    if row["payload_type"] == "text":
-        try:
-            payload_text = str(row["payload_blob"], "utf-8")
-        except UnicodeError:
-            payload_text = None
+    payload_text = _decode_utf8(row["payload_blob"]) if row["payload_type"] == "text" else None
     record = {
         "id": row["id"],
         "cluster_key": row["cluster_key"],
@@ -327,28 +342,7 @@ def _snapshot(db, story_id: str, expect_hash: str | None = None) -> dict:
         "published_at": row["published_at"],
         "updated_at": row["updated_at"],
     }
-    control_row = db.execute(
-        """SELECT story_id,revision,locked,retracted,held_updates,
-                  CASE WHEN typeof(notice_action)='text' THEN CAST(notice_action AS BLOB) END AS _notice_action,
-                  CASE WHEN typeof(notice_reason)='text' THEN CAST(notice_reason AS BLOB) END AS _notice_reason,
-                  CASE WHEN typeof(notice_at)='text' THEN CAST(notice_at AS BLOB) END AS _notice_at
-           FROM editorial_controls WHERE story_id=?""",
-        (story_id,),
-    ).fetchone()
-    control = (
-        {
-            "story_id": control_row["story_id"],
-            "revision": control_row["revision"],
-            "locked": control_row["locked"],
-            "retracted": control_row["retracted"],
-            "held_updates": control_row["held_updates"],
-            "notice_action": _decode_utf8(control_row["_notice_action"]),
-            "notice_reason": _decode_utf8(control_row["_notice_reason"]),
-            "notice_at": _decode_utf8(control_row["_notice_at"]),
-        }
-        if control_row
-        else None
-    )
+    control = _load_control(db, story_id)
     is_retracted = bool(control and control["retracted"])
     published = _published(db, story_id)
     fallback = False
@@ -408,6 +402,10 @@ def history(db, story_id: str) -> dict:
         (_id(story_id),),
     ):
         record = {"story_id": row["story_id"], "revision": row["revision"]}
+
+        def _blob_hex(blob: object) -> str:
+            return blob.hex() if isinstance(blob, (bytes, bytearray)) else str(blob)
+
         for col in ("action", "reason", "created_at", "before_hash", "after_hash"):
             kind, blob = row[f"_{col}_t"], row[f"_{col}_b"]
             if kind == "null" or blob is None:
@@ -415,13 +413,13 @@ def history(db, story_id: str) -> dict:
             elif kind == "text":
                 record[col] = _strip_surrogates(_decode_utf8(blob, replace=True))
             else:
-                record[col] = blob.hex() if isinstance(blob, (bytes, bytearray)) else str(blob)
+                record[col] = _blob_hex(blob)
         for col in ("before_story", "before_public", "after_story", "after_public"):
             kind, blob = row[f"_{col}_t"], row[f"_{col}_b"]
             if kind == "null" or blob is None:
                 value = None
             elif kind != "text":
-                value = {"unparseable_record": blob.hex() if isinstance(blob, (bytes, bytearray)) else str(blob)}
+                value = {"unparseable_record": _blob_hex(blob)}
             elif (raw_text := _decode_utf8(blob)) is None:
                 value = {"unparseable_record": _decode_utf8(blob, replace=True)}
             else:
@@ -462,23 +460,13 @@ def _clean_history_updates(raw_updates: object) -> list[dict]:
 
 def public_metadata(db, story_id: str) -> dict | None:
     """Build bounded public editorial notice and revision metadata for rendering."""
-    control = db.execute(
-        """SELECT revision,locked,retracted,
-                  CASE WHEN typeof(notice_action)='text' THEN CAST(notice_action AS BLOB) END AS notice_action,
-                  CASE WHEN typeof(notice_at)='text' THEN CAST(notice_at AS BLOB) END AS notice_at,
-                  CASE WHEN typeof(notice_reason)='text' THEN CAST(notice_reason AS BLOB) END AS notice_reason
-           FROM editorial_controls WHERE story_id=?""",
-        (story_id,),
-    ).fetchone()
+    control = _load_control(db, story_id)
     if control is None:
         return None
-    if (
-        (notice_action := _decode_utf8(control["notice_action"])) is None
-        or (notice_at := _decode_utf8(control["notice_at"])) is None
-        or (raw_notice_reason := _decode_utf8(control["notice_reason"])) is None
-    ):
+    if any(control[k] is None for k in ("notice_action", "notice_at", "notice_reason")):
         raise ValueError("Invalid editorial notice reason")
-    notice_reason = _text(raw_notice_reason, 1000)
+    notice_action, notice_at = control["notice_action"], control["notice_at"]
+    notice_reason = _text(control["notice_reason"], 1000)
     rows = db.execute(
         """SELECT revision,
                   CASE WHEN typeof(action)='text' THEN CAST(action AS BLOB) END AS action,
@@ -597,12 +585,9 @@ def _apply(db, story_id: str, action: str, *, reason: str, expect_hash: str,
                 raise ValueError("Correction does not change any public field")
         elif action == "retract":
             public.update(retracted_fields(reason))
-            if not isinstance(public.get("category"), str) or public["category"] not in CATEGORIES:
-                public["category"] = "network"
-            if not isinstance(public.get("confidence"), str) or public["confidence"] not in CONFIDENCES:
-                public["confidence"] = "reported"
-            if not isinstance(public.get("state"), str) or public["state"] not in PUBLIC_STATES:
-                public["state"] = "developing"
+            for field, allowed, fallback in (("category", CATEGORIES, "network"), ("confidence", CONFIDENCES, "reported"), ("state", PUBLIC_STATES, "developing")):
+                if not isinstance(public.get(field), str) or public[field] not in allowed:
+                    public[field] = fallback
             retracted = True
         elif action == "restore":
             if type(revision) is not int or not 0 <= revision < current["revision"]:
@@ -767,6 +752,9 @@ def merge(db, story_id: str, survivor_id: str, *, reason: str, expect_hash: str 
                     decisions.record(db, hid, "held.gate.story_locked", stamp, merged_from=story_id)
             else:
                 requeue_items(db, held_ids)
+        has_software_table = bool(db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='public_story_software'"
+        ).fetchone())
         for (aid,) in db.execute(
             "SELECT a.story_id FROM story_aliases a JOIN public_catalog c ON c.story_id=a.story_id ORDER BY a.story_id"
         ).fetchall():
@@ -780,9 +768,7 @@ def merge(db, story_id: str, survivor_id: str, *, reason: str, expect_hash: str 
                 (stamp, psha, pjson, aid),
             )
             db.execute("DELETE FROM public_story_topics WHERE story_id=?", (aid,))
-            if db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='public_story_software'"
-            ).fetchone():
+            if has_software_table:
                 db.execute("DELETE FROM public_story_software WHERE story_id=?", (aid,))
             _enqueue_render(db, aid)
         if transferred_network:

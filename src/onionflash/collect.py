@@ -298,18 +298,6 @@ def _clean_tag_message(raw: object) -> str:
     return "\n".join(line.rstrip() for line in stripped.splitlines()).strip()
 
 
-def _clean_release_description(tag_obj: dict) -> str:
-    """Return substantive `release.description` text after stripping release-cli boilerplate."""
-    rel = tag_obj.get("release")
-    if not isinstance(rel, dict):
-        return ""
-    desc = rel.get("description")
-    if not isinstance(desc, str):
-        return ""
-    kept = [ln.rstrip() for ln in desc.splitlines() if ln.strip() and not _RELEASE_CLI_BOILERPLATE_RE.match(ln)]
-    return "\n".join(kept).strip()
-
-
 def _norm_tag_token(text: str) -> str:
     collapsed = re.sub(r"[\s_-]+", "-", text.strip().lower()).strip("-")
     return re.sub(r"^v(?=[\d-])", "", collapsed)
@@ -344,13 +332,7 @@ def _strip_trivial_tag_lines(message: str, tag_name: str, item_title: str) -> st
 
 def _is_substantive_tag_message(message: str, tag_name: str, item_title: str) -> bool:
     """Return whether `message` carries notes beyond bare tag names or version-bump lines."""
-    if not message:
-        return False
-    lines = [ln.strip() for ln in message.splitlines() if ln.strip()]
-    if not lines:
-        return False
-    bare_names = _bare_tag_names(tag_name, item_title)
-    return any(not _is_trivial_tag_line(ln, bare_names) for ln in lines)
+    return bool(_strip_trivial_tag_lines(message, tag_name, item_title))
 
 
 def _parse_tag_version(name: str) -> tuple[str, tuple[int, ...], str] | None:
@@ -371,7 +353,7 @@ def _pre_order_key(pre: str) -> tuple[tuple[int, object], ...]:
 
 
 def _preceding_tag_name(
-    tags: list[dict], tag_idx: int, tag_name: str, *, allow_list_fallback: bool = True
+    tags: list[dict], tag_idx: int | None, tag_name: str, *, allow_list_fallback: bool = True
 ) -> str | None:
     """Find the immediately preceding tag on the same release line from a tags list."""
     parsed = _parse_tag_version(tag_name)
@@ -379,7 +361,8 @@ def _preceding_tag_name(
         prefix, ver, pre = parsed
         is_pre = bool(pre)
         ver_key = (ver, 0 if is_pre else 1, _pre_order_key(pre))
-        candidates: list[tuple[tuple[int, tuple[int, ...], int, tuple[tuple[int, object], ...], int], str]] = []
+        best_key = None
+        best_name: str | None = None
         for idx, entry in enumerate(tags):
             cand_name = entry.get("name")
             if idx == tag_idx or not isinstance(cand_name, str) or not cand_name or cand_name == tag_name:
@@ -389,19 +372,18 @@ def _preceding_tag_name(
                 continue
             c_prefix, c_ver, c_pre = cand_parsed
             c_is_pre = bool(c_pre)
-            if not is_pre and c_is_pre:
+            if c_prefix != prefix or (not is_pre and c_is_pre):
                 continue
-            c_key = (c_ver, 0 if c_is_pre else 1, _pre_order_key(c_pre))
-            if c_prefix != prefix or c_key >= ver_key:
+            c_pre_key = _pre_order_key(c_pre)
+            c_key = (c_ver, 0 if c_is_pre else 1, c_pre_key)
+            if c_key >= ver_key:
                 continue
             same_branch = 1 if (len(ver) >= 3 and len(c_ver) == len(ver) and c_ver[:-1] == ver[:-1]) else 0
-            same_pre = 1 if (c_is_pre == is_pre) else 0
-            candidates.append(((same_branch, c_ver, 0 if c_is_pre else 1, _pre_order_key(c_pre), same_pre), cand_name))
-        if candidates:
-            candidates.sort(key=lambda pair: pair[0], reverse=True)
-            return candidates[0][1]
-        return None
-    if not allow_list_fallback:
+            cand_rank = (same_branch, *c_key, 1 if (c_is_pre == is_pre) else 0)
+            if best_key is None or cand_rank > best_key:
+                best_key, best_name = cand_rank, cand_name
+        return best_name
+    if tag_idx is None or not allow_list_fallback:
         return None
     for nxt in tags[tag_idx + 1 :]:
         cand_name = nxt.get("name")
@@ -447,10 +429,54 @@ def _gitlab_item_tag_ref(item: dict, project_path: str) -> str | None:
     return ref or None
 
 
-def _mark_gitlab_enrichment_failed(items: list[dict], project_path: str) -> None:
+_GITHUB_TOR_BUILD_SUFFIX_RE = re.compile(r"-tor-\d+(?:\.\d+)*$", re.I)
+
+
+def _fetch_json_soft(client: HttpClient, url: str) -> object:
+    try:
+        return client.request("GET", url).json()
+    except (FetchError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _apply_tag_enrichment(
+    item: dict, header: str, body: str, limit: int, kind: str, *,
+    tag_name: str | None = None, item_title: str = "",
+) -> bool:
+    bounded = _bound_enriched_content(header, body, limit)
+    if not bounded or (tag_name is not None and not _is_substantive_tag_message(bounded.removeprefix(header).strip(), tag_name, item_title)):
+        return False
+    item["content"] = bounded
+    item["tag_enriched"] = True
+    item["tag_enrichment_kind"] = kind
+    return True
+
+
+def _mark_enrichment_failed(items: list[dict], match_fn) -> None:
     for item in items:
-        if _gitlab_item_tag_ref(item, project_path):
+        if match_fn(item):
             item["_tag_enrichment_failed"] = True
+
+
+def _extract_compare_commit_titles(cmp_data: object) -> list[str] | None:
+    if not isinstance(cmp_data, dict) or not isinstance(commits := cmp_data.get("commits"), list):
+        return None
+    titles: list[str] = []
+    seen: set[str] = set()
+    for entry in commits:
+        if not isinstance(entry, dict):
+            continue
+        raw_title = None
+        if isinstance(commit_obj := entry.get("commit"), dict) and isinstance(commit_obj.get("message"), str):
+            raw_title = next((ln for ln in commit_obj["message"].splitlines() if ln.strip()), "")
+        elif isinstance(entry.get("title"), str):
+            raw_title = entry["title"]
+        if raw_title and (title := " ".join(raw_title.split())) and title not in seen:
+            seen.add(title)
+            titles.append(title)
+            if len(titles) >= _MAX_TAG_COMPARE_COMMITS:
+                break
+    return titles
 
 
 def _enrich_gitlab_tags_with_outcomes(
@@ -467,13 +493,9 @@ def _enrich_gitlab_tags_with_outcomes(
         return {}
     encoded_project = quote(project_path, safe="")
     tags_api = f"https://{_GITLAB_HOST}/api/v4/projects/{encoded_project}/repository/tags?per_page=15"
-    try:
-        tags_raw = client.request("GET", tags_api).json()
-    except (FetchError, ValueError, TypeError, AttributeError):
-        _mark_gitlab_enrichment_failed(items, project_path)
-        return {}
+    tags_raw = _fetch_json_soft(client, tags_api)
     if not isinstance(tags_raw, list) or not tags_raw:
-        _mark_gitlab_enrichment_failed(items, project_path)
+        _mark_enrichment_failed(items, lambda item: bool(_gitlab_item_tag_ref(item, project_path)))
         return {}
     tag_page_complete = len(tags_raw) < 15
     tags = [entry for entry in tags_raw if isinstance(entry, dict) and isinstance(entry.get("name"), str)]
@@ -483,6 +505,10 @@ def _enrich_gitlab_tags_with_outcomes(
     api_calls = 0
     content_limit = int(settings.get("content_chars") or _MAX_TAG_ENRICHED_CHARS)
     outcomes: dict[int, str] = {}
+
+    def _retry(idx: int, item: dict) -> None:
+        outcomes[idx] = "retry"
+        item["_tag_enrichment_failed"] = True
 
     for idx, item in enumerate(items):
         tag_ref = _gitlab_item_tag_ref(item, project_path)
@@ -498,53 +524,37 @@ def _enrich_gitlab_tags_with_outcomes(
                 continue
             direct_url = f"https://{_GITLAB_HOST}/api/v4/projects/{encoded_project}/repository/tags/{quote(tag_ref, safe='')}"
             api_calls += 1
-            try:
-                direct_raw = client.request("GET", direct_url).json()
-            except (FetchError, ValueError, TypeError, AttributeError):
-                outcomes[idx] = "retry"
-                item["_tag_enrichment_failed"] = True
-                continue
+            direct_raw = _fetch_json_soft(client, direct_url)
             if not isinstance(direct_raw, dict) or not isinstance(direct_raw.get("name"), str) or not direct_raw["name"]:
-                outcomes[idx] = "retry"
-                item["_tag_enrichment_failed"] = True
+                _retry(idx, item)
                 continue
             tag_idx, tag_obj = None, direct_raw
 
         tag_name = tag_obj["name"]
         item_title = str(item.get("title") or "")
-        rel_notes = _strip_trivial_tag_lines(_clean_release_description(tag_obj), tag_name, item_title)
+        rel = tag_obj.get("release")
+        raw_desc = rel.get("description") if isinstance(rel, dict) and isinstance(rel.get("description"), str) else ""
+        rel_notes = _strip_trivial_tag_lines(raw_desc, tag_name, item_title)
         clean_msg = _strip_trivial_tag_lines(_clean_tag_message(tag_obj.get("message")), tag_name, item_title)
 
-        parts = [
-            p for p in (
-                rel_notes if _is_substantive_tag_message(rel_notes, tag_name, item_title) else "",
-                clean_msg if clean_msg != rel_notes and _is_substantive_tag_message(clean_msg, tag_name, item_title) else "",
-            )
-            if p
-        ]
-        if parts:
-            header = f"Release notes for {tag_name}:"
-            bounded = _bound_enriched_content(header, "\n\n".join(parts), content_limit)
-            if bounded and _is_substantive_tag_message(bounded.removeprefix(header).strip(), tag_name, item_title):
-                item["content"] = bounded
-                item["tag_enriched"] = True
-                item["tag_enrichment_kind"] = "release_notes"
-                outcomes[idx] = "enriched"
-                continue
+        parts = list(dict.fromkeys(p for p in (rel_notes, clean_msg) if p))
+        if parts and _apply_tag_enrichment(
+            item, f"Release notes for {tag_name}:", "\n\n".join(parts), content_limit,
+            "release_notes", tag_name=tag_name, item_title=item_title,
+        ):
+            outcomes[idx] = "enriched"
+            continue
 
         if api_calls >= _MAX_TAG_COMPARE_CALLS:
             item["_tag_enrichment_failed"] = True
             continue
-        if tag_idx is not None:
-            prev_name = _preceding_tag_name(tags, tag_idx, tag_name)
-        else:
-            prev_name = _preceding_tag_name([{"name": tag_name}, *tags], 0, tag_name, allow_list_fallback=False)
+        prev_name = _preceding_tag_name(tags, tag_idx, tag_name, allow_list_fallback=(tag_idx is not None))
         if not prev_name:
             if tag_page_complete:
                 outcomes[idx] = "checked_empty"
+            elif tag_idx is None:
+                _retry(idx, item)
             else:
-                if tag_idx is None:
-                    outcomes[idx] = "retry"
                 item["_tag_enrichment_failed"] = True
             continue
         compare_url = (
@@ -552,44 +562,15 @@ def _enrich_gitlab_tags_with_outcomes(
             f"?from={quote(prev_name, safe='')}&to={quote(tag_name, safe='')}"
         )
         api_calls += 1
-        try:
-            cmp_data = client.request("GET", compare_url).json()
-        except (FetchError, ValueError, TypeError, AttributeError):
-            outcomes[idx] = "retry"
-            item["_tag_enrichment_failed"] = True
+        titles = _extract_compare_commit_titles(_fetch_json_soft(client, compare_url))
+        if titles is None:
+            _retry(idx, item)
             continue
-        if not isinstance(cmp_data, dict):
-            outcomes[idx] = "retry"
-            item["_tag_enrichment_failed"] = True
-            continue
-        commits = cmp_data.get("commits")
-        if not isinstance(commits, list):
-            outcomes[idx] = "retry"
-            item["_tag_enrichment_failed"] = True
-            continue
-        titles: list[str] = []
-        seen_titles: set[str] = set()
-        for commit in commits:
-            if not isinstance(commit, dict) or not isinstance(commit.get("title"), str):
-                continue
-            title = " ".join(commit["title"].split())
-            if not title or title in seen_titles:
-                continue
-            seen_titles.add(title)
-            titles.append(title)
-            if len(titles) >= _MAX_TAG_COMPARE_COMMITS:
-                break
         if not titles:
             outcomes[idx] = "checked_empty"
             continue
         shortlog = "\n".join(f"- {title}" for title in titles)
-        bounded = _bound_enriched_content(
-            f"Release commits ({prev_name}..{tag_name}):", shortlog, content_limit,
-        )
-        if bounded:
-            item["content"] = bounded
-            item["tag_enriched"] = True
-            item["tag_enrichment_kind"] = "compare"
+        if _apply_tag_enrichment(item, f"Release commits ({prev_name}..{tag_name}):", shortlog, content_limit, "compare"):
             outcomes[idx] = "enriched"
     return outcomes
 
@@ -626,58 +607,18 @@ def _is_trivial_github_content(content: str, tag_name: str, item_title: str) -> 
 
 
 def _github_preceding_tag_name(
-    tags: list[dict], tag_idx: int, tag_name: str, *, allow_list_fallback: bool = True
+    tags: list[dict], tag_idx: int | None, tag_name: str, *, allow_list_fallback: bool = True
 ) -> str | None:
     """Find the preceding release tag, stripping trailing `-tor-<ver>` build suffixes for version comparison."""
     norm_entries = [
-        {**entry, "_raw_name": entry["name"], "name": re.sub(r"-tor-\d+(?:\.\d+)*$", "", entry["name"], flags=re.I)}
+        {**entry, "_raw_name": entry["name"], "name": _GITHUB_TOR_BUILD_SUFFIX_RE.sub("", entry["name"])}
         for entry in tags
     ]
-    probe_name = re.sub(r"-tor-\d+(?:\.\d+)*$", "", tag_name, flags=re.I)
+    probe_name = _GITHUB_TOR_BUILD_SUFFIX_RE.sub("", tag_name)
     prev_probe = _preceding_tag_name(norm_entries, tag_idx, probe_name, allow_list_fallback=allow_list_fallback)
     if prev_probe is None:
         return None
-    for entry in norm_entries:
-        if entry["name"] == prev_probe and entry["_raw_name"] != tag_name:
-            return entry["_raw_name"]
-    return None
-
-
-def _extract_github_commit_titles(cmp_data: object) -> list[str]:
-    if not isinstance(cmp_data, dict):
-        return []
-    commits = cmp_data.get("commits")
-    if not isinstance(commits, list):
-        return []
-    titles: list[str] = []
-    seen: set[str] = set()
-    for entry in commits:
-        if not isinstance(entry, dict):
-            continue
-        raw_title = None
-        commit_obj = entry.get("commit")
-        if isinstance(commit_obj, dict) and isinstance(commit_obj.get("message"), str):
-            raw_title = next((ln for ln in commit_obj["message"].splitlines() if ln.strip()), "")
-        elif isinstance(entry.get("title"), str):
-            raw_title = entry["title"]
-        if not raw_title:
-            continue
-        title = " ".join(raw_title.split())
-        if not title or title in seen:
-            continue
-        seen.add(title)
-        titles.append(title)
-        if len(titles) >= _MAX_TAG_COMPARE_COMMITS:
-            break
-    return titles
-
-
-def _mark_github_enrichment_failed(items: list[dict], owner_repo: str) -> None:
-    target = owner_repo.lower()
-    for item in items:
-        repo_and_tag = github_release_repo_and_tag(item.get("url"))
-        if repo_and_tag is not None and repo_and_tag[0].lower() == target:
-            item["_tag_enrichment_failed"] = True
+    return next((e["_raw_name"] for e in norm_entries if e["name"] == prev_probe and e["_raw_name"] != tag_name), None)
 
 
 def _enrich_github_releases(client: HttpClient, feed_url: str, items: list[dict], settings: dict) -> None:
@@ -686,13 +627,10 @@ def _enrich_github_releases(client: HttpClient, feed_url: str, items: list[dict]
     if owner_repo is None or not items:
         return
     releases_api = f"https://api.github.com/repos/{owner_repo}/releases?per_page=15"
-    try:
-        releases_raw = client.request("GET", releases_api).json()
-    except (FetchError, ValueError, TypeError, AttributeError):
-        _mark_github_enrichment_failed(items, owner_repo)
-        return
+    releases_raw = _fetch_json_soft(client, releases_api)
     if not isinstance(releases_raw, list):
-        _mark_github_enrichment_failed(items, owner_repo)
+        target = owner_repo.lower()
+        _mark_enrichment_failed(items, lambda it: (rt := github_release_repo_and_tag(it.get("url"))) is not None and rt[0].lower() == target)
         return
     releases_page_complete = len(releases_raw) < 15
     releases = [entry for entry in releases_raw if isinstance(entry, dict) and isinstance(entry.get("tag_name"), str) and entry["tag_name"]]
@@ -751,25 +689,19 @@ def _enrich_github_releases(client: HttpClient, feed_url: str, items: list[dict]
             if (
                 rel_notes
                 and rel_notes.rstrip(".").casefold() != "no content"
-                and _is_substantive_tag_message(rel_notes, tag_name, item_title)
+                and _apply_tag_enrichment(
+                    item, f"Release notes for {tag_name}:", rel_notes, content_limit,
+                    "release_notes", tag_name=tag_name, item_title=item_title,
+                )
             ):
-                header = f"Release notes for {tag_name}:"
-                bounded = _bound_enriched_content(header, rel_notes, content_limit)
-                if bounded and _is_substantive_tag_message(bounded.removeprefix(header).strip(), tag_name, item_title):
-                    item["content"] = bounded
-                    item["tag_enriched"] = True
-                    item["tag_enrichment_kind"] = "release_notes"
-                    continue
+                continue
 
         if api_calls >= _MAX_GITHUB_COMPARE_CALLS:
             item["_tag_enrichment_failed"] = True
             continue
-        if tag_idx is not None:
-            prev_name = _github_preceding_tag_name(tag_entries, tag_idx, tag_name)
-        else:
-            prev_name = _github_preceding_tag_name(
-                [{"name": tag_name}, *tag_entries], 0, tag_name, allow_list_fallback=False,
-            )
+        prev_name = _github_preceding_tag_name(
+            tag_entries, tag_idx, tag_name, allow_list_fallback=(tag_idx is not None),
+        )
         if not prev_name:
             if not releases_page_complete and rel is None:
                 item["_tag_enrichment_failed"] = True
@@ -779,22 +711,14 @@ def _enrich_github_releases(client: HttpClient, feed_url: str, items: list[dict]
             f"{quote(prev_name, safe='')}...{quote(tag_name, safe='')}"
         )
         api_calls += 1
-        try:
-            cmp_data = client.request("GET", compare_url).json()
-        except (FetchError, ValueError, TypeError, AttributeError):
+        cmp_data = _fetch_json_soft(client, compare_url)
+        if cmp_data is None:
             item["_tag_enrichment_failed"] = True
             continue
-        titles = _extract_github_commit_titles(cmp_data)
-        if not titles:
-            continue
-        shortlog = "\n".join(f"- {title}" for title in titles)
-        bounded = _bound_enriched_content(
-            f"Release commits ({prev_name}..{tag_name}):", shortlog, content_limit,
-        )
-        if bounded:
-            item["content"] = bounded
-            item["tag_enriched"] = True
-            item["tag_enrichment_kind"] = "compare"
+        titles = _extract_compare_commit_titles(cmp_data)
+        if titles:
+            shortlog = "\n".join(f"- {title}" for title in titles)
+            _apply_tag_enrichment(item, f"Release commits ({prev_name}..{tag_name}):", shortlog, content_limit, "compare")
 
 
 def enrich_stored_gitlab_tags_with_retries(
@@ -811,17 +735,15 @@ def enrich_stored_gitlab_tags_with_retries(
     outcomes = _enrich_gitlab_tags_with_outcomes(
         client, feed_url, work_items, settings, allow_direct_tag_lookup=True
     )
-    upgraded = [work_items[idx] for idx, status in outcomes.items() if status == "enriched"]
-    checked_ids = [
-        work_items[idx]["id"]
-        for idx, status in outcomes.items()
-        if status == "checked_empty" and isinstance(work_items[idx].get("id"), str) and work_items[idx]["id"]
-    ]
-    failed_ids = [
-        work_items[idx]["id"]
-        for idx, status in outcomes.items()
-        if status == "retry" and isinstance(work_items[idx].get("id"), str) and work_items[idx]["id"]
-    ]
+    upgraded: list[dict] = []
+    checked_ids: list[str] = []
+    failed_ids: list[str] = []
+    for idx, status in outcomes.items():
+        item = work_items[idx]
+        if status == "enriched":
+            upgraded.append(item)
+        elif isinstance(item_id := item.get("id"), str) and item_id:
+            (checked_ids if status == "checked_empty" else failed_ids).append(item_id)
     return upgraded, checked_ids, failed_ids
 
 
@@ -1103,10 +1025,7 @@ def _feed(
         # feedparser already uses an Atom entry's id as its link when no alternate
         # link exists; an RSS guid that is not a permalink is never a citation.
         try:
-            item = make_item(
-                source, alternate_href if has_alternate else entry.get("link", ""), title, text, published, updated,
-                title_html=title_html, observed=started,
-            )
+            item = make_item(source, entry_url, title, text, published, updated, title_html=title_html, observed=started)
         except ValueError:
             continue
         if not item["title"]:
@@ -1122,8 +1041,8 @@ def _feed(
         fallback_key = None
         if feed.version.startswith("atom") and not has_alternate and entry.get("id"):
             fallback_key = (item["url"], item["updated_at"])
-            content = (item["title"], item["content"])
-            if fallback_contents.setdefault(fallback_key, content) != content:
+            signature = (item["title"], item["content"])
+            if fallback_contents.setdefault(fallback_key, signature) != signature:
                 fallback_contents[fallback_key] = None
         staged.append((item, fallback_key, item_meta))
     kept = [(item, meta) for item, key, meta in staged if key is None or fallback_contents[key] is not None]
@@ -1411,11 +1330,9 @@ def _hackerone(
             ).json()
         except FetchError as exc:
             raise CollectionError(str(exc), items, resume_on_error) from exc
-        if not isinstance(body, dict):
-            raise CollectionError("HackerOne returned an unexpected response", items, resume_on_error)
-        if body.get("errors"):
+        if isinstance(body, dict) and body.get("errors"):
             raise CollectionError("HackerOne GraphQL returned errors", items, resume_on_error)
-        data = body.get("data")
+        data = body.get("data") if isinstance(body, dict) else None
         search = data.get("search") if isinstance(data, dict) else None
         if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
             raise CollectionError("HackerOne returned an unexpected response", items, resume_on_error)
