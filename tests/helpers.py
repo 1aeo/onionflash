@@ -922,7 +922,10 @@ def seed_refreshable_story(store, *, slug="obs-story", updates=3, title=None, co
         content_template=f"Milestone {{idx}} confirms investigation details for {slug}.",
         update_template="Milestone {idx} added verified investigation progress.",
     )
-    return next(c for c in store.refresh_candidates(limit=50) if c["story_id"] == seeded["id"])
+    cand = next((c for c in store.refresh_candidates(limit=50) if c["story_id"] == seeded["id"]), None)
+    if cand is None:
+        raise AssertionError(f"Story {slug!r} with {updates} updates is not refresh-eligible")
+    return cand
 
 
 def seed_ignored(store, number=0):

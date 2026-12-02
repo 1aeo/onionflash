@@ -393,3 +393,16 @@ def test_prepare_story_deduplicates_products_preserving_order():
     """Deduplicate valid `products` entries in `prepare_story` while preserving first-seen order."""
     prepared = prepare_story({**copy.deepcopy(STORY), "products": ["arti", "tor", "arti", "network", "tor"]})
     assert prepared["products"] == ["arti", "tor", "network"]
+
+
+def test_empty_base_keeps_root_relative_article_urls_and_relative_page_urls():
+    """Keep `/`-rooted assets, home links, and canonicals on articles while `_page_url` stays relative."""
+    from onionflash.render import article_html
+
+    story = prepare_story(copy.deepcopy(STORY))
+    html = article_html(SITE_CONFIG["site"], "", story)
+    assert 'href="/style.css"' in html
+    assert '<a class="back-link" href="/">' in html
+    assert f'href="/news/{story["id"]}/"' in html
+    assert _page_url("", 1) == ""
+    assert _page_url("", 2) == "page/2/"

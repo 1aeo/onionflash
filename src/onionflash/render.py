@@ -60,8 +60,8 @@ def _story_id(value: object, label: str = "story ID") -> str:
 _INVALID_XML_CHAR_RE = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
-def _root_url(base: str) -> str:
-    return (base.rstrip("/") + "/") if base else ""
+def _root_url(base: str, *, default: str = "") -> str:
+    return (base.rstrip("/") + "/") if base else default
 
 
 def _validate_filters(topic: str | None, software: str | None) -> None:
@@ -439,7 +439,7 @@ def prepare_story(
 
 def _permalink(base: str, story_or_id: dict | str) -> str:
     sid = story_or_id["id"] if isinstance(story_or_id, dict) else story_or_id
-    return f"{_root_url(base)}news/{sid}/"
+    return f"{_root_url(base, default='/')}news/{sid}/"
 
 
 def _badges(story: dict, base: str) -> str:
@@ -619,7 +619,7 @@ def _shell(site: dict, base: str, title: str, description: str, body: str, canon
 
 def _article_shell(site: dict, base: str, heading: str, description: str, inner: str, canonical: str, *,
                    redirect: str | None = None) -> str:
-    root = _root_url(base)
+    root = _root_url(base, default="/")
     body = f'<main id="main" class="page article-page"><a class="back-link" href="{_escape(root)}">← All dispatches</a>\n<article class="full-story">{inner}</article></main>'
     return _shell(site, root, f"{heading} — {_text(site['title'], 80)}", description, body, canonical, redirect=redirect)
 

@@ -40,11 +40,13 @@ from onionflash.store import Store, is_refresh_eligible, reconcile_story_states,
 from onionflash.util import after
 
 
-_VALID_PROSE = lambda story_payload, _pkt: {
-    "title": f"Refreshed: {story_payload['title']}",
-    "summary": "Consolidated updates summarize ongoing verified progress across milestones.",
-    "why_it_matters": "",
-}
+def _VALID_PROSE(story_payload, _pkt):
+    """Return valid refreshed prose derived from the story title."""
+    return {
+        "title": f"Refreshed: {story_payload['title']}",
+        "summary": "Consolidated updates summarize ongoing verified progress across milestones.",
+        "why_it_matters": "",
+    }
 
 
 def _refresh_logs(store: Store, story_id: str | None = None) -> list[dict]:
