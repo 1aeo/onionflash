@@ -133,7 +133,7 @@ _FIXED_UPDATE_RE = re.compile(
     re.IGNORECASE,
 )
 _RESOLVED_UPDATE_RE = re.compile(r"\bresolved\b", re.IGNORECASE)
-_CODE_SPAN_RE = re.compile(r"(`[^`]+`)")
+_CODE_SPAN_RE = re.compile(r"((?<!`)(?P<bt>`+)(?!`)[^\n]*?(?<!`)(?P=bt)(?!`))")
 _NON_ASSERTED_LIFECYCLE_RE = re.compile(
     r"(?:"
     r"(?:\b(?:not|never|no|without|neither|nor|if|whether|unless|until|"
@@ -198,10 +198,23 @@ def _merge_update_sources(primary: list, secondary: list) -> list[dict]:
     return list(merged.values())
 
 
+def _transform_outside(pattern: re.Pattern[str], text: str, transform) -> str:
+    """Apply `transform` only to substrings of `text` outside matches of `pattern`."""
+    parts: list[str] = []
+    pos = 0
+    for match in pattern.finditer(text):
+        if match.start() > pos:
+            parts.append(transform(text[pos : match.start()]))
+        parts.append(match.group(0))
+        pos = match.end()
+    if pos < len(text):
+        parts.append(transform(text[pos:]))
+    return "".join(parts)
+
+
 def _norm_update_text(text: str) -> str:
     collapsed = " ".join(text.split()).strip().rstrip(".!?")
-    parts = _CODE_SPAN_RE.split(collapsed)
-    return "".join(part if idx % 2 == 1 else part.casefold() for idx, part in enumerate(parts))
+    return _transform_outside(_CODE_SPAN_RE, collapsed, str.casefold)
 
 
 def _generic_lifecycle_kind(text: str) -> str | None:

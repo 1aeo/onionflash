@@ -21,7 +21,7 @@ if str(SRC_DIR) not in sys.path:
 from onionflash import candidate as candidate_mod, editorial, refresh, render, source_packet
 from onionflash.comments import analysis_context
 from onionflash.schema import CATEGORIES, CONFIDENCES, FIELD_LIMITS, PRIORITIES, PRODUCTS, PUBLIC_STATES, STORY_ID_RE
-from onionflash.util import canonical_url, digest, now_iso, plain_text, safe_canonical_url, saved_object
+from onionflash.util import digest, now_iso, plain_text, safe_canonical_url, saved_object
 
 BUCKETS = (
     "held_review_jobs",
@@ -44,7 +44,8 @@ _ALLOWED_ITEM_PAYLOAD_KEYS = (
     "id", "source_id", "url", "title", "content", "source_content", "kind", "product",
     "authority", "published_at", "updated_at", "labels", "upstream_state", "closed_at",
     "author", "sender_domain", "public_comments", "dirauth_notes", "comments_truncated",
-    "thread_root",
+    "thread_root", "tag_enriched", "prerelease", "github_bare_tag", "advisory_enriched",
+    "tag_enrich_checked", "tag_enrich_attempts", "tag_enrich_last_attempt_at",
 )
 _FALLBACK_DATE = "2026-11-10T12:00:00Z"
 
@@ -91,7 +92,13 @@ def _sanitize_item_payload(payload: dict) -> dict:
     return clean
 
 
-def _sanitize_item_row(row: sqlite3.Row, payload_obj: dict, *, story_id_override: str | None = None) -> dict:
+def _sanitize_item_row(
+    row: sqlite3.Row,
+    payload_obj: dict,
+    *,
+    story_id_override: str | None = None,
+    status_override: str | None = None,
+) -> dict:
     clean_payload = _sanitize_item_payload(payload_obj)
     clean_url = sanitize_text(row["url"])
     return {
@@ -103,7 +110,7 @@ def _sanitize_item_row(row: sqlite3.Row, payload_obj: dict, *, story_id_override
         "cluster_key": row["cluster_key"],
         "first_seen": row["first_seen"],
         "last_seen": row["last_seen"],
-        "status": "pending",
+        "status": status_override if isinstance(status_override, str) and status_override else "pending",
         "attempts": 0,
         "rejections": 0,
         "next_attempt_at": None,
@@ -454,6 +461,8 @@ def _load_seed_rejections(conn: sqlite3.Connection, item_id: str) -> list[dict]:
 
 
 def _story_eval_packet(conn: sqlite3.Connection, story_payload: dict) -> dict | None:
+    if not _table_exists(conn, "items"):
+        return None
     packet, _ = refresh.build_story_refresh_packet(conn, story_payload)
     if packet is not None:
         if eval_pkt := _packet_to_eval_format(packet):
@@ -695,8 +704,9 @@ def harvest_database(
                 cand = _normalize_case_candidate(raw_cand, pkt, sid)
                 if cand is None:
                     continue
-                w_id, _, _ = candidate_mod.writer_info(story_for_pkt, conn)
-                irow, ipayload = _load_item_row_and_payload(conn, w_id) if w_id else (None, None)
+                has_items_table = _table_exists(conn, "items")
+                w_id, _, _ = candidate_mod.writer_info(story_for_pkt, conn) if has_items_table else (None, None, None)
+                irow, ipayload = _load_item_row_and_payload(conn, w_id) if (w_id and has_items_table) else (None, None)
                 _register_entry(
                     bucket="editorial_revisions",
                     subgroup=erow["action"],
@@ -731,7 +741,7 @@ def harvest_database(
                 if pkt is None:
                     continue
                 raw_cand = None
-                if irow["story_id"]:
+                if irow["story_id"] and _table_exists(conn, "stories"):
                     st = conn.execute("SELECT CAST(payload AS BLOB) AS pb FROM stories WHERE id=?", (irow["story_id"],)).fetchone()
                     raw_cand = _safe_blob_json(st["pb"]) if st is not None else None
                 cand = _normalize_case_candidate(raw_cand, pkt, digest(["hc", irow["id"]])[:24], ipayload)
@@ -753,18 +763,26 @@ def harvest_database(
 
         # 5. Multi-update stories (>= 3 updates)
         if _can_add("multi_update_stories") and _table_exists(conn, "stories"):
-            story_cursor = conn.execute(
+            has_controls = _table_exists(conn, "editorial_controls")
+            has_aliases = _table_exists(conn, "story_aliases")
+            has_items = _table_exists(conn, "items")
+            story_sql = (
                 "SELECT s.id, s.cluster_key, s.published_at, s.updated_at, "
                 "CAST(s.payload AS BLOB) AS payload_blob "
                 "FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id "
                 "WHERE COALESCE(e.retracted, 0) != 1 "
                 "ORDER BY s.updated_at DESC, s.id"
+                if has_controls
+                else "SELECT s.id, s.cluster_key, s.published_at, s.updated_at, "
+                     "CAST(s.payload AS BLOB) AS payload_blob "
+                     "FROM stories s ORDER BY s.updated_at DESC, s.id"
             )
+            story_cursor = conn.execute(story_sql)
             for srow in story_cursor:
                 if not _can_add("multi_update_stories"):
                     break
                 sid = srow["id"]
-                if editorial.retired(conn, story_id=sid, cluster_key=srow["cluster_key"]) is not None:
+                if has_aliases and editorial.retired(conn, story_id=sid, cluster_key=srow["cluster_key"]) is not None:
                     continue
                 spayload = _safe_blob_json(srow["payload_blob"])
                 if spayload is None:
@@ -778,8 +796,8 @@ def harvest_database(
                 cand = _normalize_case_candidate(spayload, pkt, sid)
                 if cand is None:
                     continue
-                w_id, _, _ = candidate_mod.writer_info(spayload, conn)
-                irow, ipayload = _load_item_row_and_payload(conn, w_id) if w_id else (None, None)
+                w_id, _, _ = candidate_mod.writer_info(spayload, conn) if has_items else (None, None, None)
+                irow, ipayload = _load_item_row_and_payload(conn, w_id) if (w_id and has_items) else (None, None)
                 added = _register_entry(
                     bucket="multi_update_stories",
                     subgroup=f"updates_{len(updates)}",
@@ -861,7 +879,9 @@ def harvest_database(
                 "FROM items WHERE story_id IS NOT NULL ORDER BY last_seen DESC, id LIMIT 200"
             ).fetchall():
                 if r["story_id"] in bg_story_ids and (ip := _safe_blob_json(r["pb"])) is not None:
-                    background_items.append(_sanitize_item_row(r, ip))
+                    background_items.append(
+                        _sanitize_item_row(r, ip, story_id_override=r["story_id"], status_override=r["status"])
+                    )
 
     return {
         "schema_version": 1,

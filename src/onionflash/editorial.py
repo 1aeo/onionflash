@@ -317,7 +317,13 @@ def _snapshot(db, story_id: str, expect_hash: str | None = None) -> dict:
     record = {
         "id": row["id"],
         "cluster_key": row["cluster_key"],
-        "payload": payload_text if payload_text is not None else strict_json({"damaged_payload_hex": row["payload_blob"].hex()}),
+        "payload": (
+            payload_text
+            if payload_text is not None
+            else strict_json({
+                "damaged_payload_hex": row["payload_blob"].hex() if isinstance(row["payload_blob"], (bytes, bytearray)) else ""
+            })
+        ),
         "published_at": row["published_at"],
         "updated_at": row["updated_at"],
     }

@@ -235,14 +235,37 @@ class _Sink:
         self.size += len(chunk)
 
 
+def _decode_catalog_json(raw_payload: object, expected_sha256: object) -> object:
+    """Verify catalog snapshot digest/UTF-8 and decode JSON; raise ValueError on corruption."""
+    if isinstance(raw_payload, (bytes, bytearray)):
+        raw_bytes = bytes(raw_payload)
+        if hashlib.sha256(raw_bytes).hexdigest() != expected_sha256:
+            raise ValueError("Accepted public story snapshot is missing or changed")
+        try:
+            payload = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Accepted public story snapshot is missing or changed") from exc
+    elif isinstance(raw_payload, str):
+        payload = raw_payload
+        if hashlib.sha256(payload.encode("utf-8")).hexdigest() != expected_sha256:
+            raise ValueError("Accepted public story snapshot is missing or changed")
+    else:
+        raise ValueError("Accepted public story snapshot is missing or changed")
+    try:
+        return json.loads(payload)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Accepted public story snapshot is missing or changed") from exc
+
+
 def _public_story(row, current: str | None = None, *, warn: bool = True) -> dict | None:
     """A verified catalog snapshot, checked again unless the `current` template rendered it."""
-    payload = row["public_json"]
-    if not isinstance(payload, str) or hashlib.sha256(payload.encode("utf-8")).hexdigest() != row["json_sha256"]:
-        raise ValueError("Accepted public story snapshot is missing or changed")
-    story = json.loads(payload)
+    story = _decode_catalog_json(row["public_json"], row["json_sha256"])
+    if isinstance(story, dict) and isinstance(story.get("id"), str) and story["id"] != row["story_id"]:
+        raise ValueError("Accepted story identity differs from its catalog entry")
     if row["template_hash"] != current:
         try:
+            if not isinstance(story, dict) or not isinstance(story.get("id"), str):
+                raise ValueError("Accepted public story snapshot is missing or changed")
             story = render.prepare_story(story, editorial=story.get("editorial"))
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             if current is None:
@@ -250,13 +273,20 @@ def _public_story(row, current: str | None = None, *, warn: bool = True) -> dict
             if warn:
                 logging.getLogger(__name__).warning("Left story %s out of listings and feeds (%s)", row["story_id"], type(exc).__name__)
             return None
+    elif not isinstance(story, dict) or not isinstance(story.get("id"), str):
+        raise ValueError("Accepted public story snapshot is missing or changed")
     if story["id"] != row["story_id"]:
         raise ValueError("Accepted story identity differs from its catalog entry")
     return story
 
 
 def _catalog_row(db, story_id: str):
-    return db.execute("SELECT * FROM public_catalog WHERE story_id=?", (story_id,)).fetchone()
+    return db.execute(
+        """SELECT story_id, published_at, updated_at, added_at, source_hash, template_hash, json_sha256,
+                  CASE WHEN typeof(public_json)='text' THEN CAST(public_json AS BLOB) END AS public_json
+           FROM public_catalog WHERE story_id=?""",
+        (story_id,),
+    ).fetchone()
 
 
 def _dequeue(db, story_id: str) -> None:
@@ -265,10 +295,7 @@ def _dequeue(db, story_id: str) -> None:
 
 def _render_accepted(db, site: dict, base: str, accepted) -> tuple[dict, str]:
     meta = editorial.public_metadata(db, accepted["story_id"])
-    payload = accepted["public_json"]
-    if not isinstance(payload, str) or hashlib.sha256(payload.encode("utf-8")).hexdigest() != accepted["json_sha256"]:
-        raise ValueError("Accepted public story snapshot is missing or changed")
-    raw = json.loads(payload)
+    raw = _decode_catalog_json(accepted["public_json"], accepted["json_sha256"])
     if not isinstance(raw, dict):
         raise ValueError("Accepted public story snapshot is missing or changed")
     if meta is not None and (raw.get("editorial") or {}).get("revision") != meta["revision"]:
@@ -370,7 +397,8 @@ def _accepted(db, *, order: str = "added_at", batch_size: int = 100, topic: str 
         cursor_sql = f" AND ({prefix}{order},{prefix}{secondary},{prefix}story_id) < (?,?,?)" if cursor else ""
         params = (*filter_params, *(cursor or ()), batch_size)
         rows = db.execute(
-            f"""SELECT c.story_id,c.published_at,c.updated_at,c.added_at,c.template_hash,c.json_sha256,c.public_json
+            f"""SELECT c.story_id,c.published_at,c.updated_at,c.added_at,c.template_hash,c.json_sha256,
+                       CASE WHEN typeof(c.public_json)='text' THEN CAST(c.public_json AS BLOB) END AS public_json
                 {from_sql}{prefix}story_id NOT IN (SELECT story_id FROM story_aliases){cursor_sql}
                 ORDER BY {prefix}{order} DESC,{prefix}{secondary} DESC,{prefix}story_id DESC LIMIT ?""",
             params,
@@ -498,7 +526,8 @@ def _sync_catalog_checks(db, identity: str, *, batch_size: int = 100) -> list[st
         cursor_sql = " AND c.story_id>?" if cursor is not None else ""
         params = (identity, identity, *((cursor,) if cursor is not None else ()), batch_size)
         rows = db.execute(
-            f"""SELECT c.story_id, c.template_hash, c.json_sha256, c.public_json
+            f"""SELECT c.story_id, c.template_hash, c.json_sha256,
+                       CASE WHEN typeof(c.public_json)='text' THEN CAST(c.public_json AS BLOB) END AS public_json
                 FROM public_catalog c
                 WHERE c.template_hash!=?
                   AND c.story_id NOT IN (SELECT story_id FROM story_aliases)

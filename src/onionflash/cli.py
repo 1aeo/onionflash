@@ -730,6 +730,26 @@ def _run_sliding_window(
                 )
                 if outcome == "budget_reached":
                     report["budget_reached"] = True
+        if endpoint_failures >= 2 and not budget_reached:
+            for row in pending_iter:
+                if budget_reached or time.monotonic() >= run_deadline:
+                    if time.monotonic() >= run_deadline:
+                        report["budget_reached"] = True
+                    break
+                endpoint_failures, hit_budget = _run_process_item(
+                    run_config,
+                    store,
+                    row,
+                    analyzer,
+                    reviewer,
+                    report,
+                    allow_network=False,
+                    endpoint_failures=endpoint_failures,
+                    process_kwargs=process_kwargs,
+                )
+                if hit_budget:
+                    budget_reached = True
+                    break
     return prefetched_calls, endpoint_failures
 
 
@@ -749,6 +769,8 @@ def run(config: dict, store: Store) -> dict:
     registry_budget = min(registry.RUN_BUDGET_SECONDS, collection_window / 2)
     try:
         report["registry"] = registry.refresh_if_due(config, store, observed, deadline=started + registry_budget)
+    except sqlite3.Error:
+        raise
     except Exception as exc:
         report["registry"] = {
             "enabled": bool((config.get("registry") or {}).get("enabled", False)),
@@ -810,7 +832,8 @@ def run(config: dict, store: Store) -> dict:
                             and not getattr(client, "deadline_reached", False)
                             and (client.deadline is None or time.monotonic() < client.deadline)
                         ):
-                            since = after(-run_collection["lookback_days"] * 86400, observed)
+                            lookback_days = source.get("lookback_days", run_collection["lookback_days"])
+                            since = after(-lookback_days * 86400, observed)
                             pending_tags = store.unenriched_tag_items(source["id"], since)
                             collected_ids = {it.get("id") for it in result["items"] if isinstance(it, dict)}
                             to_enrich = (
@@ -829,8 +852,12 @@ def run(config: dict, store: Store) -> dict:
                                         store.mark_tag_enrich_checked(checked_ids)
                                     if failed_ids:
                                         store.mark_tag_enrich_failed(failed_ids, observed)
-                                except Exception:
-                                    pass
+                                except sqlite3.Error:
+                                    raise
+                                except Exception as tag_exc:
+                                    logging.getLogger(__name__).warning(
+                                        "GitLab tag backfill failed for %s: %s", source["id"], type(tag_exc).__name__,
+                                    )
                         report["entries_skipped"] += result.get("skipped", 0)
                         store.source_success(source, result, received, schedule_from=observed)
                         report["sources_ok"] += 1
@@ -845,11 +872,15 @@ def run(config: dict, store: Store) -> dict:
                         if out_of_time:
                             report["budget_reached"] = True
                             break
+                except sqlite3.Error:
+                    raise
                 except Exception as exc:
                     store.source_failure(source, _unexpected_error(exc), run_collection, now_iso())
                     report["sources_failed"] += 1
         try:
             report["comments"] = enrich_comments(run_config, store, now_iso(), deadline=started + collection_window)
+        except sqlite3.Error:
+            raise
         except Exception as exc:
             report["comments"] = {
                 "enabled": comments_enabled, "checked": 0, "changed": 0,
@@ -909,7 +940,7 @@ def run(config: dict, store: Store) -> dict:
                     )
                     else 0.0
                 )
-                item_deadline = max(time.monotonic(), run_deadline - refresh_reserved) if refresh_reserved > 0 else run_deadline
+                item_deadline = min(run_deadline, max(time.monotonic(), run_deadline - refresh_reserved)) if refresh_reserved > 0 else run_deadline
                 active_deadline[0] = item_deadline
                 if hasattr(analyzer, "deadline"):
                     analyzer.deadline = item_deadline
@@ -1078,7 +1109,12 @@ def main(argv: list[str] | None = None) -> int:
             if not acquired:
                 print(json.dumps({"status": "already-running"}))
                 return 0 if args.command == "run" else 75
-            with Store(database, dirauth_users=dirauth_users, tor_core_users=tor_core_users) as store:
+            with Store(
+                database,
+                dirauth_users=dirauth_users,
+                tor_core_users=tor_core_users,
+                read_only=read_only and Path(database).exists(),
+            ) as store:
                 if args.command == "status":
                     observed, published = now_iso(), store.get_meta("published_stories")
                     result = {

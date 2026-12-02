@@ -63,8 +63,11 @@ class Response:
 
     def json(self) -> Any:
         """Decode the response body as JSON or raise a sanitized `FetchError`."""
+        def _reject_constant(val: str) -> Any:
+            raise ValueError(f"Unsupported JSON constant: {val}")
+
         try:
-            return json.loads(self.body)
+            return json.loads(self.body, parse_constant=_reject_constant)
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise FetchError("invalid JSON response") from None
 

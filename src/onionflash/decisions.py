@@ -25,6 +25,7 @@ CODES = frozenset({
     *(f"held.{stage}.{reason}" for stage in ("review", "verification")
       for reason in ("model_hold", "tag_repair", "unusable_repair", "repeated_repair", "disagreed_news", "release_labels")),
     "held.verification.official_not_news", "held.verification.repairs_exhausted",
+    "held.verification.specialist_budget",
     *(f"held.final_check.{reason}" for reason in (
         "completed_action", "compromise_headline", "confirmed_source", "merge_state",
         "shouting_caps", "malformed_version", "untrusted_operator_claim", "trove_category",
@@ -37,6 +38,7 @@ CODES = frozenset({
     "failed.app.invalid_tag_name", "failed.app.unexpected", "failed.app.damaged_item", "failed.app.damaged_job",
     "failed.app.source_proof_unavailable",
     "merged.auto.same_event",
+    "reconciled.state",
     "refreshed.summary",
     *(f"skipped.refresh.{reason}" for reason in ("ineligible", "missing_sources", "review_skip", "stale_or_locked")),
     *(f"held.refresh.{reason}" for reason in ("invalid_packet", "invalid_output", "review_rejected", "final_check")),

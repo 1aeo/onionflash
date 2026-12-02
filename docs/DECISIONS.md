@@ -33,7 +33,7 @@ after a rollback, are not in it.
 ## Codes
 
 A code is `<outcome>.<stage>.<reason>` or `<outcome>.<reason>`. The outcome is
-`published`, `refreshed`, `skipped`, `held`, `failed`, `merged` or `operator`. The stage names where the
+`published`, `refreshed`, `reconciled`, `skipped`, `held`, `failed`, `merged` or `operator`. The stage names where the
 decision was made: `gate` (the application's checks around the review), `network`
 (fixed-text consensus-health alerts, whose rows carry no `item_id` and use the
 report URL or incident key as `subject`), `review` (the first review, or a request
@@ -85,6 +85,7 @@ or `app`. Codes are stable, so counts can be compared over time.
 | `held.verification.release_labels` | A verification approved a release label on a state that is not released or tagged, with no attempt left to repair it. |
 | `held.verification.official_not_news` | A non-mandatory official stream item (excluding tags), HackerOne disclosure, or recent dirauth-operational directory-authority item (excluding `project-sender` replies and `tor-core`) failed news value in a verification that passed its facts. |
 | `held.verification.repairs_exhausted` | A verification still refused the candidate after the repair limit. |
+| `held.verification.specialist_budget` | Specialist verification could not complete all lenses within the item's request budget. |
 | `held.final_check.completed_action` | A story written from an issue reports a completed action that its sources do not. |
 | `held.final_check.compromise_headline` | The headline drops the sources' doubt about a compromise. |
 | `held.final_check.confirmed_source` | The story is confirmed without an official announcement or a merged merge request. |
@@ -116,6 +117,7 @@ or `app`. Codes are stable, so counts can be compared over time.
 | `failed.app.damaged_job` | The item's saved review job is damaged. |
 | `failed.app.source_proof_unavailable` | A saved draft has no verifiable source snapshot; processing requires an explicit retry. |
 | `merged.auto.same_event` | Both review and fresh verification confirmed two published stories report the same event, and the newer story merged into the earlier one. |
+| `reconciled.state` | Deterministic post-collection state reconciliation promoted or corrected a story's lifecycle state without an editorial lock. |
 | `refreshed.summary` | A living story's headline, summary, and impact were refreshed and published after accumulated updates. |
 | `skipped.refresh.ineligible` | A living story failed pre-synthesis eligibility rules for a summary refresh. |
 | `skipped.refresh.missing_sources` | A living story lacked complete source material required for a summary refresh. |

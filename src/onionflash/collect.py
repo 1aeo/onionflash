@@ -16,7 +16,7 @@ import feedparser
 
 from .transport import FetchError, HttpClient
 from .util import (
-    LIST_ARCHIVE_HOST, UTC, after, canonical_json, canonical_url, effective_authority, format_utc,
+    LIST_ARCHIVE_HOST, UTC, _url_host, after, canonical_json, canonical_url, effective_authority, format_utc,
     github_release_repo_and_tag, is_prerelease_version, is_valid_domain, is_valid_gitlab_user,
     parse_utc, plain_text, safe_canonical_url, timestamp,
 )
@@ -128,7 +128,7 @@ def make_item(
         "kind": source["kind"],
         "product": source["product"],
         "authority": source["authority"],
-        "labels": [plain_text(str(x), 100, html=False) for x in (labels or [])[:30]],
+        "labels": [plain_text(str(x), 100, html=False) for x in (labels if isinstance(labels, list) else [])[:30]],
         "upstream_state": upstream_state if upstream_state in {"opened", "closed", "merged"} else "",
     }
     clean_author = plain_text(author, 100, html=False)
@@ -228,7 +228,7 @@ _TRIVIAL_TAG_MSG_RE = re.compile(
     re.IGNORECASE,
 )
 _TAG_VERSION_RE = re.compile(
-    r"^(?P<prefix>.*?)(?P<version>\d+(?:\.\d+)+)(?P<pre>(?:[-.~]?(?:alpha|beta|pre|rc|dev)\S*))?$",
+    r"(?:^|(?<=[^0-9.]))(?P<version>\d+(?:\.\d+)+)(?P<pre>(?:[-.~]?(?:alpha|beta|pre|rc|dev)\S*)?)",
     re.IGNORECASE,
 )
 _MAX_TAG_COMPARE_CALLS = 5
@@ -243,7 +243,7 @@ _MAX_ADVISORY_ENRICH_CALLS = 5
 _GITHUB_HOST = "github.com"
 _GITHUB_RELEASES_ATOM_RE = re.compile(r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases\.atom$", re.I)
 _GITLAB_ADVISORY_PATH_RE = re.compile(
-    r"^/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/-/"
+    r"^/tpo/(?:[A-Za-z0-9_.-]+/)+-/"
     r"(?:(?:tags|releases|work_items|issues)/\S+|(?:blob|raw)/[^?#]*changelog[^?#]*)$",
     re.I,
 )
@@ -266,10 +266,21 @@ _ADVISORY_BOILERPLATE_LINE_RE = re.compile(
 )
 
 
+def _has_dot_segment(path: str) -> bool:
+    return any(seg in {".", ".."} for seg in unquote(path or "").split("/"))
+
+
 def _gitlab_tags_project_path(url: str) -> str | None:
     """Extract the GitLab project path from a `https://gitlab.torproject.org/<project>/-/tags` feed URL."""
     parts = urlsplit(url)
-    if parts.scheme.lower() != "https" or (parts.hostname or "").lower() != _GITLAB_HOST:
+    if (
+        parts.scheme.lower() != "https"
+        or (parts.hostname or "").lower() != _GITLAB_HOST
+        or parts.port is not None
+        or parts.username is not None
+        or parts.password is not None
+        or _has_dot_segment(parts.path)
+    ):
         return None
     path = parts.path.rstrip("/")
     for suffix in ("/-/tags.atom", "/-/tags"):
@@ -307,7 +318,7 @@ def _norm_tag_token(text: str) -> str:
 def _bare_tag_names(tag_name: str, item_title: str) -> set[str]:
     names = {_norm_tag_token(tag_name), _norm_tag_token(item_title)}
     for raw in (tag_name, item_title):
-        if ver_match := _TAG_VERSION_RE.match(raw.strip()):
+        if ver_match := _TAG_VERSION_RE.search(raw.strip()):
             names.add(_norm_tag_token(f"{ver_match.group('version')}{ver_match.group('pre') or ''}"))
     names.discard("")
     return names
@@ -343,14 +354,15 @@ def _is_substantive_tag_message(message: str, tag_name: str, item_title: str) ->
 
 
 def _parse_tag_version(name: str) -> tuple[str, tuple[int, ...], str] | None:
-    match = _TAG_VERSION_RE.match(name.strip())
+    stripped = name.strip()
+    match = next((m for m in _TAG_VERSION_RE.finditer(stripped) if m.end() == len(stripped)), None)
     if match is None:
         return None
     try:
         nums = tuple(int(part) for part in match.group("version").split("."))
     except ValueError:
         return None
-    return (match.group("prefix").lower(), nums, (match.group("pre") or "").lower())
+    return (stripped[: match.start()].lower(), nums, (match.group("pre") or "").lower())
 
 
 def _pre_order_key(pre: str) -> tuple[tuple[int, object], ...]:
@@ -413,7 +425,14 @@ def _bound_enriched_content(header: str, body: str, limit: int) -> str:
 def _gitlab_item_tag_ref(item: dict, project_path: str) -> str | None:
     item_url = str(item.get("url") or "")
     url_parts = urlsplit(item_url)
-    if url_parts.scheme.lower() != "https" or (url_parts.hostname or "").lower() != _GITLAB_HOST:
+    if (
+        url_parts.scheme.lower() != "https"
+        or (url_parts.hostname or "").lower() != _GITLAB_HOST
+        or url_parts.port is not None
+        or url_parts.username is not None
+        or url_parts.password is not None
+        or _has_dot_segment(url_parts.path)
+    ):
         return None
     if "/-/tags/" in url_parts.path:
         item_project, raw_ref = url_parts.path.split("/-/tags/", 1)
@@ -523,8 +542,9 @@ def _enrich_gitlab_tags_with_outcomes(
         if not prev_name:
             if tag_page_complete:
                 outcomes[idx] = "checked_empty"
-            elif tag_idx is None:
-                outcomes[idx] = "retry"
+            else:
+                if tag_idx is None:
+                    outcomes[idx] = "retry"
                 item["_tag_enrichment_failed"] = True
             continue
         compare_url = (
@@ -709,12 +729,18 @@ def _enrich_github_releases(client: HttpClient, feed_url: str, items: list[dict]
                 except FetchError as exc:
                     if exc.status == 404:
                         item["github_bare_tag"] = True
+                    else:
+                        item["_tag_enrichment_failed"] = True
                 except (ValueError, TypeError, AttributeError):
-                    pass
+                    item["_tag_enrichment_failed"] = True
                 else:
                     if isinstance(rel_raw, dict):
                         rel = rel_raw
                         item["prerelease"] = bool(rel.get("prerelease")) or is_prerelease_version(tag_name)
+                    else:
+                        item["_tag_enrichment_failed"] = True
+            else:
+                item["_tag_enrichment_failed"] = True
 
         if not _is_trivial_github_content(str(item.get("content") or ""), tag_name, item_title):
             continue
@@ -736,6 +762,7 @@ def _enrich_github_releases(client: HttpClient, feed_url: str, items: list[dict]
                     continue
 
         if api_calls >= _MAX_GITHUB_COMPARE_CALLS:
+            item["_tag_enrichment_failed"] = True
             continue
         if tag_idx is not None:
             prev_name = _github_preceding_tag_name(tag_entries, tag_idx, tag_name)
@@ -744,6 +771,8 @@ def _enrich_github_releases(client: HttpClient, feed_url: str, items: list[dict]
                 [{"name": tag_name}, *tag_entries], 0, tag_name, allow_list_fallback=False,
             )
         if not prev_name:
+            if not releases_page_complete and rel is None:
+                item["_tag_enrichment_failed"] = True
             continue
         compare_url = (
             f"https://api.github.com/repos/{owner_repo}/compare/"
@@ -753,6 +782,7 @@ def _enrich_github_releases(client: HttpClient, feed_url: str, items: list[dict]
         try:
             cmp_data = client.request("GET", compare_url).json()
         except (FetchError, ValueError, TypeError, AttributeError):
+            item["_tag_enrichment_failed"] = True
             continue
         titles = _extract_github_commit_titles(cmp_data)
         if not titles:
@@ -805,9 +835,11 @@ def _allowlisted_advisory_url(raw_url: object) -> str | None:
         parts = urlsplit(canon)
     except ValueError:
         return None
+    if parts.port is not None or parts.username is not None or parts.password is not None:
+        return None
     host = (parts.hostname or "").lower()
     path = parts.path or "/"
-    if any(seg in {".", ".."} for seg in unquote(path).split("/")):
+    if _has_dot_segment(path):
         return None
     if host in {"tails.net", "www.tails.net"} and path not in {"", "/"}:
         return canon
@@ -820,21 +852,40 @@ def _allowlisted_advisory_url(raw_url: object) -> str | None:
     return None
 
 
+def _strip_quoted_mail_urls(text: str, *, html: bool = False) -> str:
+    """Remove `<blockquote>` blocks and `>`-quoted email lines before extracting advisory links."""
+    if not html:
+        return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith((">", "&gt;")))
+    cleaned = re.sub(r"(?is)<blockquote\b[^>]*>.*?</blockquote>", " ", text)
+    cleaned = re.sub(r"(?i)(?=<(?:p|div|br)\b)", "\n", cleaned)
+    return "\n".join(
+        ln for ln in cleaned.splitlines()
+        if not re.sub(r"^(?:\s*<[^>]+>\s*)*", "", ln).lstrip().startswith((">", "&gt;"))
+    )
+
+
 def _candidate_advisory_url(item: dict, raw_content: str = "", entry_links: Iterable[object] = ()) -> str | None:
     """Return the first allowlisted official advisory/changelog URL for `item`, preferring `item['url']`."""
     if direct := _allowlisted_advisory_url(item.get("url")):
         return direct
+    is_list_post = _url_host(item.get("url")) == LIST_ARCHIVE_HOST
+    raw_scan = _strip_quoted_mail_urls(raw_content, html=True) if (is_list_post and isinstance(raw_content, str)) else raw_content
+    item_scan = (
+        _strip_quoted_mail_urls(item["content"], html=False)
+        if (is_list_post and isinstance(item.get("content"), str))
+        else item.get("content")
+    )
     candidates: list[str] = []
     for link_obj in entry_links or ():
         if isinstance(link_obj, dict) and isinstance(link_obj.get("href"), str):
             candidates.append(link_obj["href"])
-    if isinstance(raw_content, str) and raw_content:
-        for m in _HTML_HREF_RE.finditer(raw_content):
+    if isinstance(raw_scan, str) and raw_scan:
+        for m in _HTML_HREF_RE.finditer(raw_scan):
             candidates.append(unescape(m.group(1) or m.group(2) or ""))
-        for m in _PLAIN_URL_RE.finditer(raw_content):
+        for m in _PLAIN_URL_RE.finditer(raw_scan):
             candidates.append(m.group(0).rstrip(".,;:!?)>]"))
-    if isinstance(item.get("content"), str) and item["content"]:
-        for m in _PLAIN_URL_RE.finditer(item["content"]):
+    if isinstance(item_scan, str) and item_scan:
+        for m in _PLAIN_URL_RE.finditer(item_scan):
             candidates.append(m.group(0).rstrip(".,;:!?)>]"))
     for raw in candidates:
         if resolved := _allowlisted_advisory_url(raw):
@@ -886,7 +937,13 @@ def _fetch_advisory_page(client: HttpClient, target_url: str):
     has_deadline = hasattr(client, "deadline") and hasattr(client, "clock") and callable(client.clock)
     orig_settings = client.settings if isinstance(getattr(client, "settings", None), dict) else None
     if orig_settings is not None:
-        client.settings = {**orig_settings, "max_redirects": 0, "retry_attempts": 1}
+        max_resp = int(orig_settings.get("max_response_bytes") or _MAX_ADVISORY_FETCH_BYTES)
+        client.settings = {
+            **orig_settings,
+            "max_redirects": 0,
+            "retry_attempts": 1,
+            "max_response_bytes": min(max_resp, _MAX_ADVISORY_FETCH_BYTES),
+        }
     if has_deadline:
         orig_deadline = client.deadline
         orig_dl_reached = getattr(client, "deadline_reached", False)
@@ -916,8 +973,6 @@ def _enrich_thin_advisory_links(
     bullet_limit = min(content_limit, _MAX_ADVISORY_ENRICH_CHARS)
     fetches = 0
     for idx, item in enumerate(items):
-        if fetches >= _MAX_ADVISORY_ENRICH_CALLS:
-            break
         if (
             item.get("kind") != "feed"
             or item.get("tag_enriched") is True
@@ -929,18 +984,24 @@ def _enrich_thin_advisory_links(
         target_url = _candidate_advisory_url(item, raw_content, entry_links)
         if not target_url:
             continue
+        if fetches >= _MAX_ADVISORY_ENRICH_CALLS:
+            item["_advisory_enrichment_failed"] = True
+            continue
         fetches += 1
         try:
             resp = _fetch_advisory_page(client, target_url)
             if getattr(resp, "status", 200) >= 400:
+                item["_advisory_enrichment_failed"] = True
                 continue
             final_url = getattr(resp, "url", None)
             if final_url and _allowlisted_advisory_url(final_url) is None:
+                item["_advisory_enrichment_failed"] = True
                 continue
             headers = getattr(resp, "headers", None) or {}
             ctype = next((str(v) for k, v in headers.items() if str(k).lower() == "content-type"), "")
             bullets = _extract_advisory_bullets(getattr(resp, "body", b""), content_type=ctype, limit=bullet_limit)
         except Exception:
+            item["_advisory_enrichment_failed"] = True
             continue
         if not bullets:
             continue
@@ -1075,7 +1136,7 @@ def _feed(
         _enrich_gitlab_tags(client, url, items, settings)
     elif items and _github_releases_repo(url) is not None:
         _enrich_github_releases(client, url, items, settings)
-    elif items and source.get("kind", "feed") == "feed":
+    elif items and source.get("kind", "feed") == "feed" and not source.get("alert_format"):
         _enrich_thin_advisory_links(client, items, item_metas, settings)
     return cached_result(
         url,
@@ -1432,7 +1493,7 @@ def _hackerone(
         exhausted = (
             (reached_cutoff and consumed == len(nodes))
             or (consumed == len(nodes) and len(nodes) < _HACKERONE_PAGE_SIZE)
-            or (isinstance(total_count, int) and offset >= total_count)
+            or (type(total_count) is int and offset >= total_count)
         )
         if exhausted:
             return {

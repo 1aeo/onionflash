@@ -503,7 +503,7 @@ _FIXED_VERSION_CITE_RE = re.compile(r"\b(?:fixed\s+in|fix(?:es)?\s+reported\s+in
 _NEGATED_FIXED_VERSION_PREFIX_RE = re.compile(
     r"(?:\b(?:not(?:\s+yet)?|never|no|pending)\s+(?:(?:be|been)\s+)?|\b(?:yet|expected|scheduled)\s+to\s+be\s+"
     r"|\b(?:will|to|would|may|might|could|should|cannot)\s+(?:(?:not|never)\s+)?(?:yet\s+)?(?:be|been)\s+"
-    r"|\b(?:is|are|was|were|has|have|had|did|does)\s+(?:not|never)(?:\s+yet)?(?:\s+been)?\s+|\bn['’]t\s+(?:(?:yet|be|been)\s+)*)$",
+    r"|\b(?:is|are|was|were|has|have|had|did|does)\s+(?:not|never)(?:\s+yet)?(?:\s+been)?\s+|\b\w+n['’]t\s+(?:(?:yet|be|been)\s+)*)$",
     re.IGNORECASE,
 )
 _CLOSED_AS_FIXED_RE = re.compile(
@@ -512,17 +512,23 @@ _CLOSED_AS_FIXED_RE = re.compile(
     r"|\bprivate\s+fix\s+mr\b[^.!?\n;]{0,40}?\b(?:merged|landed|shipped|applied)\b",
     re.IGNORECASE,
 )
-_NEGATED_CLOSED_PREFIX_RE = re.compile(r"\b(?:not|never|n['’]t)\s+$", re.IGNORECASE)
+_NEGATED_CLOSED_PREFIX_RE = re.compile(
+    r"(?:\b(?:is|are|was|were|has|have|had|did|does|will|would|could|should|to)?\s*\b(?:not(?:\s+yet)?|never|no|without)\s+"
+    r"|\b\w+n['’]t\s+(?:(?:yet|be|been)\s+)*)$",
+    re.IGNORECASE,
+)
 _INCOMPLETE_PRIVATE_MR_RE = re.compile(
     r"\b(?:(?:under|in)\s+review|(?:still|remains?|currently)\s+open(?:ed)?|is\s+open|"
     r"(?:is|are|was|were|remains?)\s+(?:still\s+|currently\s+)?(?:pending(?:\s+(?:review|merge|approval|landing|fix))?|(?:a\s+)?(?:draft|wip)|awaiting|planned|proposed)|"
     r"(?:private\s+)?(?:fix\s+)?(?:mr|merge\s+request|fix|patch|change)\s+"
     r"(?:is\s+|was\s+|remains\s+)?(?:pending(?:\s+(?:review|merge|approval|landing|fix))?|(?:a\s+)?(?:draft|wip)|awaiting|planned|proposed)|"
-    r"not\s+(?:yet\s+)?(?:merged|landed|fixed|closed)|"
+    r"(?:not|never|\w+n['’]t(?:\s+been)?|without\s+being)\s+(?:yet\s+)?(?:merged|landed|fixed|closed)|"
+    r"without\s+(?:merging|landing|fixing|closing)|"
     r"(?:will|would|may|might|could|should|yet\s+to|to|(?:expected|scheduled|planned|needs?|must)\s+to)\s+"
-    r"(?:be\s+)?(?:merged|landed|shipped|applied|closed|fixed|resolved))\b",
+    r"(?:(?:be|get)\s+)?(?:merged|landed|shipped|applied|closed|fixed|resolved))\b",
     re.IGNORECASE,
 )
+_CLAUSE_BOUNDARY_RE = re.compile(r"\.(?=\s|$)|[!?;\n]")
 _NEXT_CLAUSE_SAME_MR_RE = re.compile(
     r"^\s*(?:(?:it|which)\b|(?:this|that)(?:\s+(?:still|currently))?\s+(?:is|are|was|were|remains?|has|have|had|will|would|may|might|could|should|needs?|seems?|appears?)\b|"
     r"(?:this|that|the)\s+(?:private\s+)?(?:fix\s+)?(?:mr|merge\s+request)\b)|\bprivate\s+(?:fix\s+)?mr\b",
@@ -628,15 +634,16 @@ def has_closed_as_fixed(text: str) -> bool:
             continue
         if re.search(r"\bas\s+not\s+fixed\b", match.group(0), re.IGNORECASE):
             continue
-        sent_start = max((text.rfind(sep, 0, match.start()) + 1 for sep in (".", "!", "?", ";", "\n")), default=0)
-        sent_end_candidates = [pos for sep in (".", "!", "?", ";", "\n") if (pos := text.find(sep, match.end())) != -1]
-        sent_end = min(sent_end_candidates) if sent_end_candidates else len(text)
+        prev_bounds = list(_CLAUSE_BOUNDARY_RE.finditer(text, 0, match.start()))
+        sent_start = prev_bounds[-1].end() if prev_bounds else 0
+        next_bound = _CLAUSE_BOUNDARY_RE.search(text, match.end())
+        sent_end = next_bound.start() if next_bound else len(text)
         if _find_reverted_or_unfixed(text[match.end() : sent_end]):
             continue
         next_clause = ""
         if sent_end < len(text) and text[sent_end] == ";":
-            next_end_candidates = [pos for sep in (".", "!", "?", ";", "\n") if (pos := text.find(sep, sent_end + 1)) != -1]
-            next_end = min(next_end_candidates) if next_end_candidates else len(text)
+            after_bound = _CLAUSE_BOUNDARY_RE.search(text, sent_end + 1)
+            next_end = after_bound.start() if after_bound else len(text)
             next_clause = text[sent_end + 1 : next_end]
             m_rev = _find_reverted_or_unfixed(next_clause)
             if m_rev and not _has_separate_followup_subject(next_clause, m_rev.start()):
@@ -771,6 +778,8 @@ def reconcile_story_target_state(payload: dict, linked_rows: list) -> str | None
         if item_payload is None:
             return None
         linked_payloads.append((item_row["status"], item_payload))
+    if any(not isinstance(st, str) or st == "pending" for st, _ in linked_payloads):
+        return None
 
     if old_state == "merged":
         if any(p.get("kind") == "gitlab_mr" for _, p in linked_payloads):

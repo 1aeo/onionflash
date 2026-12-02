@@ -16,7 +16,7 @@ from .sources import (
     is_trove_item,
     source_full_text,
 )
-from ..util import LIST_ARCHIVE_HOST, canonical_url, has_unnegated_match, normalize_evidence
+from ..util import LIST_ARCHIVE_HOST, _url_host, canonical_url, has_unnegated_match, normalize_evidence
 
 # ---------------------------------------------------------------------------
 # Completed-action (DONE) engine shared by analyze polish and final_holds
@@ -51,7 +51,7 @@ _EXT_DEP_CORE_NAMES = (
 )
 _EXT_DAEMON_NAMES = r"nginx|apache|haproxy|unbound|caddy|envoy"
 _DEP_VERSION_TAIL = (
-    r"(?:\s+v?\d+(?:\.\d+|\.x)*[a-z0-9.+-]*)?(?:\s*\([^()\n]{1,40}\))?(?:,?\s+(?:which|that))?"
+    r"(?:\s+v?\d+(?:[._+-][a-z0-9]+)*\+?)?(?:\s*\([^()\n]{1,40}\))?(?:,?\s+(?:which|that))?"
     r"(?:\s+(?:also|now|already|always|effectively|silently|typically|generally|by\s+default))*"
 )
 _EXT_DEP_CORE_SUBJECT_RE = re.compile(rf"\b(?:{_EXT_DEP_CORE_NAMES})\b{_DEP_VERSION_TAIL}\s+$")
@@ -243,10 +243,10 @@ _DEV_ORG_PREFIX = r"(?:Tor\s+Project|C[-\s]?Tor|Arti|Tor|Snowflake|WebTunnel|Lyr
 _DEV_NAME_TOKEN = r"(?:@[A-Za-z0-9_.-]+|[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*)?)"
 _PERSONAL_DEV_PREFIX_RE = re.compile(rf"\b(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\s+(?P<name>{_DEV_NAME_TOKEN})")
 _PERSONAL_DEV_APPOSITIVE_RE = re.compile(
-    rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*(?:,\s*(?:(?i:an?)\s+)?|\(\s*(?:(?i:an?)\s+)?|\s+(?i:(?:is|was)\s+(?:an?\s+)?))"
+    rf"(?<![A-Za-z0-9_@])(?P<name>{_DEV_NAME_TOKEN})\s*(?:,\s*(?:(?i:an?)\s+)?|\(\s*(?:(?i:an?)\s+)?|\s+(?i:(?:is|was)\s+(?:an?\s+)?))"
     rf"(?P<role>(?i:(?:{_DEV_ORG_PREFIX}\s+)?developer))(?!-)\b"
 )
-_PERSONAL_DEV_BARE_INST_APPOSITIVE_RE = re.compile(rf"\b(?P<name>{_DEV_NAME_TOKEN})\s*,\s*(?P<role>(?i:{_DEV_ORG_PREFIX}\s+developer))(?!-)\b")
+_PERSONAL_DEV_BARE_INST_APPOSITIVE_RE = re.compile(rf"(?<![A-Za-z0-9_@])(?P<name>{_DEV_NAME_TOKEN})\s*,\s*(?P<role>(?i:{_DEV_ORG_PREFIX}\s+developer))(?!-)\b")
 _DEV_NON_PERSON_ORGS = frozenset({"tor project", "the tor project", "c-tor", "c tor", "tor team", "arti team"})
 _DEV_NON_PERSON_WORDS = frozenset({
     "a", "an", "the", "this", "that", "these", "those", "who", "which", "whom", "whose",
@@ -325,13 +325,14 @@ def _normalize_matched_dev_person(role: str, raw_name: str, *, allow_multiword: 
 def _person_substantiated_as_developer(name: str, packet: dict | None) -> bool:
     if not isinstance(packet, dict):
         return False
-    clean_name = name.strip().lstrip("@")
+    clean_name = name.strip().lstrip("@").rstrip(".,;:")
     if not clean_name:
         return False
     identities: set[str] = {clean_name.casefold()}
     unquoted = source_full_text(packet, unquoted=True)
     handle_link_re = re.compile(
-        rf"(?:\b{re.escape(clean_name)}\b[^.!?\n]{{0,50}}?@(?P<h1>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)"
+        rf"(?:\b{re.escape(clean_name)}\b\s*(?:\(\s*(?:(?:handle|gitlab|user|username)\s*:\s*)?|/\s*"
+        rf"|(?:posts?|writes?|commits?)\s+(?:under|as|with)\s+(?:(?:the\s+)?(?:account|handle|username|alias)\s+)?)@(?P<h1>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)"
         rf"|@(?P<h2>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\s*\([^()\n]{{0,40}}\b{re.escape(clean_name)}\b)",
         re.IGNORECASE,
     )
@@ -432,7 +433,7 @@ _INVENTED_LARGE_NUM_RE = re.compile(
     rf"\b(?P<num>\d{{1,3}}(?:,\d{{3}})+|\d{{3,}})\s+(?:(?:affected|active|honest|distinct|tor)\s+)?(?P<noun>{_SCALE_PLURAL_NOUNS})\b",
     re.IGNORECASE,
 )
-_SCALE_ID_PREFIX_RE = re.compile(r"(?:\b(?:proposal|trove|cve|issue|ticket|mr|pr|rfc|port|version|no|v)\.?\s*[-#:]?\s*$|[#\-]\s*$|\d\.$)", re.IGNORECASE)
+_SCALE_ID_PREFIX_RE = re.compile(r"(?:\b(?:proposal|trove|cve|issue|ticket|mr|pr|rfc|port|version|no|v)\.?\s*[-#:]?\s*$|[#-]\s*$|\d\.$)", re.IGNORECASE)
 _PROOF_ENTITY_NUM_RE = re.compile(rf"\b(?P<num>\d+)\s+(?:[a-z]+\s+){{0,2}}?(?P<noun>{_SCALE_ENTITY_NOUNS})\b", re.IGNORECASE)
 _BROWSER_DELIVERY_RE = re.compile(
     r"(?:\btor\s+browser(?:\s+users?)?(?:\s+and\s+[^.!?\n]{0,40})?\s+(?:will\s+(?:receive|get|ship|include|bundle|deliver)|"
@@ -591,6 +592,11 @@ _BROWSER_DELIVERY_SENT_REJECT_RE = re.compile(
     r"\bno\s+(?:fix|patch|update|release)\b[^.!?\n]{0,40}\b(?:ship|shipped|deliver|delivered|includ|included|receiv)\w*\b",
     re.IGNORECASE,
 )
+_CAND_BROWSER_DELIVERY_NEG_RE = re.compile(
+    r"\b(?:not|never|no|won['’]?t|will\s+not|doesn['’]?t|does\s+not|cannot|can['’]?t|"
+    r"unlikely\s+to|without|neither|nor)\b(?:\s+\w+){0,4}\s*$",
+    re.IGNORECASE,
+)
 
 
 def _has_ungrounded_browser_delivery(texts: tuple[str, ...], _sources: list[dict], all_proof: str) -> bool:
@@ -603,7 +609,20 @@ def _has_ungrounded_browser_delivery(texts: tuple[str, ...], _sources: list[dict
         sentence_reject_re=_BROWSER_DELIVERY_SENT_REJECT_RE,
     ):
         return False
-    return any(_BROWSER_DELIVERY_RE.search(raw) for raw in texts if isinstance(raw, str) and raw)
+    for raw in texts:
+        if not isinstance(raw, str) or not raw:
+            continue
+        plain_raw = plain_for_guard(raw)
+        for match in _BROWSER_DELIVERY_RE.finditer(plain_raw):
+            prefix = plain_raw[max(0, match.start() - 32) : match.start()]
+            clause = re.split(
+                r"[.;!?,]|\b(?:and|but|while|whereas|although|though|however|yet)\b",
+                prefix,
+                flags=re.IGNORECASE,
+            )[-1]
+            if not _CAND_BROWSER_DELIVERY_NEG_RE.search(clause):
+                return True
+    return False
 
 
 def release_labels_match_state(candidate: dict) -> bool:
@@ -661,7 +680,7 @@ def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> 
             claimed = [word for word in claimed if word not in excused_words]
         lead = plain_for_guard(candidate["title"])
         community_list = bool(sources) and all(
-            source.get("authority") == "community" and LIST_ARCHIVE_HOST in str(source.get("url") or "")
+            source.get("authority") == "community" and _url_host(source.get("url")) == LIST_ARCHIVE_HOST
             for source in sources
         )
         cand_full = "\n".join(texts)

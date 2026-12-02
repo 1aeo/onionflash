@@ -38,7 +38,7 @@ from .deterministic.sources import source_full_text as _source_full_text, source
 from .render import prepare_story
 from .schema import FIELD_LIMITS, LABEL_FIELDS, SEMANTIC_FIELDS as EDITABLE, STATES, STORY_ID_RE, UPDATE_CHARS
 from .util import (
-    LIST_ARCHIVE_HOST, canonical_url, digest, is_official_release_announcement,
+    LIST_ARCHIVE_HOST, _url_host, canonical_url, digest, is_official_release_announcement,
     is_trove_item, normalize_evidence, strict_json,
 )
 
@@ -887,11 +887,24 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
             failed.add(criterion)
     verdict, repair = result["verdict"], result["repair"]
     editable = UPDATE_EDITABLE if update else EDITABLE
+    routable_recent_ids = (
+        {
+            row["id"]
+            for row in (coverage.get("recent") or ())
+            if isinstance(row, dict)
+            and isinstance(row.get("id"), str)
+            and not row.get("retracted")
+            and row.get("origin") != "network-health"
+            and row["id"] != prior_id
+        }
+        if coverage is not None
+        else set()
+    )
     valid_recent_route = bool(
         not update
         and prior_id is None
         and same_story is not None
-        and (coverage is None or same_story in recent_ids)
+        and (coverage is None or same_story in routable_recent_ids)
         and criteria_out["source_support"]["source_refs"]
     )
     empty_repair = repair is None or (
@@ -951,13 +964,13 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
                 impact_ctx = _source_impact_text(packet)
                 sources = packet.get("sources") or ()
                 community_list = bool(sources) and all(
-                    isinstance(s, dict) and s.get("authority") == "community" and LIST_ARCHIVE_HOST in str(s.get("url") or "")
+                    isinstance(s, dict) and s.get("authority") == "community" and _url_host(s.get("url")) == LIST_ARCHIVE_HOST
                     for s in sources
                 )
                 pkt_products = list(dict.fromkeys(
                     s["product"] for s in sources if isinstance(s, dict) and isinstance(s.get("product"), str) and s["product"]
                 ))
-                products = repair.get("products") or pkt_products
+                products = repair["products"] if isinstance(repair.get("products"), list) else pkt_products
                 if (
                     community_list
                     or (_impact_numbers(impact) - _impact_numbers(impact_ctx))
@@ -969,7 +982,7 @@ def _validate(result: dict, refs: set[str], *, wire: bool = False, update: bool 
                     repair["why_it_matters"] = ""
             elif impact and (
                 has_shouting_caps(impact)
-                or has_malformed_tor_version(impact, repair.get("products") or ())
+                or has_malformed_tor_version(impact, repair["products"] if isinstance(repair.get("products"), list) else ())
                 or is_incomplete_or_filler_impact(impact) is not None
             ):
                 repair["why_it_matters"] = ""
@@ -1033,24 +1046,32 @@ class Reviewer(CompletionClient):
 
     @property
     def llm(self) -> dict:
-        return getattr(self._retry_tls, "llm", None) or self._llm_cfg
+        """Return thread-local concise-retry LLM overrides when active, else the base review config."""
+        tls = getattr(self, "_retry_tls", None)
+        return (getattr(tls, "llm", None) if tls is not None else None) or self._llm_cfg
 
     @llm.setter
     def llm(self, value: dict) -> None:
+        """Update the base review LLM configuration."""
         self._llm_cfg = value
 
     def _complete_concise(self, prompt: str, payload: dict, schema: dict, *, on_request=None) -> dict:
-        base_llm = self._llm_cfg
-        self._retry_tls.llm = {
-            **base_llm,
+        retry_llm = {
+            **self._llm_cfg,
             "enable_thinking": False,
             "writer_reasoning": False,
             "max_output_tokens": CONCISE_RETRY_OUTPUT_TOKENS,
         }
+        retry_llm.pop("reasoning_effort", None)
+        retry_llm.pop("thinking_budget", None)
+        tls = getattr(self, "_retry_tls", None)
+        if tls is None:
+            tls = self._retry_tls = threading.local()
+        tls.llm = retry_llm
         try:
             return self.complete(prompt + CONCISE_RETRY_PROMPT, payload, schema, "onionflash_review", on_request=on_request)
         finally:
-            self._retry_tls.llm = None
+            tls.llm = None
 
     def review(self, candidate_public: dict, packet: dict, *, coverage: dict | None = None, verification: bool = False,
                issue: str | None = None, update: bool = False, validation_error: str | None = None,
@@ -1128,7 +1149,10 @@ class Reviewer(CompletionClient):
                     or getattr(on_request, "is_correction", False)
                 ):
                     raise
-                result = self._complete_concise(prompt, payload, schema, on_request=on_request)
+                try:
+                    result = self._complete_concise(prompt, payload, schema, on_request=on_request)
+                except ReviewLimitReached:
+                    raise exc from None
         result = _validate(result, refs, wire=True, update=update, coverage=coverage, packet=packet)
         if result["repair"] is not None and not within_label_limits(result["repair"], limits):
             raise ReviewError("Review repair labels exceed this packet's limits")
@@ -1175,7 +1199,7 @@ class Reviewer(CompletionClient):
                     "criteria": updated_criteria,
                     "verdict": "revise",
                     "repair": {"why_it_matters": ""},
-                    "model_verdict": "approve",
+                    "model_verdict": result.get("model_verdict", "approve"),
                 }
         return result
 
@@ -1369,7 +1393,27 @@ def merge_specialist_verdicts(
     failed_editorial = [c for c in EDITORIAL_CRITERIA if criteria_out[c]["outcome"] != "pass"]
 
     if not failed_factual and not failed_editorial:
-        approvers = sum(1 for _, res in pairs if res["verdict"] == "approve")
+        standalone_approvers = sum(
+            1 for _, res in pairs
+            if res["verdict"] == "approve" and res.get("model_verdict") not in {"skip", "revise"}
+        )
+        wire_norm_model_verdict = next(
+            (res["model_verdict"] for _, res in pairs
+             if res["verdict"] == "approve" and res.get("model_verdict") in {"skip", "revise"}),
+            None,
+        )
+        approvers = (
+            standalone_approvers
+            if agreed_same_story is None
+            else sum(
+                1 for _, res in pairs
+                if res["verdict"] == "approve"
+                and (
+                    res.get("model_verdict") not in {"skip", "revise"}
+                    or res.get("same_story") == agreed_same_story
+                )
+            )
+        )
         if approvers < maj:
             non_approving_fails = [
                 crit
@@ -1406,6 +1450,8 @@ def merge_specialist_verdicts(
             merged = {"criteria": criteria_out, "verdict": "hold", "same_story": None, "repair": None}
         else:
             merged = {"criteria": criteria_out, "verdict": "approve", "same_story": agreed_same_story, "repair": None}
+            if standalone_approvers < maj and wire_norm_model_verdict is not None:
+                merged["model_verdict"] = wire_norm_model_verdict
     elif not unrelated_holds and any(criteria_out[c]["outcome"] == "fail" for c in EDITORIAL_CRITERIA):
         same_story = agreed_same_story
         if _skip_stands(criteria_out, coverage, same_story, update=update):

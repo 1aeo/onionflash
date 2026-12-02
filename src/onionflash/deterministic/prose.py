@@ -254,11 +254,20 @@ _META_IMPACT_OPENER_RE = re.compile(
     r"merged\s+fix|merged\s+change|merge\s+request)\s+"
     r"(?P<verb>says|states|notes|explains|ensures)"
     r")"
-    r"(?:\s+that)?\s+(?P<rest>.+)$",
+    r"(?P<that>\s+that)?\s+(?P<rest>.+)$",
     re.IGNORECASE | re.DOTALL,
 )
+_META_WH_LEAD_RE = re.compile(r"^(?:how|why|what|whether|where|when|who|whom|whose)\b", re.IGNORECASE)
+_META_NP_CLAUSE_HINT_RE = re.compile(
+    r"\b(?:is|are|was|were|be|been|has|have|had|do|does|did|can|cannot|can['’]t|could|couldn['’]t|"
+    r"may|might|must|will|won['’]t|would|wouldn['’]t|should|shouldn['’]t|shall|"
+    r"rejects?|crash(?:es|ed)?|fails?|stalls?|isolates?|blocks?|prevents?|allows?|exposes?|leaks?|"
+    r"breaks?|triggers?|affects?|impacts?|requires?|needs?|remains?|stays?|stops?|drops?|leads?|"
+    r"makes?|keeps?|avoids?|reduces?|improves?|introduces?|uses?|runs?|works?|connects?|enforces?)\b",
+    re.IGNORECASE,
+)
 _REPORTED_IMPACT_HEDGE_RE = re.compile(
-    r"\b(?:may|might|could|can(?!['’]t\b)|reported(?:ly)?|plausibly|possibly|potentially|suspected|alleged(?:ly)?|if|when|unless)\b",
+    r"\b(?:may|might|could|reportedly|plausibly|possibly|potentially|suspected|alleged(?:ly)?|if|when|unless)\b",
     re.IGNORECASE,
 )
 _MAIN_CLAUSE_SPLIT_RE = re.compile(
@@ -268,19 +277,19 @@ _MAIN_CLAUSE_SPLIT_RE = re.compile(
 )
 _REL_CLAUSE_HEDGE_RE = re.compile(
     r"\b(?:that|which|who)\s+(?:(?:also|often|sometimes|only|still|already|even)\s+)?"
-    r"(?:may|might|could|can(?!['’]t\b)|reported(?:ly)?|plausibly|possibly|potentially)\b"
+    r"(?:may|might|could|can(?!['’]t\b|\s+not\b)|reportedly|plausibly|possibly|potentially)\b"
     r"|\b(?:where|whose)\s+(?:[\w'-]+\s+){1,2}"
-    r"(?:may|might|could|can(?!['’]t\b)|reported(?:ly)?|plausibly|possibly|potentially)\b",
+    r"(?:may|might|could|can(?!['’]t\b|\s+not\b)|reportedly|plausibly|possibly|potentially)\b",
     re.IGNORECASE,
 )
 _GENERIC_TROVE_RE = re.compile(r"\b(?:TROVE|Trove)\b(?!-\d)")
 _GENERIC_CVE_RE = re.compile(r"\b(?:CVE|Cve)\b(?!-\d)")
 _QUOTED_SPAN_RE = re.compile(
-    r"`+[^`\n]*?`+"
+    r"(?<!`)(?P<bt>`+)(?!`)[^\n]*?(?<!`)(?P=bt)(?!`)"
     r'|"[^"\n]*"'
     r"|“[^”\n]*”"
-    r"|(?:^|(?<=[\s(\[]))'[^'\n]*'(?=$|[\s.,;:!?)\]])"
-    r"|‘[^’\n]*’"
+    r"|(?:^|(?<=[\s(\[]))'(?:[^'\n]|(?<=\w)'(?=\w))*'(?=$|[\s.,;:!?)\]])"
+    r"|(?:^|(?<=[\s(\[]))‘(?:[^’\n]|(?<=\w)’(?=\w))*’(?=$|[\s.,;:!?)\]])"
 )
 _DEICTIC_RELATIVE_TIME_RE = re.compile(
     r"(?:"
@@ -338,7 +347,7 @@ _NON_HANDLE_HEAD_WORDS = frozenset({
     "four", "five", "six", "seven", "eight", "nine", "ten", "some", "many", "several", "all",
     "most", "more", "other", "another", "both", "few", "no", "maatuska", "bastet", "sekhmet",
     "serge", "dannenberg", "dizum", "faravahar", "gabelmoo", "longclaw", "moria1", "tor26",
-    "mozilla", "whonix", "qubes", "nixos", "fdroid",
+    "mozilla", "whonix", "qubes", "nixos", "fdroid", "f-droid", "bridgedb", "geckoview",
 })
 _KNOWN_TOR_HANDLES = (
     frozenset(u.lower() for u in (*DEFAULT_TOR_CORE_USERS, *DIRAUTH_GITLAB_USERS))
@@ -395,9 +404,22 @@ def has_tracker_summary_opener(summary: str) -> bool:
     return bool(stripped) and (bool(_TRACKER_SUMMARY_OPENER_RE.match(stripped)) or bool(_TRACKER_OPENER_RE.match(stripped)))
 
 
+def _match_meta_impact_opener(text: str) -> re.Match[str] | None:
+    stripped = text.strip()
+    match = _META_IMPACT_OPENER_RE.match(stripped)
+    if match is None:
+        return None
+    rest = match.group("rest").strip()
+    if not rest or _META_WH_LEAD_RE.match(rest):
+        return None
+    if not match.group("that") and not _META_NP_CLAUSE_HINT_RE.search(rest):
+        return None
+    return match
+
+
 def has_meta_impact_opener(text: str) -> bool:
     """Return whether `text` opens with a meta wrapper such as 'The announcement says...'."""
-    return isinstance(text, str) and bool(_META_IMPACT_OPENER_RE.match(text.strip()))
+    return isinstance(text, str) and _match_meta_impact_opener(text) is not None
 
 
 def capitalize_title_lead(title: str) -> str:
@@ -428,7 +450,7 @@ def strip_meta_impact_opener(text: str, *, confidence: str = "confirmed") -> str
     """Deterministically unwrap meta-framed `why_it_matters` openers when confidence/hedging allow."""
     if not isinstance(text, str):
         return text
-    match = _META_IMPACT_OPENER_RE.match(text.strip())
+    match = _match_meta_impact_opener(text)
     if match is None:
         return text
     rest = match.group("rest").strip()
@@ -507,6 +529,8 @@ def has_handle_led_title(title: str) -> bool:
         return True
     if dom_match := _DOMAIN_HANDLE_HEAD_RE.match(stripped):
         domain = dom_match.group("domain").lower()
+        if domain == "torproject.org" or domain.endswith(".torproject.org") or domain == "tor.app":
+            return False
         tld = domain.rsplit(".", 1)[-1]
         if tld in _CODE_FILE_EXTENSIONS:
             return False
@@ -619,7 +643,7 @@ def is_redundant_impact(summary: str, why_it_matters: str) -> bool:
 
 
 _TRAILING_VERSION_FRAGMENT_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9.])0\.\d+(?:\.\d+)?\.|\bv?\d+\.\d+(?:\.\d+)*\.[A-Za-z]|[<>]=?\s*(?:v?\d+(?:\.\d+)*\.[xX]\.?|v?\d+\.|\.?))$"
+    r"(?:(?<![A-Za-z0-9.])0\.(?:\d+|[234]\.\d+)\.|\bv?\d+\.\d+(?:\.\d+)*\.[A-Za-z]|[<>]=?\s*(?:v?\d+(?:\.\d+)*\.[xX]\.?|v?\d+\.|\.?))$"
 )
 _TRAILING_INCOMPLETE_WORD_RE = re.compile(
     r"(?:\b(?i:and|or|but|for|with|to|of|from|that|which|because|since|while|when|if|the)\b|\b(?:a|an)\b)\s*[.!]?$"
@@ -763,7 +787,7 @@ _PLATFORM_CLAUSE_SPLIT_RE = re.compile(
     r"(?:updates?|brings?|adds?|ships?|uses?|switches?|migrates?|adopts?|replaces?|drops?|includes?|receives?|gets?|moves?|bases?)\b)",
     re.IGNORECASE,
 )
-_AND_SPLIT_RE = re.compile(r",?\s+and\s+", re.IGNORECASE)
+_AND_SPLIT_RE = re.compile(r"(,?\s+(?:and|alongside)\s+)", re.IGNORECASE)
 
 
 def _split_platform_clauses(text: str) -> list[str]:
@@ -776,14 +800,28 @@ def _split_platform_clauses(text: str) -> list[str]:
             clause = raw_clause.strip()
             if not clause:
                 continue
-            parts = _AND_SPLIT_RE.split(clause)
-            if len(parts) > 1:
-                rebuilt = [parts[0]]
-                for part in parts[1:]:
-                    if _DESKTOP_PLATFORM_RE.search(rebuilt[-1]) and _ANDROID_ONLY_COMPONENT_RE.search(part) and _ANDROID_RE.search(part):
+            tokens = _AND_SPLIT_RE.split(clause)
+            if len(tokens) > 1:
+                rebuilt = [tokens[0]]
+                for idx in range(1, len(tokens), 2):
+                    sep, part = tokens[idx], tokens[idx + 1]
+                    if (
+                        (
+                            _DESKTOP_PLATFORM_RE.search(rebuilt[-1])
+                            and _ANDROID_ONLY_COMPONENT_RE.search(part)
+                            and _ANDROID_RE.search(part)
+                        )
+                        or (
+                            _ANDROID_RE.search(rebuilt[-1])
+                            and _ANDROID_ONLY_COMPONENT_RE.search(rebuilt[-1])
+                            and _DESKTOP_PLATFORM_RE.search(part)
+                            and _FIREFOX_ESR_RE.search(part)
+                            and not _ANDROID_RE.search(part)
+                        )
+                    ):
                         rebuilt.append(part)
                     else:
-                        rebuilt[-1] = rebuilt[-1] + " and " + part
+                        rebuilt[-1] = rebuilt[-1] + sep + part
                 clauses.extend(p.strip() for p in rebuilt if p.strip())
             else:
                 clauses.append(clause)
@@ -885,7 +923,7 @@ _EXPLICIT_IMPERATIVE_CUE_PREFIX = (
     r"should(?:\s+also)?(?!\s+be\s+(?:affected|able\s+to)\b)|must(?!-\s*fix))"
 )
 _CLAUSE_STOP_RE = re.compile(
-    r"[.!?;,\n]|\s+(?:to\s+(?:prevent|avoid|receive|maintain|ensure|protect|mitigate|keep)|because|since|so\s+that|which|that|if|when|while|after|before)\b|—|--",
+    r"(?:\.(?=\s|$)|[!?;,\n])|\s+(?:to\s+(?:prevent|avoid|receive|maintain|ensure|protect|mitigate|keep)|because|since|so\s+that|which|that|if|when|while|after|before)\b|—|--",
     re.IGNORECASE,
 )
 _DIRECTIVE_OBJ_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
@@ -990,10 +1028,11 @@ def _has_near_imperative_cue(
     obj_tokens: tuple[str, ...] | list[str] = (),
     draft_quals: frozenset[str] | set[str] = frozenset(),
 ) -> bool:
+    _sent_char = r"(?:[^.!?\n]|\.(?=[\dA-Za-z_/-]))"
     cue_near = re.compile(
-        r"(?:\b" + cue_prefix + r"\b[^.!?\n]{0,60}\b" + stem + r"[a-z]*\b(?!\s+checks?\b)"
+        r"(?:\b" + cue_prefix + r"\b" + _sent_char + r"{0,60}\b" + stem + r"[a-z]*\b(?!\s+checks?\b)"
         r"|(?:^|[.!?\n]\s*)(?:please\s+)?" + stem + r"[a-z]*\b(?=\s+(?:to|your|the|now|as|immediately|away|over|it|them|this|that)\b))"
-        r"(?P<tail>[^.!?\n]{0,120})",
+        r"(?P<tail>" + _sent_char + r"{0,120})",
         re.IGNORECASE,
     )
     for match in cue_near.finditer(src):

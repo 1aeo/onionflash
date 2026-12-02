@@ -472,7 +472,16 @@ class CompletionClient:
         for _ in range(total_attempts):
             self._admit(failure)
             if on_request is not None:
-                on_request(1)  # Reserve durably before any endpoint attempt.
+                try:
+                    on_request(1)  # Reserve durably before any endpoint attempt.
+                except AnalysisError as req_exc:
+                    if (
+                        failure is not None
+                        and getattr(on_request, "is_worker_pool", False)
+                        and req_exc.code == "review.request_limit"
+                    ):
+                        raise failure from None
+                    raise
             try:
                 self._admit(failure)
             except (CompletionDeferred, AnalysisError):

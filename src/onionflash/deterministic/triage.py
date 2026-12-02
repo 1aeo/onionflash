@@ -18,6 +18,7 @@ from .sources import (
     is_dirauth_item,
     is_dirauth_operational_relevant,
     is_hackerone_item,
+    is_official_release_announcement,
     is_quoted_list_post,
     is_trove_item,
     mandatory_news_rule,
@@ -81,7 +82,8 @@ _HOUSEKEEPING_SECURITY_SIGNAL_RE = re.compile(
     r"\[security\]"
     r"|\b(?:RUSTSEC-\d{4}-\d{4,}|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|CVE-\d{4}-\d{4,7}|TROVE-\d{4}-\d{3,5})\b"
     r"|\bsecurity\s+(?:fix(?:es)?|patch(?:es)?|updat(?:e|es|ing)|bump|releas(?:e|es)|advisor(?:y|ies)|issue|vulnerabilit\w*)\b"
-    r"|\b(?:vulnerabilit\w*|exploit\w*|deanonymiz\w*|uaf|out[- ]of[- ]bounds|use[- ]after[- ]free|"
+    r"|\b(?:vulnerabilit\w*|exploit\w*|deanonymiz\w*|uaf|out[- ]of[- ]bounds|use[- ]after[- ]free|double[- ]free|"
+    r"null[- ]?(?:pointer[- ]|ptr[- ])?deref\w*|segfault\w*|sigsegv|memory\s+leak\w*|race\s+condition\w*|sandbox\s+escape\w*|"
     r"(?:(?:heap|stack|integer)[- ]+)?buffer[- ]+overflow\w*|(?:heap|stack|integer)[- ]+overflow\w*|remote\s+code(?:\s+execution)?)\b"
     r"|\bbypass(?:es|ed|ing)?\b"
     r"|\bprivilege\s+escalation\b"
@@ -366,7 +368,7 @@ _HOUSEKEEPING_RULES: tuple[_HousekeepingRule, ...] = (
         "Routine CI or build pipeline housekeeping item",
         extra_guard=lambda item, cleaned_title, _full: _fuzz_or_ci_scan_body_plumbing_only(item, cleaned_title),
     ),
-    _HousekeepingRule(_HOUSEKEEPING_TITLE_PAT_RE, "Routine checklist or housekeeping item", check_runtime_fix=False),
+    _HousekeepingRule(_HOUSEKEEPING_TITLE_PAT_RE, "Routine checklist or housekeeping item"),
     _HousekeepingRule(
         _SEMVER_POLICY_CHORE_RE,
         "Routine documentation or policy housekeeping item",
@@ -391,8 +393,6 @@ _HOUSEKEEPING_RULES: tuple[_HousekeepingRule, ...] = (
         _TEST_CHORE_RE,
         "Routine test suite housekeeping item",
         check_material=False,
-        check_runtime_fix=False,
-        check_fuzz_vuln=False,
     ),
     _HousekeepingRule(
         _DOC_SHOWCASE_RE,
@@ -458,7 +458,13 @@ def is_housekeeping_item(
             return "skipped.gate.housekeeping", "Routine internal code-hygiene or audit meta-issue"
         return None
     author = str(item.get("author") or "").strip().lower()
-    if _DEPENDENCY_CHORE_RE.search(cleaned_title) or author in _BOT_DEP_AUTHORS:
+    if (
+        not has_behavior_change
+        and not has_material_signal
+        and not has_runtime_fix
+        and not has_fuzz_vuln
+        and (_DEPENDENCY_CHORE_RE.search(cleaned_title) or author in _BOT_DEP_AUTHORS)
+    ):
         return "skipped.gate.housekeeping", "Routine non-security dependency update"
     case_title = _SUBJECT_STRIP_CASE_RE.sub("", str(item.get("title") or "")).strip()
     for rule in _HOUSEKEEPING_RULES:
@@ -590,7 +596,7 @@ _DUPLICATE_ISSUE_SPAN_RE = re.compile(
     re.I,
 )
 _DUP_TARGET_TOKEN = (
-    r"(?:https://[^\s<>()\[\]\"']+?(?=[.,;:!?)>\]]*(?:\s|,|$))"
+    r"(?:https://[^\s<>()\[\]\"',;]+"
     r"|(?<![\w/#!.-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+#\d+\b"
     r"|(?<![\w/#!.-])[A-Za-z0-9_.-]+#\d+\b"
     r"|(?<![\w/#!])#\d+\b)"
@@ -753,17 +759,32 @@ def _requeue_transition_evidence(item: dict) -> tuple[set[str], set[str], set[st
     return mrs, shas, releases
 
 
+def cooldown_baseline(item: dict) -> dict:
+    """Snapshot baseline transition state and evidence before a cooldown-suppressed overwrite."""
+    mrs, shas, releases = _requeue_transition_evidence(item)
+    return {
+        "upstream_state": item.get("upstream_state") if isinstance(item.get("upstream_state"), str) else "",
+        "mrs": sorted(mrs),
+        "shas": sorted(shas),
+        "releases": sorted(releases),
+    }
+
+
 def is_within_skipped_cooldown(decided_at: str | None, last_seen: str | None, observed: str) -> bool:
     """Return whether `observed` falls within the 7-day cooldown window anchored by `decided_at` (or `last_seen`)."""
-    anchor = decided_at if (isinstance(decided_at, str) and decided_at) else (
-        last_seen if (isinstance(last_seen, str) and last_seen) else None
-    )
-    if anchor is None:
-        return False
     try:
-        return observed < after(REQUEUE_SKIPPED_COOLDOWN_SECONDS, anchor)
+        observed_dt = parse_utc(observed)
     except ValueError:
         return False
+    for raw_anchor in (decided_at, last_seen):
+        if not isinstance(raw_anchor, str) or not raw_anchor:
+            continue
+        try:
+            cutoff_dt = parse_utc(after(REQUEUE_SKIPPED_COOLDOWN_SECONDS, raw_anchor))
+            return observed_dt < cutoff_dt
+        except ValueError:
+            continue
+    return False
 
 
 def has_material_requeue_escalation(
@@ -793,13 +814,23 @@ def has_material_requeue_escalation(
     new_auth = effective_authority(item, dirauth_users, tor_core_users)
     if new_auth in _ESCALATED_AUTHORITIES and _AUTHORITY_RANK.get(new_auth or "", 0) > _AUTHORITY_RANK.get(old_auth or "", 0):
         return True
-    old_state = old.get("upstream_state") if isinstance(old.get("upstream_state"), str) else ""
     new_state = item.get("upstream_state") if isinstance(item.get("upstream_state"), str) else ""
-    if new_state and old_state != new_state:
-        old_mrs, old_shas, old_releases = _requeue_transition_evidence(old)
+    if new_state:
         new_mrs, new_shas, new_releases = _requeue_transition_evidence(item)
-        if (new_mrs - old_mrs) or (new_shas - old_shas) or (new_releases - old_releases):
-            return True
+        old_state = old.get("upstream_state") if isinstance(old.get("upstream_state"), str) else ""
+        if old_state != new_state:
+            old_mrs, old_shas, old_releases = _requeue_transition_evidence(old)
+            if (new_mrs - old_mrs) or (new_shas - old_shas) or (new_releases - old_releases):
+                return True
+        baseline = old.get("_cooldown_baseline")
+        if isinstance(baseline, dict):
+            base_state = baseline.get("upstream_state") if isinstance(baseline.get("upstream_state"), str) else ""
+            if base_state != new_state:
+                base_mrs = set(baseline.get("mrs") or ())
+                base_shas = set(baseline.get("shas") or ())
+                base_releases = set(baseline.get("releases") or ())
+                if (new_mrs - base_mrs) or (new_shas - base_shas) or (new_releases - base_releases):
+                    return True
     return False
 
 
@@ -843,6 +874,11 @@ _STALE_RELEASE_FIXED_RE = re.compile(
 )
 _STALE_RELEASE_FIXED_NEG_RE = re.compile(
     r"\b(?:not|never|no|without|aren['’]?t|isn['’]?t|wasn['’]?t|weren['’]?t|didn['’]?t|doesn['’]?t|haven['’]?t|hasn['’]?t)\b",
+    re.I,
+)
+_STALE_RELEASE_INTRO_RE = re.compile(
+    r"\b(?:introduc\w*|affect(?:s|ed|ing)?|broken|regress\w*|present|found|seen|exist(?:s|ed)?|"
+    r"since|from|prior\s+to|before|reproduc\w*|occur(?:s|red|ring)?|report(?:s|ed)?|observ\w*|happen(?:s|ed|ing)?)\b",
     re.I,
 )
 _STALE_RELEASE_REOPEN_RE = re.compile(
@@ -891,6 +927,17 @@ _UPDATE_PRED_RE = re.compile(
     r"\b(?P<pred>vulnerable|affected|exploitable|compromised|patched|fixed|resolved|merged|released|supported|abusable)\b",
     re.I,
 )
+_UPDATE_COMPLETION_RE = re.compile(
+    r"\b(?P<pred>fixed|resolved|merged|released|patched|shipped|closed)\b",
+    re.I,
+)
+_UPDATE_NEGATED_COMPLETION_RE = re.compile(
+    r"\b(?:not|never|neither|nor|no|without|cannot|can['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|"
+    r"doesn['’]?t|don['’]?t|didn['’]?t|won['’]?t|wouldn['’]?t|shouldn['’]?t|hasn['’]?t|haven['’]?t|"
+    r"will|would|could|should|to\s+be|yet\s+to|pending|before|until)\b"
+    r"(?:\s+\w+){0,3}\s+(?P<pred>fixed|resolved|merged|released|patched|shipped|closed)\b",
+    re.I,
+)
 _LATEST_COMMENT_PREFIX_RE = re.compile(r"^the\s+latest\s+comment\s+says\s*:\s*", re.I)
 _UPDATE_SYNONYMS = {
     "assessing": "evaluating",
@@ -900,18 +947,26 @@ _UPDATE_SYNONYMS = {
     "more": "additional",
     "further": "additional",
     "swamped": "overwhelming",
+    "released": "release",
+    "fixed": "fix",
+    "fixes": "fix",
+    "merged": "merge",
+    "relays": "relay",
+    "services": "service",
 }
-_PURE_ACK_RE = re.compile(
-    r"^(?:"
+_ACK_ITEM = (
     r"(?:many\s+|hi[,.]?\s*)?(?:thanks?(?:\s+(?:a\s+lot|very\s+much|everyone|all))?|"
     r"thank\s+you(?:\s+(?:very\s+much|all))?|\+1|lgtm|ack|bumped?|ping|me\s+too|"
     r"same\s+here|agreed|works\s+for\s+me|verified|done|ok(?:ay)?|looks\s+good(?:\s+to\s+me)?|"
     r"no\s+(?:news|changes?|updates?|issues?)(?:\s+here)?|"
     r"(?:following|watching)(?:\s+(?:this|along|the)(?:\s+(?:issue|thread|ticket|bug|progress))?)?|"
-    r"subscrib(?:ed|ing(?:\s+(?:here\s+)?to\s+follow(?:\s+progress)?)?)|bump|"
+    r"subscrib(?:ed|ing(?:\s+(?:here\s+)?to\s+follow(?:\s+progress)?)?)|"
     r"test(?:ing)?(?:\s+post)?(?:\s*,?\s*please\s+ignore)?)"
-    r"\s*[,!.:;)]*\s*"
-    r")+(?:for\s+(?:the\s+)?(?:update|report|info|feedback|reply|filing(?:\s+this\s+report)?|testing)[!.,]*)?$",
+)
+_PURE_ACK_RE = re.compile(
+    rf"^{_ACK_ITEM}(?:[\s,!.:;)]+{_ACK_ITEM})*"
+    r"(?:[\s,!.:;)]+for\s+(?:the\s+)?(?:update|report|info|feedback|reply|filing(?:\s+this\s+report)?|testing))?"
+    r"[\s,!.:;)]*$",
     re.I,
 )
 _OLD_ISSUE_MATERIAL_RE = re.compile(
@@ -1032,6 +1087,10 @@ def stale_release_issue_skip(db, item: dict, *, coverage: dict | None = None) ->
         clause_before = re.split(r"[.!?;:\n,]", full_text[max(0, m.start() - 24) : m.start()])[-1]
         if _STALE_RELEASE_FIXED_NEG_RE.search(clause_before):
             continue
+        if m.group(2):
+            intro_before = re.split(r"[.!?;:\n,]", full_text[max(0, m.start() - 48) : m.start()])[-1]
+            if _STALE_RELEASE_INTRO_RE.search(intro_before):
+                continue
         if (raw := m.group(1) or m.group(2)) and (parsed := parse_point_version(raw, product)) is not None:
             fixed_vers.add(parsed)
     if not fixed_vers:
@@ -1098,6 +1157,10 @@ def repeats_covered_update(
     if not isinstance(item, dict) or not isinstance(prior_story, dict) or prior_story.get("retracted"):
         return None
     prior_state = str(prior_story.get("state") or "")
+    if is_official_release_announcement(item) and (
+        prior_state != "released" or prior_story.get("confidence") != "confirmed"
+    ):
+        return None
     kind = item.get("kind") or ""
     if kind == "tag":
         if prior_state not in {"tagged", "released"} or item.get("tag_enriched") is True:
@@ -1188,7 +1251,26 @@ def repeats_covered_update(
         return None
     if set(re.findall(r"\b\d+(?:\.\d+)?%?\b", probe_text.casefold())) - prior_nums:
         return None
-    if any(ref not in prior_refs for ref in (set().union(*gitlab_refs(item)) if prior_refs else ())):
+    if prior_state == "developing":
+        prior_neg_comp = {
+            (m.start("pred"), m.end("pred")) for m in _UPDATE_NEGATED_COMPLETION_RE.finditer(prior_text)
+        }
+        prior_pos_comp = {
+            m.group("pred").casefold()
+            for m in _UPDATE_COMPLETION_RE.finditer(prior_text)
+            if (m.start("pred"), m.end("pred")) not in prior_neg_comp
+        }
+        probe_neg_comp = {
+            (m.start("pred"), m.end("pred")) for m in _UPDATE_NEGATED_COMPLETION_RE.finditer(probe_text)
+        }
+        probe_pos_comp = {
+            m.group("pred").casefold()
+            for m in _UPDATE_COMPLETION_RE.finditer(probe_text)
+            if (m.start("pred"), m.end("pred")) not in probe_neg_comp
+        }
+        if probe_pos_comp - prior_pos_comp:
+            return None
+    if any(ref not in prior_refs for ref in set().union(*gitlab_refs(item))):
         return None
 
     non_ack_sents: list[str] = []
@@ -1395,7 +1477,10 @@ def evaluate_pre_draft_skip(
             return stale_hit
     elif not (existing.get("id") and editorial.is_locked(db, existing["id"])):
         prior_obj = saved_object(existing["payload"].encode("utf-8") if isinstance(existing["payload"], str) else existing["payload"])
-        if repeat_hit := repeats_covered_update(item, prior_obj):
+        if (
+            prior_obj is None
+            or candidate_mod.relation(prior_obj, item, db) not in {"upgrade", "citation"}
+        ) and (repeat_hit := repeats_covered_update(item, prior_obj)):
             return repeat_hit
     body = source_body_text(item)
     url = str(item.get("url") or "")

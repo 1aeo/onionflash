@@ -26,6 +26,7 @@ from .util import LIST_ARCHIVE_HOST, _url_host, digest, safe_canonical_url
 
 REFRESH_VERSION = "onionflash-refresh-7"
 MAX_REFRESHES_PER_RUN = 4
+_IMMUTABLE_LABEL_HOLDS = frozenset({"merge_state", "confirmed_source", "trove_category", "release_state"})
 
 _ADVISORY_ID_RE = re.compile(r"\b(?:TROVE|CVE)-\d{4}-\d+\b", re.IGNORECASE)
 _PROSE_ONLY_FIELDS = frozenset({"title", "summary", "why_it_matters"})
@@ -757,6 +758,13 @@ def refresh_story(
             repair_criteria = dict(failed)
             if not repair_criteria:
                 if inline_holds:
+                    if set(inline_holds) <= _IMMUTABLE_LABEL_HOLDS:
+                        return _record_status(
+                            "held",
+                            code="held.refresh.final_check",
+                            reason=f"final_check_{inline_holds[0]}",
+                            extra={"title": _title_for(refreshed_public), "hold_code": inline_holds[0]},
+                        )
                     repair_criteria = {
                         "status": f"fail: Final check rejected {', '.join(inline_holds)}; remove unstated completed-action verbs, shouting caps, or ungrounded claims."
                     }

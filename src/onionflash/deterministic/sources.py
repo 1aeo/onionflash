@@ -331,7 +331,7 @@ DEFAULT_TOR_CORE_USERS: tuple[str, ...] = (
 )
 TROVE_RE = re.compile(r"\bTROVE-\d{4}-\d{3,5}\b", re.I)
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)
-PROPOSAL_RE = re.compile(r"\b(?:proposal\s+#?|prop(?:#|\s+))([1-9]\d{2,3})\b(?!\.\d)", re.I)
+PROPOSAL_RE = re.compile(r"\b(?:proposal\s+#?|prop\s*#|\bprop\s+)([1-9]\d{2,3})\b(?!\.\d)", re.I)
 _HACKERONE_REPORT_RE = re.compile(
     r"https?://(?:www\.)?hackerone\.com/reports/\d+\b|\breported\s+via\s+\[?hackerone\b",
     re.IGNORECASE,
@@ -911,6 +911,21 @@ def _last_mentioned_product(text: str) -> str | None:
     return last_prod
 
 
+def _valid_tails_target_ver(sub: str, m: re.Match[str], vuln_versions: set[str]) -> str | None:
+    ver = m.group(1)
+    tail_tok = sub[m.start(1) :].split(None, 1)[0].rstrip(".,;:)]}")
+    if (
+        ver not in vuln_versions
+        and _VERSION.fullmatch(ver)
+        and not is_prerelease_version(ver)
+        and not is_prerelease_version(tail_tok)
+        and not _is_speculative_tails_match(sub, m)
+        and not _is_negated_tails_match(sub, m)
+    ):
+        return ver
+    return None
+
+
 def tails_advisory_target_version(item: dict) -> str | None:
     """Extract the fixed-in Tails release version from a `tails-security` advisory, or `None`."""
     if not isinstance(item, dict) or item.get("kind") not in {"feed", None}:
@@ -933,17 +948,17 @@ def tails_advisory_target_version(item: dict) -> str | None:
     body = source_body_text(item)
     combined = f"{title}\n{body}"
     clauses = [c.strip() for c in _TAILS_CLAUSE_SPLIT_RE.split(combined) if c.strip()]
-    for clause in clauses:
-        for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
-            for pat in _TAILS_FIXED_EXPLICIT_PATTERNS:
-                for m in pat.finditer(sub):
-                    if _VERSION.fullmatch(m.group(1)) and not _is_speculative_tails_match(sub, m) and not _is_negated_tails_match(sub, m):
-                        return m.group(1)
     vuln_versions = {
         v
         for m in _TAILS_VULN_VER_RE.finditer(f"{url_path}\n{combined}")
         if (v := m.group(1) or m.group(2))
     }
+    for clause in clauses:
+        for sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
+            for pat in _TAILS_FIXED_EXPLICIT_PATTERNS:
+                for m in pat.finditer(sub):
+                    if (ver := _valid_tails_target_ver(sub, m, vuln_versions)) is not None:
+                        return ver
     for clause in clauses:
         prev_sub = ""
         for raw_sub in _TAILS_SUBCLAUSE_SPLIT_RE.split(clause):
@@ -961,8 +976,7 @@ def tails_advisory_target_version(item: dict) -> str | None:
                 continue
             for pat in _TAILS_FIXED_GENERIC_PATTERNS:
                 for m in pat.finditer(sub):
-                    ver = m.group(1)
-                    if ver not in vuln_versions and _VERSION.fullmatch(ver) and not _is_speculative_tails_match(sub, m) and not _is_negated_tails_match(sub, m):
+                    if (ver := _valid_tails_target_ver(sub, m, vuln_versions)) is not None:
                         prefix = sub[max(0, m.start() - 40) : m.start()].lower()
                         if not _TAILS_OTHER_PRODUCT_RE.search(prefix):
                             return ver
@@ -971,8 +985,7 @@ def tails_advisory_target_version(item: dict) -> str | None:
             if not _TAILS_FIX_CUE_RE.search(sub) or _TAILS_DOC_ONLY_RE.search(sub):
                 continue
             for m in _TAILS_MENTION_VER_RE.finditer(sub):
-                ver = m.group(1)
-                if ver not in vuln_versions and _VERSION.fullmatch(ver) and not _is_speculative_tails_match(sub, m) and not _is_negated_tails_match(sub, m):
+                if (ver := _valid_tails_target_ver(sub, m, vuln_versions)) is not None:
                     return ver
     return None
 
@@ -981,38 +994,45 @@ def item_cluster(item: dict) -> str:
     """Index canonical identities, identical bodies and release-version hints."""
     title = item["title"].lower()
     product = item.get("product", "network")
-    if product == "network":
-        product = next((name for name, pat in _PRODUCT_NAMES.items() if re.search(rf"\b{pat}\b", title)), product)
-    if product in _PRODUCT_NAMES:
-        match = re.search(r"(?<![\w.])v?(\d+\.\d+(?:[\w.-]*\w)?)", title)
-        if (
-            match
-            and _VERSION.fullmatch(match.group(1))
-            and (
-                item.get("kind") == "tag"
-                or re.search(r"\breleas(?:e|es|ed|ing)\b", title)
-                or _RELEASE_AFTER.match(title[match.end() :])
+    match = re.search(r"(?<![\w.])v?(\d+\.\d+(?:[\w.-]*\w)?)", title)
+    cand_product = product
+    if product == "network" and match is not None:
+        for name, pat in _PRODUCT_NAMES.items():
+            if re.search(r"\b" + pat + r"[- ]" + _RELEASE_QUALIFIERS + r"$", title[: match.start()]):
+                cand_product = name
+                break
+    if (
+        cand_product in _PRODUCT_NAMES
+        and match is not None
+        and _VERSION.fullmatch(match.group(1))
+        and (
+            item.get("kind") == "tag"
+            or re.search(r"\breleas(?:e|es|ed|ing)\b", title)
+            or _RELEASE_AFTER.match(title[match.end() :])
+        )
+        and (
+            re.search(r"\b" + _PRODUCT_NAMES[cand_product] + r"[- ]" + _RELEASE_QUALIFIERS + "$", title[: match.start()])
+            or (
+                item.get("kind") == "feed"
+                and item.get("product") in _PRODUCT_NAMES
+                and re.fullmatch(_RELEASE_QUALIFIERS, title[: match.start()])
             )
-            and (
-                re.search(r"\b" + _PRODUCT_NAMES[product] + r"[- ]" + _RELEASE_QUALIFIERS + "$", title[: match.start()])
-                or (
-                    item.get("kind") == "feed"
-                    and item.get("product") in _PRODUCT_NAMES
-                    and re.fullmatch(_RELEASE_QUALIFIERS, title[: match.start()])
-                )
-            )
-            and (re.search(r"\breleased\b", title) or not re.search(r"\b(?:delayed|postponed)\b", title))
-            and not _RELEASE_EOL.search(title)
-        ):
-            return f"release:{product}:{match.group(1)}"
+        )
+        and (re.search(r"\breleased\b", title) or not re.search(r"\b(?:delayed|postponed)\b", title))
+        and not _RELEASE_EOL.search(title)
+    ):
+        return f"release:{cand_product}:{match.group(1)}"
     if (
         (
             product == "tails"
             or software_from_url(item.get("url")) == "tails"
             or item.get("source_id") == "tails-security"
-            or (product == "network" and item.get("kind") in {"feed", "tag"})
+            or (
+                product == "network"
+                and item.get("kind") in {"feed", "tag"}
+                and not any(re.search(rf"\b{pat}\b", title) for pat in _PRODUCT_NAMES.values())
+            )
         )
-        and item.get("kind") in {"tag", "feed", None}
         and (re.search(r"\breleased\b", title) or not re.search(r"\b(?:delayed|postponed)\b", title))
         and not _RELEASE_EOL.search(title)
     ):

@@ -10,7 +10,7 @@ import socket
 import threading
 
 from . import comments as _comments, util as _util
-from .comments import THREAD_DIGEST_PROMPT, THREAD_DIGEST_SCHEMA, analysis_context
+from .comments import analysis_context
 from .pipeline import prepare_thread_digest
 from .llm import (
     AnalysisError, CompletionClient, CompletionDeferred, _unquoted_source_text,
@@ -49,7 +49,7 @@ from .nondeterministic.prompts import (
 )
 from .transport import FetchError, HttpClient
 from .util import (
-    LIST_ARCHIVE_HOST, digest, effective_authority, gitlab_repo_name,
+    LIST_ARCHIVE_HOST, _url_host, digest, effective_authority, gitlab_repo_name,
     mandatory_news_rule, normalize_evidence as _plain, saved_object, software_from_url,
     tag_enrichment_kind,
 )
@@ -408,7 +408,7 @@ def _impact_clearing_reasons(
     allowed_numbers = _numbers(ctx)
     if _numbers(_strip_verified_short_commits(impact, ctx)) - allowed_numbers:
         reasons.add("numbers")
-    if item.get("authority") == "community" and LIST_ARCHIVE_HOST in str(item.get("url") or ""):
+    if item.get("authority") == "community" and _url_host(item.get("url")) == LIST_ARCHIVE_HOST:
         reasons.add("community_list")
     if has_shouting_caps(impact):
         reasons.add("shouting")
@@ -1130,6 +1130,12 @@ class Analyzer(CompletionClient):
             and has_platform_component_conflation(merged_prose, source)
         ):
             raise AnalysisError("Polish introduced platform component conflation")
+        if (
+            not has_deictic_relative_time(_unquoted_source_text(source))
+            and not any(has_deictic_relative_time(str(draft.get(k) or "")) for k in ("title", "summary", "why_it_matters"))
+            and any(has_deictic_relative_time(str(merged.get(k) or "")) for k in ("title", "summary", "why_it_matters"))
+        ):
+            raise AnalysisError("Polish introduced deictic relative-time wording")
         source_texts = (_unquoted_source_text(source),)
         merged["title"] = bind_advisory_id_in_title(
             capitalize_title_lead(strip_at_handles(merged["title"])),
