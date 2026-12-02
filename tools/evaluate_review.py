@@ -394,10 +394,11 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
                     break
                 stage, text = step
             action, value = step
-            first = record["reviews"][0]["result"]
-            last = next((entry["result"] for entry in reversed(record["reviews"]) if entry["stage"] == "verification"), None)
+            reviews = record.get("reviews") or ()
+            first = reviews[0]["result"] if reviews else {}
+            last = next((entry["result"] for entry in reversed(reviews) if entry["stage"] == "verification"), None)
             actual_route = (value if action == "route" and isinstance(value, str) else
-                            next((entry["result"].get("same_story") for entry in record["reviews"]
+                            next((entry["result"].get("same_story") for entry in reviews
                                   if entry["result"]["verdict"] in {"approve", "revise", "skip"}
                                   and entry["result"].get("same_story")), None))
             record.update(result=first, same_story=actual_route, kept_unsupported=kept_unsupported(case, text))
@@ -418,9 +419,9 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
             case_deltas["final_holds"] = int(checked)
             case_deltas["published_after_checks"] = int(action == "approve")
             record["verification_repairs"] = sum(entry["stage"] == "verification" and entry["result"]["verdict"] == "revise"
-                                                 for entry in record["reviews"][:-1])
+                                                 for entry in reviews[:-1])
             case_deltas["verification_repairs"] = record["verification_repairs"]
-            if record["result"]["verdict"] == "revise":
+            if (record.get("result") or {}).get("verdict") == "revise":
                 rk = "repairs_verified" if published else "repairs_skipped" if action in {"skip", "route"} else "repairs_held"
                 case_deltas[rk] = 1
             final_verdict = "approve" if published else action
@@ -510,8 +511,8 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
             report.write(encoded + "\n")
             report.flush()
             print(json.dumps({key: record.get(key) for key in ("case", "round", "expected", "matched", "ok", "error", "seconds")}
-                             | {"verdict": record.get("result", {}).get("verdict"),
-                                "verification": record.get("verification", {}).get("verdict")}), flush=True)
+                             | {"verdict": (record.get("result") or {}).get("verdict"),
+                                "verification": (record.get("verification") or {}).get("verdict")}), flush=True)
         return True
 
     with os.fdopen(descriptor, "w", encoding="utf-8") as report:

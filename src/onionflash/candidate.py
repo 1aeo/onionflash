@@ -12,13 +12,14 @@ from urllib.parse import urlsplit
 from . import editorial, render, source_packet
 from .analyze import MIN_EVIDENCE_CHARS
 from .comments import analysis_context, budget_unchanged_note_ids, note_key, prior_notes
+from .deterministic.sources import _RELEASE_QUALIFIERS
 from .llm import is_quoted_list_post, strip_unreleased_tag, unquoted_mail_text, unquoted_text
 from .schema import SEMANTIC_FIELDS, SOFTWARE, UPDATE_FIELDS
 from .util import (
-    DIRAUTH_NICKNAMES, DIRAUTH_NICKNAME_RE, _GITHUB_BASE_VERSION_RE, _GITLAB_URL_REF,
-    _PRODUCT_NAMES, _RELEASE_MENTION, _SHORT_GITLAB_PROJECTS, _url_host, after, cve_ids, digest,
-    duplicate_issue_refs, duplicate_target_refs, github_release_repo_and_tag, gitlab_refs,
-    gitlab_url_variants, infer_story_products, is_github_prerelease_item,
+    DIRAUTH_NICKNAMES, DIRAUTH_NICKNAME_RE, _GITHUB_BASE_VERSION_RE, _GITLAB_OWN, _GITLAB_URL_REF,
+    _PRODUCT_NAMES, _RELEASE_MENTION, _SHORT_GITLAB_PROJECTS, _url_host, after,
+    cve_ids, digest, duplicate_issue_refs, duplicate_target_refs, github_release_repo_and_tag,
+    gitlab_refs, gitlab_url_variants, infer_story_products, is_github_prerelease_item,
     is_literal_tag_stub_story, is_official_release_announcement, is_prerelease_version,
     is_protected_duplicate_issue, item_cluster, item_identity, item_pt_family,
     normalize_evidence, plain_text, proposal_ids, release_mentions, safe_canonical_url,
@@ -527,7 +528,7 @@ def _gitlab_issue_target_from_url(url: object) -> tuple[str, str, str] | None:
 
 
 _FULL_HTTPS_URL_RE = re.compile(
-    r"https://[^\s<>()\[\]\"']+?(?=[.,;:!?)>\]]*(?:\s|,(?=https://)|$))",
+    r"https://[^\s<>()\[\]\"',;]+",
     re.I,
 )
 
@@ -592,12 +593,15 @@ def _stories_for_duplicate_targets(
             if target in cited:
                 resolved_ids.append(sid)
                 continue
-            projects = {(t[0], t[1]) for u in src_urls if (t := _gitlab_issue_target_from_url(u))}
-            context_proj = next(iter(projects)) if len(projects) == 1 else None
-            context_url = next(
-                (u for u in src_urls if _gitlab_issue_target_from_url(u) is not None),
-                "",
-            ) if context_proj is not None else ""
+            projects = {}
+            for raw_url in src_urls:
+                if (t := _gitlab_issue_target_from_url(raw_url)) is not None:
+                    projects.setdefault((t[0], t[1]), raw_url)
+                elif own := _GITLAB_OWN.match(safe_canonical_url(raw_url)):
+                    proj_path = own.group(2).lower()
+                    if not any(seg in {".", ".."} for seg in proj_path.split("/")):
+                        projects.setdefault((own.group(1).lower(), proj_path), raw_url)
+            context_proj, context_url = next(iter(projects.items())) if len(projects) == 1 else (None, "")
             closing, mentioned = gitlab_refs({"url": context_url, "title": "", "content": story_text})
             ctx_cited = {
                 t
@@ -716,7 +720,7 @@ def associate(db, row: dict) -> tuple[dict | None, str | None]:
 
     # Release versions are coverage hints for new prose, not an automatic article
     # assignment. Explicit prior mappings and permanent aliases still take precedence.
-    if (isinstance(item, dict) and item.get("kind") == "feed" and cluster.startswith("release:")
+    if (isinstance(item, dict) and item.get("kind") in {"feed", "hackerone"} and cluster.startswith("release:")
             and editorial.retired(db, cluster_key=cluster) is None):
         legacy, _ = _lookup_story(db, cluster_key=cluster)
         if legacy is not None:
@@ -1186,7 +1190,7 @@ def _other_product_version_spans(item_text: str, prod: str, ver: str) -> list[tu
     if not item_text or not prod or not ver:
         return []
     ver_fold = ver.lower()
-    return [
+    spans = [
         (
             m.start(2) - 1 if m.start(2) > m.start(1) and item_text[m.start(2) - 1].lower() == "v" else m.start(2),
             m.end(2),
@@ -1195,6 +1199,10 @@ def _other_product_version_spans(item_text: str, prod: str, ver: str) -> list[tu
         if m.group(2).lower() == ver_fold
         and ("tor-browser" if m.group(1).lower() in {"tor-browser", "tor browser"} else m.group(1).lower()) != prod
     ]
+    if prod != "tails":
+        for m in re.finditer(rf"\btails[- ]+{_RELEASE_QUALIFIERS}(v?{re.escape(ver)})\b", item_text, re.I):
+            spans.append((m.start(1), m.end(1)))
+    return spans
 
 
 def version_claimed_by_other_product(item_text: str, prod: str, ver: str) -> bool:
@@ -1566,7 +1574,9 @@ def prepare(
         raise StaleCandidate("Source item changed before candidate preparation")
     item = json.loads(row["payload"])
     existing, how = associate(db, row)
-    cluster = existing["cluster_key"] if existing else (story_cluster(item) if item.get("kind") == "feed" else row["cluster_key"])
+    cluster = existing["cluster_key"] if existing else (
+        story_cluster(item) if item.get("kind") in {"feed", "hackerone"} else row["cluster_key"]
+    )
     if (existing is None and item.get("kind") == "tag" and cluster.startswith("release:")
             and db.execute("SELECT 1 FROM stories WHERE cluster_key=?", (cluster,)).fetchone() is not None):
         # A legacy response article can occupy this release key without covering

@@ -8,6 +8,7 @@ REST activity on an issue of any status requests a check.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import re
@@ -19,9 +20,9 @@ from .transport import DeadlineReached, FetchError, HttpClient
 from .util import (
     GITLAB_PROJECT_PATH, SKIPPED_COOLDOWN_CODES, after, backoff_until, canonical_url, digest,
     dirauth_user_set, effective_authority, gitlab_url_variants, has_invalid_text_chars,
-    has_material_requeue_escalation, is_housekeeping_item, is_valid_gitlab_user,
-    is_within_skipped_cooldown, normalize_evidence, now_iso, plain_text, safe_canonical_url,
-    saved_object, timestamp, valid_note_list,
+    has_material_requeue_escalation, immediate_transaction, is_housekeeping_item,
+    is_valid_gitlab_user, is_within_skipped_cooldown, item_cluster, normalize_evidence, now_iso,
+    plain_text, safe_canonical_url, saved_object, timestamp, valid_note_list,
 )
 
 
@@ -536,7 +537,12 @@ def _compose(
         result["authority"] = effective_authority(result, dirauth_users, tor_core_users)
     elif (
         result.get("authority") in {"dirauth-operator", "tor-core"}
-        and (item.get("public_comments") or item.get("dirauth_notes"))
+        and (
+            item.get("public_comments")
+            or item.get("dirauth_notes")
+            or result.get("public_comments")
+            or result.get("dirauth_notes")
+        )
     ):
         recomputed = effective_authority({**result, "authority": "development"}, dirauth_users, tor_core_users)
         if recomputed in {"development", "tor-core", "dirauth-operator"}:
@@ -573,11 +579,18 @@ def _story_refs(story: dict) -> tuple[list[str], list[str]]:
     return ids, urls
 
 
-def _story_citation_index(db) -> tuple[set[str], set[str]]:
-    """Build `(cited_ids, cited_urls)` across all saved stories once per candidate pass."""
+def _story_citation_index(db) -> tuple[set[str], set[str], set[str]]:
+    """Build `(cited_ids, cited_urls, live_clusters)` across all live saved stories once per pass."""
     cited_ids: set[str] = set()
     cited_urls: set[str] = set()
-    for (blob,) in db.execute("SELECT CAST(payload AS BLOB) FROM stories WHERE typeof(payload)='text'"):
+    live_clusters: set[str] = set()
+    for cluster_key, blob in db.execute(
+        """SELECT s.cluster_key, CAST(s.payload AS BLOB)
+           FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id
+           WHERE COALESCE(e.retracted, 0) != 1 AND typeof(s.payload)='text'"""
+    ):
+        if isinstance(cluster_key, str) and cluster_key:
+            live_clusters.add(cluster_key)
         story = saved_object(blob)
         if not isinstance(story, dict):
             continue
@@ -586,7 +599,7 @@ def _story_citation_index(db) -> tuple[set[str], set[str]]:
         for url in urls:
             cited_urls.add(url)
             cited_urls.update(gitlab_url_variants(url))
-    return cited_ids, cited_urls
+    return cited_ids, cited_urls, live_clusters
 
 
 def _item_matches_story_citations(cited_ids: set[str], cited_urls: set[str], item_id: str, item_url: str | None) -> bool:
@@ -602,11 +615,15 @@ def _item_matches_story_citations(cited_ids: set[str], cited_urls: set[str], ite
 
 
 def _is_cited_by_any_story(db, item_id: str, item_url: str | None = None) -> bool:
-    """Return whether any row in `stories` cites `item_id` or `item_url`."""
+    """Return whether any live row in `stories` cites `item_id` or `item_url`."""
     bases = gitlab_url_variants(item_url) if item_url else set()
     if not bases and isinstance(item_url, str) and item_url:
         bases = {(safe_canonical_url(item_url) or item_url).split("#", 1)[0]}
-    for (blob,) in db.execute("SELECT CAST(payload AS BLOB) FROM stories WHERE typeof(payload)='text'"):
+    for (blob,) in db.execute(
+        """SELECT CAST(s.payload AS BLOB)
+           FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id
+           WHERE COALESCE(e.retracted, 0) != 1 AND typeof(s.payload)='text'"""
+    ):
         story = saved_object(blob)
         if not isinstance(story, dict):
             continue
@@ -629,6 +646,13 @@ def _is_suppressed_dead_item(
     tor_core_users=None,
 ) -> bool:
     """Return True when a standalone skipped/ignored/rejected item should not schedule a fresh comment check."""
+    if isinstance(old, dict):
+        new_state = item.get("upstream_state") if isinstance(item.get("upstream_state"), str) else ""
+        old_state = old.get("upstream_state") if isinstance(old.get("upstream_state"), str) else ""
+        base = old.get("_cooldown_baseline")
+        base_state = base.get("upstream_state") if isinstance(base, dict) and isinstance(base.get("upstream_state"), str) else None
+        if new_state and ((old_state and old_state != new_state) or (base_state is not None and base_state != new_state)):
+            return False
     if isinstance(old, dict) and has_material_requeue_escalation(
         old,
         item,
@@ -636,7 +660,7 @@ def _is_suppressed_dead_item(
         tor_core_users=tor_core_users,
     ):
         return False
-    if is_housekeeping_item(item) is not None:
+    if is_housekeeping_item(item, dirauth_users=dirauth_users, tor_core_users=tor_core_users) is not None:
         return True
     latest = db.execute(
         "SELECT code, decided_at FROM decision_log WHERE item_id=? ORDER BY id DESC LIMIT 1",
@@ -652,6 +676,18 @@ def _is_suppressed_dead_item(
     return False
 
 
+def _has_live_story_cluster(db, cluster_key: str | None) -> bool:
+    if not isinstance(cluster_key, str) or not cluster_key:
+        return False
+    return bool(
+        db.execute(
+            """SELECT 1 FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id
+               WHERE s.cluster_key=? AND COALESCE(e.retracted, 0) != 1 LIMIT 1""",
+            (cluster_key,),
+        ).fetchone()
+    )
+
+
 def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=None, tor_core_users=None):
     """Keep the verified snapshot on a REST refresh; Store.ingest rejects stale revisions.
 
@@ -660,7 +696,7 @@ def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=N
     if item.get("kind") != "gitlab_issue" or not source.get("gitlab_project"):
         return item
     row = store.db.execute(
-        "SELECT id,status,story_id,last_seen,CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload FROM items WHERE url=?",
+        "SELECT id,status,story_id,cluster_key,last_seen,CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload FROM items WHERE url=?",
         (item["url"],),
     ).fetchone()
     if row is None:
@@ -675,10 +711,12 @@ def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=N
     )
     current = valid_notes and old.get("comments_source_key") == key
     if observed and (not current or item["updated_at"] > old["comments_checked_at"]):
+        cluster = item_cluster(item) if isinstance(item.get("title"), str) and isinstance(item.get("content"), str) else row["cluster_key"]
         suppress_request = (
             row["story_id"] is None
             and row["status"] in {"skipped", "ignored", "rejected"}
             and not _is_cited_by_any_story(store.db, row["id"], item.get("url"))
+            and not _has_live_story_cluster(store.db, cluster)
             and _is_suppressed_dead_item(
                 store.db,
                 row["id"],
@@ -719,10 +757,15 @@ def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=N
 
 
 def _request(db, item_id, key, observed):
-    # next_fetch_at=checked_at marks a request; an unserved request keeps its place, a failing issue its backoff.
-    db.execute("INSERT OR REPLACE INTO comment_cache SELECT ?,?,?,?,0,NULL WHERE NOT EXISTS(SELECT 1 FROM comment_cache"
-               " WHERE item_id=? AND source_key=? AND (failures>0 OR next_fetch_at<=checked_at))",
-               (item_id, key, observed, observed, item_id, key))
+    # next_fetch_at=checked_at marks a request; keep active failure history intact and pull forward deferred waits.
+    db.execute(
+        "INSERT OR REPLACE INTO comment_cache SELECT ?,?,?,?,0,NULL WHERE NOT EXISTS("
+        "SELECT 1 FROM comment_cache c WHERE c.item_id=? AND c.source_key=? AND ("
+        "c.failures>0 OR (c.next_fetch_at<=c.checked_at AND c.next_fetch_at<=? "
+        "AND NOT EXISTS(SELECT 1 FROM comment_request_deferrals d WHERE d.item_id=c.item_id AND d.deferred_until>?))))",
+        (item_id, key, observed, observed, item_id, key, observed, observed),
+    )
+    db.execute("DELETE FROM comment_request_deferrals WHERE item_id=?", (item_id,))
 
 
 def request_check(db, config, row, observed):
@@ -732,7 +775,7 @@ def request_check(db, config, row, observed):
         _request(db, row["id"], _source_key(source), observed)
 
 
-def _candidates(store, source, observed, key):
+def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_users=None):
     """Requested checks, then half recent candidates, half rotating unlocked published history."""
     limit = MAX_ISSUES_PER_SOURCE
     state = store.db.execute("SELECT * FROM comment_sources WHERE source_id=? AND source_key=?", (source["id"], key)).fetchone()
@@ -757,27 +800,29 @@ def _candidates(store, source, observed, key):
         "  )"
         ")"
     )
-    dead_standalone = (
-        "i.story_id IS NULL AND i.status IN ('skipped','ignored','rejected') "
-        f"AND EXISTS(SELECT 1 FROM decision_log d WHERE d.item_id=i.id) AND NOT {cited_by_story}"
-    )
     rejected_standalone = (
         "i.story_id IS NULL AND i.status='rejected' "
-        f"AND EXISTS(SELECT 1 FROM decision_log d WHERE d.item_id=i.id) AND NOT {cited_by_story}"
+        f"AND EXISTS(SELECT 1 FROM decision_log d WHERE d.item_id=i.id) AND NOT {cited_by_story} "
+        "AND NOT EXISTS(SELECT 1 FROM stories ls LEFT JOIN editorial_controls le ON le.story_id=ls.id "
+        "WHERE ls.cluster_key=i.cluster_key AND COALESCE(le.retracted,0)=0)"
     )
     requested = []
+    suppressed_req_ids: list[str] = []
     batch_size = max(limit * 4, 100)
     offset = 0
-    story_citations: tuple[set[str], set[str]] | None = None
+    story_citations: tuple[set[str], set[str], set[str]] | None = None
     while len(requested) < limit:
         raw_requested = store.db.execute(
-            f"SELECT {columns},i.status AS _status,i.story_id AS _story_id,i.url AS _url,i.last_seen AS _last_seen "
-            f"FROM comment_cache c CROSS JOIN items i ON i.id=c.item_id WHERE c.next_fetch_at<=? AND i.source_id=?"
-            f" AND (c.next_fetch_at<=c.checked_at OR (c.failures>0 AND i.story_id IS NULL AND NOT ({dead_standalone})))"
+            f"SELECT {columns},i.status AS _status,i.story_id AS _story_id,i.url AS _url,"
+            f"i.cluster_key AS _cluster_key,i.last_seen AS _last_seen "
+            f"FROM comment_cache c CROSS JOIN items i ON i.id=c.item_id "
+            f"LEFT JOIN comment_request_deferrals d ON d.item_id=c.item_id "
+            f"WHERE c.next_fetch_at<=? AND (d.deferred_until IS NULL OR d.deferred_until<=?) AND i.source_id=?"
+            f" AND (c.next_fetch_at<=c.checked_at OR (c.failures>0 AND i.story_id IS NULL))"
             f" AND NOT ({rejected_standalone})"
             + unlocked +
             " ORDER BY i.status<>'pending',c.next_fetch_at,i.id LIMIT ? OFFSET ?",
-            (observed, source["id"], batch_size, offset),
+            (observed, observed, source["id"], batch_size, offset),
         ).fetchall()
         if not raw_requested:
             break
@@ -786,8 +831,10 @@ def _candidates(store, source, observed, key):
             if req_row["_story_id"] is None and req_row["_status"] in {"skipped", "ignored", "rejected"}:
                 if story_citations is None:
                     story_citations = _story_citation_index(store.db)
+                cited_ids, cited_urls, live_clusters = story_citations
                 if (
-                    not _item_matches_story_citations(*story_citations, req_row["id"], req_row["_url"])
+                    not _item_matches_story_citations(cited_ids, cited_urls, req_row["id"], req_row["_url"])
+                    and req_row["_cluster_key"] not in live_clusters
                     and (parsed_req := saved_object(req_row["payload"])) is not None
                     and _is_suppressed_dead_item(
                         store.db,
@@ -797,8 +844,11 @@ def _candidates(store, source, observed, key):
                         parsed_req,
                         parsed_req,
                         observed,
+                        dirauth_users=dirauth_users,
+                        tor_core_users=tor_core_users,
                     )
                 ):
+                    suppressed_req_ids.append(req_row["id"])
                     continue
             requested.append(entry)
             if len(requested) >= limit:
@@ -806,6 +856,13 @@ def _candidates(store, source, observed, key):
         if len(raw_requested) < batch_size:
             break
         offset += len(raw_requested)
+    if suppressed_req_ids:
+        defer_to = after(INTERVAL_SECONDS, observed)
+        with (nullcontext() if store.db.in_transaction else immediate_transaction(store.db)):
+            store.db.executemany(
+                "INSERT OR REPLACE INTO comment_request_deferrals(item_id, deferred_until) VALUES(?, ?)",
+                [(iid, defer_to) for iid in suppressed_req_ids],
+            )
     recent = store.db.execute(select + " AND i.status='pending' AND i.last_seen>=? ORDER BY i.priority_score DESC,i.last_seen DESC,i.id LIMIT ?",
                              (*args, after(-CANDIDATE_DAYS * 86400, observed), limit)).fetchall()
     developing_expr = (
@@ -857,6 +914,7 @@ def _finish_check(
     elif history is not None:  # a requested check takes no rotation turn
         db.execute("UPDATE comment_sources SET recent_first=0 WHERE source_id=?", (source_id,))
     db.execute("INSERT OR REPLACE INTO comment_cache VALUES(?,?,?,?,?,?)", (row["id"], key, checked_at, next_fetch_at, failures, error))
+    db.execute("DELETE FROM comment_request_deferrals WHERE item_id=?", (row["id"],))
 
 
 def enrich_comments(config, store, observed, *, deadline=None):
@@ -880,7 +938,9 @@ def enrich_comments(config, store, observed, *, deadline=None):
         for source in sources:
             try:
                 key = _source_key(source)
-                rows = _candidates(store, source, observed, key)
+                rows = _candidates(
+                    store, source, observed, key, dirauth_users=dirauth_users, tor_core_users=tor_core_users,
+                )
             except (CommentError, ValueError):
                 report["failed"] += 1
                 continue
@@ -916,11 +976,11 @@ def enrich_comments(config, store, observed, *, deadline=None):
                     # Keep the prior verified snapshot and its original verification time on failure.
                     report["checked"] += 1
                     report["failed"] += 1
-                    cached = store.db.execute("SELECT failures,checked_at FROM comment_cache WHERE item_id=? AND source_key=?",
-                                              (row["id"], key)).fetchone() or (0, observed)
-                    item_due = backoff_until(cached[0] + 1, BACKOFF_BASE_SECONDS, BACKOFF_CAP_SECONDS, observed)
                     is_endpoint = isinstance(exc, (FetchError, EndpointError))
-                    with store.db:
+                    with immediate_transaction(store.db):
+                        cached = store.db.execute("SELECT failures,checked_at FROM comment_cache WHERE item_id=? AND source_key=?",
+                                                  (row["id"], key)).fetchone() or (0, observed)
+                        item_due = backoff_until(cached[0] + 1, BACKOFF_BASE_SECONDS, BACKOFF_CAP_SECONDS, observed)
                         _finish_check(
                             store.db, source["id"], row, key, cached[1], item_due,
                             failures=cached[0] + 1, error="Public comments unavailable",
@@ -939,14 +999,25 @@ def enrich_comments(config, store, observed, *, deadline=None):
                 report["changed"] += changed
                 with store.db:
                     if not changed:
+                        to_save = enriched
+                        stored_old = saved_object(row["payload"])
+                        if (
+                            isinstance(stored_old, dict)
+                            and isinstance(stored_old.get("_cooldown_baseline"), dict)
+                            and "_cooldown_baseline" not in enriched
+                        ):
+                            to_save = {**enriched, "_cooldown_baseline": stored_old["_cooldown_baseline"]}
                         store.db.execute("UPDATE items SET payload=? WHERE id=? AND CAST(payload AS BLOB)=? AND content_hash=?",
-                                         (json.dumps(enriched, ensure_ascii=False), row["id"], row["payload"], row["content_hash"]))
+                                         (json.dumps(to_save, ensure_ascii=False), row["id"], row["payload"], row["content_hash"]))
                     _finish_check(store.db, source["id"], row, key, observed, after(INTERVAL_SECONDS, observed))
                     store.db.execute("UPDATE comment_sources SET failures=0,next_fetch_at=NULL,error=NULL WHERE source_id=?", (source["id"],))
     finally:
         client.close()
         with store.db:
             store.db.execute("DELETE FROM comment_cache WHERE checked_at<?", (after(-CACHE_DAYS * 86400, observed),))
+            store.db.execute(
+                "DELETE FROM comment_request_deferrals WHERE item_id NOT IN (SELECT item_id FROM comment_cache)"
+            )
     return report
 
 

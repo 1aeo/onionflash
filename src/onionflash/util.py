@@ -9,6 +9,7 @@ import json
 import math
 import re
 from collections.abc import Iterable
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -16,6 +17,16 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 from .schema import PRODUCTS, SOFTWARE
 
 UTC = timezone.utc
+
+
+@contextmanager
+def immediate_transaction(db, busy_message: str = "Database transaction already active"):
+    """Run a block inside a `BEGIN IMMEDIATE` write transaction."""
+    if db.in_transaction:
+        raise ValueError(busy_message)
+    db.execute("BEGIN IMMEDIATE")
+    with db:
+        yield
 
 
 def now_iso() -> str:
@@ -267,9 +278,9 @@ def has_unnegated_match(
 
 
 _AT_HANDLE_TOKEN_RE = re.compile(
-    r"((?P<bt>`+)[^\n]*?(?<!`)(?P=bt)(?!`))"
+    r"((?<!`)(?P<bt>`+)(?!`)[^\n]*?(?<!`)(?P=bt)(?!`))"
     r"|(https?://(?:[^\s<>\"'()]+|\([^\s<>\"'()]*\))+)"
-    r"|(?<![A-Za-z0-9._%+-])@((?=[A-Za-z0-9_.-]*[A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-]*@)"
+    r"|(?<![A-Za-z0-9._%+/-])@((?=[A-Za-z0-9_.-]*[A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-]*@)"
 )
 
 
@@ -596,8 +607,8 @@ def item_pt_family(item: dict) -> str | None:
     meta_text = " ".join(
         str(v)
         for v in (
-            *(item.get("labels") or ()),
-            *(item.get("tags") or ()),
+            *(item["labels"] if isinstance(item.get("labels"), list) else ()),
+            *(item["tags"] if isinstance(item.get("tags"), list) else ()),
             item.get("title") or "",
         )
         if isinstance(v, str) and v
@@ -816,7 +827,7 @@ _DETERMINISTIC_SOURCE_EXPORTS = frozenset({
 })
 _DETERMINISTIC_TRIAGE_EXPORTS = frozenset({
     "DUP_SECURITY_GUARD_RE", "REQUEUE_SKIPPED_COOLDOWN_SECONDS", "SKIPPED_COOLDOWN_CODES",
-    "TAG_ENRICHMENT_KINDS", "_SHORT_GITLAB_PROJECTS", "duplicate_issue_refs",
+    "TAG_ENRICHMENT_KINDS", "_SHORT_GITLAB_PROJECTS", "cooldown_baseline", "duplicate_issue_refs",
     "duplicate_target_refs", "has_material_requeue_escalation", "is_housekeeping_item",
     "is_protected_duplicate_issue", "is_pt_high_impact", "is_within_skipped_cooldown",
     "tag_enrichment_kind",

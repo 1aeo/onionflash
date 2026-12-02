@@ -201,8 +201,14 @@ def ingest(db, source: dict, items: list[dict], observed: str, limit: int = 2000
     return added, rejected
 
 
+def _has_table(db, name: str) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
 def load_reports(db) -> list[dict]:
     """Load and validate all persisted DocTor consensus-health reports in chronological order."""
+    if not _has_table(db, "network_reports"):
+        return []
     reports = []
     for row in db.execute("SELECT url,stamp,CAST(report AS BLOB) AS report FROM network_reports ORDER BY stamp,url").fetchall():
         if (body := saved_object(row["report"])) is None:
@@ -694,15 +700,19 @@ def _append_unique_sources(kept: list[dict], candidates) -> list[dict]:
     return kept
 
 
-def _write_story_tx(db, story_id: str, cluster_key: str, payload: dict) -> bool:
-    """Write a validated story inside BEGIN IMMEDIATE; return False if locked mid-run."""
+def _prepare_stored_story(db, story_id: str, payload: dict) -> tuple[dict, str]:
     public = render.prepare_story(payload, editorial=editorial.public_metadata(db, story_id))
     stored = {**payload, **{k: v for k, v in public.items() if k not in {"sources", "editorial", "updates", "alert_notes"}}}
     if public.get("updates"):
         stored["updates"] = public["updates"]
     else:
         stored.pop("updates", None)
-    text = strict_json(stored)
+    return public, strict_json(stored)
+
+
+def _write_story_tx(db, story_id: str, cluster_key: str, payload: dict) -> bool:
+    """Write a validated story inside BEGIN IMMEDIATE; return False if locked mid-run."""
+    public, text = _prepare_stored_story(db, story_id, payload)
     with store_mod.immediate_transaction(db):
         if editorial.is_locked(db, story_id) or _safe_retired(db, story_id=story_id, cluster_key=cluster_key) is not None:
             return False
@@ -770,74 +780,119 @@ def _apply_incident(
     db, inc: dict, inc_list: list[dict], *, source_id: str, observed: str, publish_enabled: bool,
     story_id: str, cluster_key: str, raw_story: dict | None, existing_entry: dict | None = None, locked: bool = False,
 ) -> tuple[bool, int, int, int]:
-    is_new_story = raw_story is None
-    is_new_pin = existing_entry is None
-    is_standalone = is_new_story or raw_story.get("origin") == "network-health"
-    entry = dict(existing_entry) if existing_entry is not None else {
-        "key": inc["key"], "rule": inc["rule"], "subject": inc["subject"],
-        "first": inc["first"]["stamp"], "first_url": inc["first"]["url"],
-        "opened": inc["opened"]["stamp"], "opened_url": inc["opened"]["url"],
-        "open_vars": dict(inc["open_vars"]), "story_id": story_id, "update_ids": [], "slots": [],
-    }
-    due = _build_updates(story_id, inc, entry, include_open=not is_standalone)
-    state_changed = False
-    if not is_new_pin:
+    if not publish_enabled:
+        if existing_entry is None:
+            return False, 0, 0, 0
         assert raw_story is not None
+        is_standalone = raw_story.get("origin") == "network-health"
+        entry = dict(existing_entry)
+        due = _build_updates(story_id, inc, entry, include_open=not is_standalone)
         desired_state = _standalone_desired_state(raw_story, inc_list) if is_standalone else raw_story.get("state", "developing")
         state_changed = is_standalone and raw_story.get("state") != desired_state
         if not due and not state_changed:
             return False, 0, 0, 0
         marker = due[-1]["id"] if due else f"state:{desired_state}:{inc['last']['url']}"
-        if not publish_enabled:
-            _log_incident(db, f"{story_id}:{marker}", "held.network.dry_run", observed, source_id, inc, story_id=story_id)
-            return False, 0, 0, 1
-        if locked or editorial.is_locked(db, story_id):
-            _log_incident(db, f"{story_id}:{marker}", "held.network.story_locked", observed, source_id, inc, story_id=story_id, record_held=True)
-            return False, 0, 0, 1
+        _log_incident(db, f"{story_id}:{marker}", "held.network.dry_run", observed, source_id, inc, story_id=story_id)
+        return False, 0, 0, 1
 
-    entry["update_ids"] = [*(entry.get("update_ids") or ()), *(u["id"] for u in due)]
-    entry["slots"] = [*(entry.get("slots") or ()), *(u["slot"] for u in due if u.get("slot"))]
-    due_updates = [{"at": u["at"], "text": u["text"], "sources": u["sources"]} for u in due]
-    if is_new_story:
-        payload = {
-            "id": story_id, "origin": "network-health",
-            "title": _story_title(inc["rule"], inc["subject"]),
-            "summary": _story_summary(inc["rule"], inc["open_vars"]),
-            "why_it_matters": WHY_IT_MATTERS[inc["rule"]],
-            "category": "directory-authority", "priority": "normal", "confidence": "observed-anomaly",
-            "products": ["network"], "tags": ["directory-authority", "network"],
-            "published_at": inc["opened"]["stamp"], "added_at": observed, "updated_at": inc["opened"]["stamp"],
+    with store_mod.immediate_transaction(db):
+        fresh_row = _story_row(db, story_id)
+        if raw_story is None:
+            if fresh_row is not None:
+                fresh_raw = saved_object(fresh_row["payload"])
+                if fresh_raw is None:
+                    return False, 0, 0, 0
+                is_new_story = False
+                cluster_key = fresh_row["cluster_key"]
+                existing_entry = next((e for e in _network_entries(fresh_raw) if e.get("key") == inc["key"]), existing_entry)
+            else:
+                fresh_raw = None
+                is_new_story = True
+        else:
+            if fresh_row is None:
+                return False, 0, 0, 0
+            fresh_raw = saved_object(fresh_row["payload"])
+            if fresh_raw is None:
+                return False, 0, 0, 0
+            is_new_story = False
+            cluster_key = fresh_row["cluster_key"]
+            if existing_entry is not None:
+                pinned_key = existing_entry["key"]
+                fresh_entry = next((e for e in _network_entries(fresh_raw) if e.get("key") == pinned_key), None)
+                if fresh_entry is None:
+                    return False, 0, 0, 0
+                existing_entry = fresh_entry
+
+        if _safe_retired(db, story_id=story_id, cluster_key=cluster_key) is not None:
+            return False, 0, 0, 0
+        is_new_pin = existing_entry is None
+        is_standalone = is_new_story or fresh_raw.get("origin") == "network-health"
+        entry = dict(existing_entry) if existing_entry is not None else {
+            "key": inc["key"], "rule": inc["rule"], "subject": inc["subject"],
+            "first": inc["first"]["stamp"], "first_url": inc["first"]["url"],
+            "opened": inc["opened"]["stamp"], "opened_url": inc["opened"]["url"],
+            "open_vars": dict(inc["open_vars"]), "story_id": story_id, "update_ids": [], "slots": [],
         }
-    else:
-        payload = dict(raw_story)
+        due = _build_updates(story_id, inc, entry, include_open=not is_standalone)
+        state_changed = False
+        if not is_new_pin:
+            assert fresh_raw is not None
+            desired_state = _standalone_desired_state(fresh_raw, inc_list) if is_standalone else fresh_raw.get("state", "developing")
+            state_changed = is_standalone and fresh_raw.get("state") != desired_state
+            if not due and not state_changed:
+                return False, 0, 0, 0
+            marker = due[-1]["id"] if due else f"state:{desired_state}:{inc['last']['url']}"
+            if locked or editorial.is_locked(db, story_id):
+                _log_incident(db, f"{story_id}:{marker}", "held.network.story_locked", observed, source_id, inc, story_id=story_id, record_held=True, in_tx=True)
+                return False, 0, 0, 1
+        elif locked or editorial.is_locked(db, story_id):
+            return False, 0, 0, 0
+
+        entry["update_ids"] = [*(entry.get("update_ids") or ()), *(u["id"] for u in due)]
+        entry["slots"] = [*(entry.get("slots") or ()), *(u["slot"] for u in due if u.get("slot"))]
+        due_updates = [{"at": u["at"], "text": u["text"], "sources": u["sources"]} for u in due]
+        if is_new_story:
+            payload = {
+                "id": story_id, "origin": "network-health",
+                "title": _story_title(inc["rule"], inc["subject"]),
+                "summary": _story_summary(inc["rule"], inc["open_vars"]),
+                "why_it_matters": WHY_IT_MATTERS[inc["rule"]],
+                "category": "directory-authority", "priority": "normal", "confidence": "observed-anomaly",
+                "products": ["network"], "tags": ["directory-authority", "network"],
+                "published_at": inc["opened"]["stamp"], "added_at": observed, "updated_at": inc["opened"]["stamp"],
+            }
+        else:
+            assert fresh_raw is not None
+            payload = dict(fresh_raw)
+            if is_new_pin:
+                _preserve_editorial_item(payload)
+        if due_updates:
+            payload["updates"] = [*(payload.get("updates") or ()), *due_updates]
+        payload["alert_notes"] = _merge_alert_notes(payload.get("alert_notes"), (NOTES[inc["rule"]],))
+        opening_ref = inc["opened"] if is_new_pin else {"url": entry["opened_url"], "stamp": entry["opened"]}
+        kept = [s for s in (payload.get("sources") or ()) if isinstance(s, dict) and s.get("network_key") != entry["key"]]
+        payload["sources"] = _append_unique_sources(kept, (_cite(r, network_key=entry["key"]) for r in _cite_pair(opening_ref, inc["last"])))
+        payload["network"] = (
+            [*(payload.get("network") or ()), entry]
+            if is_new_pin
+            else [entry if (isinstance(item, dict) and item.get("key") == entry["key"]) else item for item in (payload.get("network") or ())]
+        )
+        if is_standalone:
+            payload["state"] = _standalone_desired_state(payload, inc_list)
+        stamps = [payload["updated_at"], *(u["at"] for u in due)]
+        if not is_new_story and (is_new_pin or state_changed):
+            stamps.append(inc["last"]["stamp"])
+        payload["updated_at"] = max(stamps)
+        public, text = _prepare_stored_story(db, story_id, payload)
+        if not store_mod.upsert_story(db, story_id, cluster_key, text, public["published_at"], public["updated_at"]):
+            return False, 0, 0, 0
+        if is_new_story:
+            _log_incident(db, inc["key"], "published.network.new", observed, source_id, story_id=story_id, title=payload["title"], url=inc["opened"]["url"], in_tx=True)
+            return True, 1, len(due), 0
         if is_new_pin:
-            _preserve_editorial_item(payload)
-    if due_updates:
-        payload["updates"] = [*(payload.get("updates") or ()), *due_updates]
-    payload["alert_notes"] = _merge_alert_notes(payload.get("alert_notes"), (NOTES[inc["rule"]],))
-    opening_ref = inc["opened"] if is_new_pin else {"url": entry["opened_url"], "stamp": entry["opened"]}
-    kept = [s for s in (payload.get("sources") or ()) if isinstance(s, dict) and s.get("network_key") != entry["key"]]
-    payload["sources"] = _append_unique_sources(kept, (_cite(r, network_key=entry["key"]) for r in _cite_pair(opening_ref, inc["last"])))
-    payload["network"] = (
-        [*(payload.get("network") or ()), entry]
-        if is_new_pin
-        else [entry if (isinstance(item, dict) and item.get("key") == entry["key"]) else item for item in (payload.get("network") or ())]
-    )
-    if is_standalone:
-        payload["state"] = _standalone_desired_state(payload, inc_list)
-    stamps = [payload["updated_at"], *(u["at"] for u in due)]
-    if not is_new_story and (is_new_pin or state_changed):
-        stamps.append(inc["last"]["stamp"])
-    payload["updated_at"] = max(stamps)
-    if not _write_story_tx(db, story_id, cluster_key, payload):
-        return False, 0, 0, 0
-    if is_new_story:
-        _log_incident(db, inc["key"], "published.network.new", observed, source_id, story_id=story_id, title=payload["title"], url=inc["opened"]["url"])
-        return True, 1, len(due), 0
-    if is_new_pin:
-        marker = entry["update_ids"][-1] if entry["update_ids"] else inc["key"]
-    _log_incident(db, f"{story_id}:{marker}", "published.network.update", observed, source_id, inc, story_id=story_id)
-    return True, 0, len(due), 0
+            marker = entry["update_ids"][-1] if entry["update_ids"] else inc["key"]
+        _log_incident(db, f"{story_id}:{marker}", "published.network.update", observed, source_id, inc, story_id=story_id, in_tx=True)
+        return True, 0, len(due), 0
 
 
 def _entry_kinds(net_entry: dict, update_text: object = "") -> set[str]:
@@ -1055,6 +1110,11 @@ def status(db, sources: list[dict]) -> dict:
     network_since, site_since = store_mod.get_meta(db, "network_publish_since"), store_mod.get_meta(db, "publish_since")
     publish_since = network_since if store_mod.get_meta(db, "network_ever_enabled") == "1" else network_since or (site_since if mode == "publish" else None)
     target_table = source_target_table(active_sources[0]) if active_sources else "network_reports"
+    if not _has_table(db, "network_reports"):
+        return {
+            "mode": mode, "publish_since": publish_since, "target_table": target_table,
+            "reports": 0, "last_report_at": None, "incidents": [],
+        }
     count, last_report_at = db.execute("SELECT COUNT(*), MAX(stamp) FROM network_reports").fetchone()
     if not active_sources and not count:
         return {

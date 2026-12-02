@@ -40,7 +40,7 @@ from .store import ITEM_SAFE_COLUMNS, decode_item_row, item_hash, item_hash_fiel
 from .util import (
     _DIRAUTH_LABELS, _GITLAB_OWN, _PRODUCT_NAMES, after, cve_ids, digest,
     dirauth_user_set, effective_authority, folded_labels, gitlab_refs, has_invalid_text_chars,
-    is_dirauth_item, is_hackerone_item, is_housekeeping_item, is_trove_item, is_within_skipped_cooldown as _is_within_skipped_cooldown, parse_point_version as _parse_point_version, item_cluster, LIST_ARCHIVE_HOST,
+    is_dirauth_item, is_hackerone_item, is_housekeeping_item, is_trove_item, is_within_skipped_cooldown as _is_within_skipped_cooldown, parse_point_version as _parse_point_version,
     mandatory_news_rule, normalize_evidence, now_iso, parse_utc, release_mentions,
     safe_canonical_url, saved_object, strict_json, thread_subject, tor_core_user_set, trove_ids,
 )
@@ -212,8 +212,15 @@ def reset_review_work(store, item_id):
     raw_row = store.db.execute(f"SELECT {ITEM_SAFE_COLUMNS} FROM items WHERE id=?", (item_id,)).fetchone()
     item, item_payload = decode_item_row(raw_row)
     valid_hashes = _valid_item_hashes(item_payload) if item_payload is not None else set()
+    missing_proof = (
+        isinstance(saved_record, dict)
+        and saved_record.get("input_hash") is None
+        and saved_record.get("input_row") is None
+        and not (isinstance(saved_env, dict) and saved_env.get("row") is not None)
+    )
     stale_source = (
-        (
+        missing_proof
+        or (
             isinstance(saved_record, dict)
             and (
                 ((ih := saved_record.get("input_hash")) is not None and (not _is_sha256(ih) or ih not in valid_hashes))
@@ -796,7 +803,7 @@ def next_step(reviews, candidate, prepared, *, specialists: int = 1):
             return ("hold", (stage, "model_hold")) if later else ("verify", candidate)
     elif verdict == "skip":
         if (
-            result["criteria"]["news_value"]["outcome"] == "insufficient"
+            (mandatory or result["criteria"]["news_value"]["outcome"] == "insufficient")
             and result["criteria"]["new_information"]["outcome"] != "fail"
         ):
             return "hold", (stage, "model_hold")
@@ -812,6 +819,8 @@ def next_step(reviews, candidate, prepared, *, specialists: int = 1):
         if result.get("same_story") and stage == "review" and not later:
             return "verify", candidate
     if verdict == "approve":
+        if result.get("model_verdict") in {"skip", "revise"}:
+            return "hold", (stage, "model_hold")
         if stage == "verification" and (held := review.final_holds(candidate, prepared)):
             return "hold", ("final_check", held[0])
         if not review.release_labels_match_state(candidate):
@@ -1267,8 +1276,8 @@ def validate_review_state(record, stage, candidate, prepared, *, allow_cached=Tr
                     or "pending_specialist_wave" in record):
                 raise ValueError()
         if "recovered_specialist_wave" in record and (
-            stage not in {"routed", "held"}
-            or (stage == "held" and record.get("hold_code") != "model_hold")
+            stage not in {"verify", "routed", "held"}
+            or (stage == "held" and record.get("hold_code") not in {"model_hold", "repeat_hold"})
             or "pending_specialist_wave" in record
         ):
             raise ValueError()
@@ -1331,7 +1340,10 @@ def _validate_candidate_path(record, stage, candidate, prepared, *, allow_cached
         if "approval" in record:
             proof = record["approval"]
             proof_stage = stage
-            if stage == "held" and record.get("hold_code") in review.final_holds(candidate, prepared):
+            if stage == "held" and (
+                record.get("hold_code") in review.final_holds(candidate, prepared)
+                or (record.get("hold_code") == "repeat_hold" and bool(review.final_holds(candidate, prepared)))
+            ):
                 proof_stage = "approved"
             if (not allow_cached or proposal_needs_check(record) or proof_stage not in {"approved", "skipped"}
                     or record.get("outcome") != stage or not isinstance(proof, dict)
@@ -1351,7 +1363,7 @@ def _validate_candidate_path(record, stage, candidate, prepared, *, allow_cached
                       and _can_auto_merge_review(candidate, prepared, trusted[-1]["result"]))
     recovered_route = False
     recovered_hold = False
-    if stage in {"routed", "held"} and "recovered_specialist_wave" in record:
+    if stage in {"verify", "routed", "held"} and "recovered_specialist_wave" in record:
         if (
             "pending_specialist_wave" not in record
             and record.get("specialists") == len(review.SPECIALISTS)
@@ -1360,9 +1372,11 @@ def _validate_candidate_path(record, stage, candidate, prepared, *, allow_cached
                     for p in record.get("untrusted_proposals", ()))
         ):
             recomputed_target = _validated_recovered_specialist_target(record, current, prepared, context)
-            if stage == "routed" and isinstance(record.get("routed_to"), str):
+            if stage == "verify":
+                recovered_hold = True
+            elif stage == "routed" and isinstance(record.get("routed_to"), str):
                 recovered_route = recomputed_target is not None and record["routed_to"] == recomputed_target
-            elif stage == "held" and record.get("hold_code") == "model_hold":
+            elif stage == "held" and record.get("hold_code") in {"model_hold", "repeat_hold"}:
                 recovered_hold = recomputed_target is None
     if stage == "routed" and last_action == "route" and record.get("routed_to") != last_value:
         raise ValueError()
@@ -2220,9 +2234,15 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
     outcomes = list(spec_outcomes)
     results = [r for r, _ in outcomes]
     excs = [e for _, e in outcomes]
-    non_inconsistent = [(idx, exc) for idx, exc in enumerate(excs)
-                        if exc is not None and not isinstance(exc, review.InconsistentReview)]
     spec_req_overrides: dict[int, int] = {}
+
+    def _is_non_inconsistent(idx: int, exc: Exception | None) -> bool:
+        return exc is not None and (
+            not isinstance(exc, review.InconsistentReview)
+            or (s_used_list[idx] <= 0 and idx not in spec_req_overrides)
+        )
+
+    non_inconsistent = [(idx, exc) for idx, exc in enumerate(excs) if _is_non_inconsistent(idx, exc)]
     if non_inconsistent and all(getattr(exc, "code", None) == "review.truncated" for _, exc in non_inconsistent):
         for idx, orig_exc in list(non_inconsistent):
             if requests.state["reserved"] >= requests.max_requests:
@@ -2236,8 +2256,7 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
             results[idx] = retry_res
             excs[idx] = retry_exc
             spec_req_overrides[idx] = requests.state["reserved"]
-        non_inconsistent = [(idx, exc) for idx, exc in enumerate(excs)
-                            if exc is not None and not isinstance(exc, review.InconsistentReview)]
+        non_inconsistent = [(idx, exc) for idx, exc in enumerate(excs) if _is_non_inconsistent(idx, exc)]
     if non_inconsistent:
         if on_non_inconsistent is not None:
             on_non_inconsistent()
@@ -2246,7 +2265,7 @@ def _resolve_specialist_wave(spec_outcomes, s_used_list: list[int], candidate, p
         raise non_inconsistent[0][1]
 
     inconsistent = [(idx, exc) for idx, exc in enumerate(excs)
-                    if isinstance(exc, review.InconsistentReview) and s_used_list[idx] > 0]
+                    if isinstance(exc, review.InconsistentReview) and (s_used_list[idx] > 0 or idx in spec_req_overrides)]
     if not inconsistent:
         running = base_offset
         by_spec = {}
@@ -2856,7 +2875,16 @@ def process_item(config, store, row, writer, reviewer, observed=None, *, allow_n
                         reviewer=reviewer,
                     )
                 elif effective_specialists > 1 and stage == "verify":
-                    if record.get("pending_hold") == "specialist_budget":
+                    if "recovered_specialist_wave" in record:
+                        target_id = _validated_recovered_specialist_target(
+                            record, candidate, prepared, _context(prepared, policy),
+                        )
+                        action, value = (
+                            ("route", target_id)
+                            if target_id is not None
+                            else ("hold", ("verification", "model_hold"))
+                        )
+                    elif record.get("pending_hold") == "specialist_budget":
                         action, value = "hold", ("verification", "specialist_budget")
                     elif _pending_reask(record, stage, candidate, prepared):
                         reask_factory = reviewer_factory if (parallel_verify and reviewer_factory is not None) else None
@@ -2899,7 +2927,7 @@ def process_item(config, store, row, writer, reviewer, observed=None, *, allow_n
                 report["review_calls"] = requests.actual
             if action == "route":
                 record["candidate"] = candidate
-                status_out = _route(store, row, draft, writer_key, record, observed, value, record["reviews"][-1]["stage"])
+                status_out = _route(store, row, draft, writer_key, record, observed, value)
                 return {**report, "status": status_out}
             if action == "hold":
                 if value == ("verification", "specialist_budget") and (waiting := pending_proposal(record)) is not None:

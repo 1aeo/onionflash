@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from contextlib import closing, contextmanager
+from contextlib import closing, nullcontext
 import copy
 from itertools import islice
 import json
@@ -20,8 +20,8 @@ from .pipeline import resolve_story_target_state as _reconcile_target_state
 from .schema import SHA256_RE, STORY_ID_RE
 from .util import (
     REQUEUE_SKIPPED_COOLDOWN_SECONDS, SKIPPED_COOLDOWN_CODES, after, backoff_until, canonical_json,
-    digest, has_material_requeue_escalation, is_dirauth_item, is_hackerone_item,
-    is_housekeeping_item, is_pt_high_impact, is_tor_core_item, is_trove_item,
+    cooldown_baseline, digest, has_material_requeue_escalation, immediate_transaction, is_dirauth_item,
+    is_hackerone_item, is_housekeeping_item, is_pt_high_impact, is_tor_core_item, is_trove_item,
     is_within_skipped_cooldown, item_cluster, item_identity, now_iso, safe_canonical_url,
     saved_object, strict_json, tag_enrichment_kind, timestamp, valid_note_list,
 )
@@ -102,16 +102,6 @@ def bump_meta(db, key: str) -> int:
     value = int(get_meta(db, key) or 0) + 1
     set_meta(db, **{key: str(value)})
     return value
-
-
-@contextmanager
-def immediate_transaction(db, busy_message: str = "Database transaction already active"):
-    """Run a block inside a `BEGIN IMMEDIATE` write transaction."""
-    if db.in_transaction:
-        raise ValueError(busy_message)
-    db.execute("BEGIN IMMEDIATE")
-    with db:
-        yield
 
 
 ITEM_SAFE_COLUMNS = (
@@ -293,8 +283,8 @@ def source_due(state: dict, observed: str) -> bool:
 
 
 def story_refresh_hash(payload: dict) -> str:
-    """Return a stable digest of a story's accumulated updates and source citations."""
-    return digest({"updates": payload.get("updates") or [], "sources": payload.get("sources") or []})
+    """Return a stable digest of a story's state, accumulated updates, and source citations."""
+    return digest({"state": payload.get("state"), "updates": payload.get("updates") or [], "sources": payload.get("sources") or []})
 
 
 def reconcile_story_states(db, observed: str) -> dict:
@@ -310,6 +300,10 @@ def reconcile_story_states(db, observed: str) -> dict:
              AND NOT EXISTS (
                  SELECT 1 FROM story_aliases a
                  WHERE a.story_id=s.id OR a.cluster_key=s.cluster_key
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM items i
+                 WHERE i.cluster_key=s.cluster_key AND i.status='pending'
              )
            ORDER BY s.updated_at DESC, s.id"""
     ).fetchall()
@@ -362,12 +356,32 @@ def reconcile_story_states(db, observed: str) -> dict:
             current_payload = saved_object(story_row["payload_blob"])
             if current_payload is None or current_payload.get("state") != old_state:
                 continue
+            if db.execute(
+                "SELECT 1 FROM items WHERE cluster_key=? AND status='pending' LIMIT 1",
+                (story_row["cluster_key"],),
+            ).fetchone() is not None:
+                continue
+            fresh_linked = db.execute(
+                """SELECT status,
+                          CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload_blob
+                   FROM items WHERE story_id=?""",
+                (story_id,),
+            ).fetchall()
+            if _reconcile_target_state(current_payload, fresh_linked) != new_state:
+                continue
             updated_payload = copy.deepcopy(current_payload)
             updated_payload["state"] = new_state
             db.execute(
                 "UPDATE stories SET payload=? WHERE id=?",
                 (json.dumps(updated_payload, ensure_ascii=False, allow_nan=False), story_id),
             )
+            if (
+                old_state in {"developing", "merged", "fixed"}
+                and new_state in {"fixed", "resolved", "merged"}
+                and is_refresh_eligible(updated_payload)
+                and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='story_refreshes'").fetchone() is not None
+            ):
+                db.execute("DELETE FROM story_refreshes WHERE story_id=?", (story_id,))
             if has_render_queue:
                 editorial._enqueue_render(db, story_id)
             decisions.record_subject(
@@ -591,16 +605,38 @@ class Store:
         *,
         dirauth_users: Iterable[str] | None = None,
         tor_core_users: Iterable[str] | None = None,
+        read_only: bool = False,
     ):
         """Open persistent state and apply idempotent schema maintenance before use."""
         self.dirauth_users = tuple(dirauth_users) if dirauth_users is not None else None
         self.tor_core_users = tuple(tor_core_users) if tor_core_users is not None else None
+        raw_path = str(path)
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if path.is_symlink():
-            raise ValueError("Database must not be a symlink")
-        self.db = sqlite3.connect(path, timeout=10)
-        os.chmod(path, 0o600)
+        self._comment_requests: dict[str, str] = {}
+        if raw_path != ":memory:":
+            if path.is_symlink():
+                raise ValueError("Database must not be a symlink")
+        if read_only:
+            if raw_path == ":memory:":
+                raise ValueError("Cannot open an in-memory database read-only")
+            if not path.exists():
+                raise FileNotFoundError(f"Database does not exist: {path}")
+            resolved = path.resolve(strict=True)
+            self.db = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True, timeout=10)
+            try:
+                self.db.row_factory = sqlite3.Row
+                self.db.execute("PRAGMA query_only = ON")
+            except Exception:
+                self.db.close()
+                raise
+            return
+        if raw_path != ":memory:":
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if path.is_symlink():
+                raise ValueError("Database must not be a symlink")
+        self.db = sqlite3.connect(raw_path if raw_path == ":memory:" else path, timeout=10)
+        if raw_path != ":memory:":
+            os.chmod(path, 0o600)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
@@ -641,6 +677,10 @@ class Store:
                 next_fetch_at TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0, error TEXT
             );
             CREATE INDEX IF NOT EXISTS comment_cache_checked ON comment_cache(checked_at);
+            CREATE TABLE IF NOT EXISTS comment_request_deferrals (
+                item_id TEXT PRIMARY KEY,
+                deferred_until TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS comment_sources (
                 source_id TEXT PRIMARY KEY, source_key TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0,
                 next_fetch_at TEXT, error TEXT, rotation_cursor TEXT NOT NULL DEFAULT '',
@@ -694,8 +734,13 @@ class Store:
         self.db.execute("CREATE INDEX IF NOT EXISTS analyses_source_snapshot ON analyses(source_item_id,created_at DESC,cache_key DESC)")
         if get_meta(self.db, "publication_build_pending") is None and not self.db.execute("SELECT 1 FROM public_artifacts LIMIT 1").fetchone():
             set_meta(self.db, publication_build_pending="1")
-        self._comment_requests: dict[str, str] = {}
         self.db.commit()
+        if raw_path != ":memory:":
+            for suffix in ("-wal", "-shm"):
+                try:
+                    os.chmod(f"{path}{suffix}", 0o600)
+                except FileNotFoundError:
+                    pass
 
     def _migrate(self) -> None:
         """Apply idempotent column migrations for existing databases."""
@@ -714,7 +759,7 @@ class Store:
         row = self.db.execute("SELECT * FROM source_state WHERE id=?", (source["id"],)).fetchone()
         if row and row["url"] == state_key:
             return dict(row)
-        with self.db:
+        with (nullcontext() if self.db.in_transaction else self.db):
             self.db.execute("INSERT OR REPLACE INTO source_state(id,url) VALUES(?,?)", (source["id"], state_key))
         return dict(self.db.execute("SELECT * FROM source_state WHERE id=?", (source["id"],)).fetchone())
 
@@ -749,18 +794,18 @@ class Store:
         catching_up: bool = False,
     ) -> None:
         """Record a failed or catching-up poll with bounded retry backoff."""
-        state = self.source(source)
-        failures = state["failures"] + 1
-        next_fetch = (
-            after(source["interval_seconds"], observed)
-            if catching_up
-            else backoff_until(failures, collection["failure_backoff_base_seconds"], collection["failure_backoff_cap_seconds"], observed)
-        )
-        fields = {"failures": 0 if catching_up else failures, "error": error[:160], "next_fetch_at": next_fetch}
-        if watermark:
-            fields["watermark"] = watermark
-        assignments = ",".join(f"{name}=?" for name in fields)
-        with self.db:
+        with (nullcontext() if self.db.in_transaction else immediate_transaction(self.db)):
+            state = self.source(source)
+            failures = state["failures"] + 1
+            next_fetch = (
+                after(source["interval_seconds"], observed)
+                if catching_up
+                else backoff_until(failures, collection["failure_backoff_base_seconds"], collection["failure_backoff_cap_seconds"], observed)
+            )
+            fields = {"failures": 0 if catching_up else failures, "error": error[:160], "next_fetch_at": next_fetch}
+            if watermark:
+                fields["watermark"] = watermark
+            assignments = ",".join(f"{name}=?" for name in fields)
             self.db.execute(f"UPDATE source_state SET {assignments} WHERE id=?", (*fields.values(), source["id"]))
 
     def unenriched_tag_items(self, source_id: str, since: str) -> list[dict]:
@@ -805,7 +850,7 @@ class Store:
         if not ids:
             return 0
         updated = 0
-        with self.db:
+        with (nullcontext() if self.db.in_transaction else immediate_transaction(self.db)):
             for item_id in ids:
                 row = self.db.execute(
                     "SELECT CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload_blob FROM items WHERE id=?",
@@ -834,7 +879,7 @@ class Store:
         """Record a retryable failed enrichment attempt so later unenriched tags rotate ahead on future polls."""
         def _bump(payload: dict) -> dict:
             raw_attempts = payload.get("tag_enrich_attempts")
-            attempts = raw_attempts if isinstance(raw_attempts, int) and raw_attempts >= 0 else 0
+            attempts = raw_attempts if type(raw_attempts) is int and raw_attempts >= 0 else 0
             return {**payload, "tag_enrich_attempts": attempts + 1, "tag_enrich_last_attempt_at": attempted_at}
 
         return self._update_pending_tag_flags(item_ids, _bump)
@@ -850,119 +895,141 @@ class Store:
         """Store a new or updated source item and return whether it was queued."""
         item_id = digest(item_identity(item))[:24]
         item["id"] = item_id
+        item = dict(item)
         tag_enrich_failed = bool(item.pop("_tag_enrichment_failed", False))
+        advisory_enrich_failed = bool(item.pop("_advisory_enrichment_failed", False))
+        item.pop("_cooldown_baseline", None)
         content_hash = item_hash(item)
         cluster = item_cluster(item)
         check_requested = (item.get("kind") == "gitlab_issue" and "comments_source_key" not in item
                            and self._comment_requests.pop(item_id, None) == observed)
-        row = self.db.execute(
-            """SELECT content_hash,status,story_id,cluster_key,last_seen,
-               CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload FROM items WHERE id=?""",
-            (item_id,),
-        ).fetchone()
-        old = None
-        valid_old = False
-        if row is not None:
-            old = saved_object(row["payload"])
-            if (
-                tag_enrich_failed
-                and isinstance(old, dict)
-                and (_is_compacted_saved_item(self.db, item_id, row, old) or _valid_saved_item(old))
-                and item.get("updated_at") == old.get("updated_at")
-                and (old.get("tag_enriched") is True or old.get("prerelease") is True or old.get("github_bare_tag") is True)
-            ):
-                return False
-            requested = "SELECT 1 FROM comment_cache WHERE item_id=? AND (failures>0 OR next_fetch_at<=checked_at)"
-            is_compacted = _is_compacted_saved_item(self.db, item_id, row, old)
-            valid_old = not is_compacted and _valid_saved_item(old)
-            if is_compacted:
-                body = item.get("source_content", item.get("content"))
-                rehydrated = {**old, "content": body} if isinstance(body, str) else None
-                same_body = rehydrated is not None and item_hash(rehydrated) == row["content_hash"]
+        with (nullcontext() if self.db.in_transaction else immediate_transaction(self.db)):
+            row = self.db.execute(
+                """SELECT content_hash,status,story_id,cluster_key,last_seen,
+                   CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload FROM items WHERE id=?""",
+                (item_id,),
+            ).fetchone()
+            old = None
+            valid_old = False
+            if row is not None:
+                old = saved_object(row["payload"])
+                compacted_or_valid = isinstance(old, dict) and (
+                    _is_compacted_saved_item(self.db, item_id, row, old) or _valid_saved_item(old)
+                )
                 if (
-                    row["content_hash"] == content_hash
-                    or item["updated_at"] < old["updated_at"]
-                    or (same_body and _unchanged_non_pending(rehydrated, item, content_hash, check_requested=check_requested))
+                    tag_enrich_failed
+                    and compacted_or_valid
+                    and item.get("updated_at") == old.get("updated_at")
+                    and (old.get("tag_enriched") is True or old.get("prerelease") is True or old.get("github_bare_tag") is True)
                 ):
-                    closed_at = _updated_closed_at(old, item) if row["content_hash"] == content_hash else None
+                    return False
+                if (
+                    advisory_enrich_failed
+                    and compacted_or_valid
+                    and item.get("updated_at") == old.get("updated_at")
+                    and old.get("advisory_enriched") is True
+                ):
+                    return False
+                requested = "SELECT 1 FROM comment_cache WHERE item_id=? AND (failures>0 OR next_fetch_at<=checked_at)"
+                is_compacted = _is_compacted_saved_item(self.db, item_id, row, old)
+                valid_old = not is_compacted and _valid_saved_item(old)
+                if is_compacted:
+                    body = item.get("source_content", item.get("content"))
+                    rehydrated = {**old, "content": body} if isinstance(body, str) else None
+                    same_body = rehydrated is not None and item_hash(rehydrated) == row["content_hash"]
                     if (
-                        item.get("kind") == "gitlab_issue"
-                        and (same_body or (row["content_hash"] == content_hash and item["updated_at"] >= old["updated_at"]))
-                        and self.db.execute(requested, (item_id,)).fetchone()
+                        row["content_hash"] == content_hash
+                        or item["updated_at"] < old["updated_at"]
+                        or (same_body and _unchanged_non_pending(rehydrated, item, content_hash, check_requested=check_requested))
                     ):
-                        restored = rehydrated if same_body else item
-                        if closed_at is not None and restored is rehydrated:
-                            restored = {**restored, "closed_at": closed_at, "updated_at": item["updated_at"]}
-                        with self.db:
+                        closed_at = _updated_closed_at(old, item) if row["content_hash"] == content_hash else None
+                        if (
+                            item.get("kind") == "gitlab_issue"
+                            and (same_body or (row["content_hash"] == content_hash and item["updated_at"] >= old["updated_at"]))
+                            and self.db.execute(requested, (item_id,)).fetchone()
+                        ):
+                            restored = rehydrated if same_body else item
+                            if closed_at is not None and restored is rehydrated:
+                                restored = {**restored, "closed_at": closed_at, "updated_at": item["updated_at"]}
                             self.db.execute(
                                 "UPDATE items SET payload=? WHERE id=?",
                                 (json.dumps(restored, ensure_ascii=False), item_id),
                             )
-                    elif closed_at is not None:
-                        with self.db:
+                        elif closed_at is not None:
                             self.db.execute(
                                 "UPDATE items SET payload=? WHERE id=?",
                                 (json.dumps({**old, "closed_at": closed_at, "updated_at": item["updated_at"]}, ensure_ascii=False), item_id),
                             )
-                    return False
-            elif not valid_old:
-                logging.getLogger(__name__).warning("Replacing damaged saved item %s", item_id)
-                if row["content_hash"] == content_hash or (row["status"] != "pending" and check_requested
-                                                           and self.db.execute(requested, (item_id,)).fetchone()):
-                    with self.db:
+                        return False
+                elif not valid_old:
+                    logging.getLogger(__name__).warning("Replacing damaged saved item %s", item_id)
+                    if row["content_hash"] == content_hash or (row["status"] != "pending" and check_requested
+                                                               and self.db.execute(requested, (item_id,)).fetchone()):
                         self.db.execute("UPDATE items SET payload=? WHERE id=?", (json.dumps(item, ensure_ascii=False), item_id))
-                    return False
-            elif (
-                row["content_hash"] == content_hash
-                or item["updated_at"] < old["updated_at"]
-                or (row["status"] != "pending" and _unchanged_non_pending(old, item, content_hash, check_requested=check_requested))
-            ):
-                if row["content_hash"] == content_hash and (closed_at := _updated_closed_at(old, item)) is not None:
-                    with self.db:
+                        return False
+                elif (
+                    row["content_hash"] == content_hash
+                    or item["updated_at"] < old["updated_at"]
+                    or (row["status"] != "pending" and _unchanged_non_pending(old, item, content_hash, check_requested=check_requested))
+                ):
+                    if row["content_hash"] == content_hash and (closed_at := _updated_closed_at(old, item)) is not None:
                         self.db.execute(
                             "UPDATE items SET payload=? WHERE id=?",
                             (json.dumps({**old, "closed_at": closed_at, "updated_at": item["updated_at"]}, ensure_ascii=False), item_id),
                         )
-                return False
-            alias = editorial.retired(self.db, story_id=row["story_id"], cluster_key=row["cluster_key"])
-            if alias is not None and alias[1] is None:
-                cluster = self.db.execute("SELECT cluster_key FROM story_aliases WHERE story_id=?", (alias[0],)).fetchone()[0]
-        effective_users = self.dirauth_users if dirauth_users is None else dirauth_users
-        effective_tor_core = self.tor_core_users if tor_core_users is None else tor_core_users
-        score = item_priority(item, effective_users, effective_tor_core)
-        if (
-            row is not None
-            and valid_old
-            and row["story_id"] is None
-            and row["status"] in {"skipped", "ignored"}
-        ):
-            escalated = has_material_requeue_escalation(
-                old,
-                item,
-                check_requested=check_requested,
-                dirauth_users=effective_users,
-                tor_core_users=effective_tor_core,
-            )
-            suppress_requeue = False
-            if not escalated:
-                if is_housekeeping_item(item) is not None:
-                    suppress_requeue = True
-                else:
-                    latest_decision = self.db.execute(
-                        "SELECT code, decided_at FROM decision_log WHERE item_id=? ORDER BY id DESC LIMIT 1",
-                        (item_id,),
-                    ).fetchone()
-                    latest_code = latest_decision["code"] if latest_decision is not None else None
-                    if (
-                        isinstance(latest_code, str)
-                        and latest_code in SKIPPED_COOLDOWN_CODES
-                        and self.db.execute("SELECT 1 FROM stories WHERE cluster_key=?", (cluster,)).fetchone() is None
-                        and is_within_skipped_cooldown(latest_decision["decided_at"], row["last_seen"], observed)
-                    ):
-                        suppress_requeue = True
-            if suppress_requeue:
-                try:
-                    with self.db:
+                    return False
+                alias = editorial.retired(self.db, story_id=row["story_id"], cluster_key=row["cluster_key"])
+                if alias is not None and alias[1] is None:
+                    cluster = self.db.execute("SELECT cluster_key FROM story_aliases WHERE story_id=?", (alias[0],)).fetchone()[0]
+            effective_users = self.dirauth_users if dirauth_users is None else dirauth_users
+            effective_tor_core = self.tor_core_users if tor_core_users is None else tor_core_users
+            score = item_priority(item, effective_users, effective_tor_core)
+            if (
+                row is not None
+                and valid_old
+                and row["story_id"] is None
+                and row["status"] in {"skipped", "ignored"}
+            ):
+                escalated = has_material_requeue_escalation(
+                    old,
+                    item,
+                    check_requested=check_requested,
+                    dirauth_users=effective_users,
+                    tor_core_users=effective_tor_core,
+                )
+                suppress_requeue = False
+                if not escalated:
+                    has_live_story = (
+                        self.db.execute(
+                            "SELECT 1 FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id"
+                            " WHERE s.cluster_key=? AND COALESCE(e.retracted, 0) != 1",
+                            (cluster,),
+                        ).fetchone()
+                        is not None
+                    )
+                    if not has_live_story:
+                        if is_housekeeping_item(item, dirauth_users=effective_users, tor_core_users=effective_tor_core) is not None:
+                            suppress_requeue = True
+                        else:
+                            latest_decision = self.db.execute(
+                                "SELECT code, decided_at FROM decision_log WHERE item_id=? ORDER BY id DESC LIMIT 1",
+                                (item_id,),
+                            ).fetchone()
+                            latest_code = latest_decision["code"] if latest_decision is not None else None
+                            if (
+                                isinstance(latest_code, str)
+                                and latest_code in SKIPPED_COOLDOWN_CODES
+                                and is_within_skipped_cooldown(latest_decision["decided_at"], row["last_seen"], observed)
+                            ):
+                                suppress_requeue = True
+                if suppress_requeue:
+                    baseline = (
+                        old.get("_cooldown_baseline")
+                        if isinstance(old.get("_cooldown_baseline"), dict)
+                        else cooldown_baseline(old)
+                    )
+                    suppressed_item = {**item, "_cooldown_baseline": baseline}
+                    try:
                         self.db.execute(
                             """UPDATE items
                                SET url=?,source_id=?,payload=?,content_hash=?,cluster_key=?,last_seen=?,priority_score=?
@@ -970,7 +1037,7 @@ class Store:
                             (
                                 item["url"],
                                 item["source_id"],
-                                json.dumps(item, ensure_ascii=False),
+                                json.dumps(suppressed_item, ensure_ascii=False),
                                 content_hash,
                                 cluster,
                                 observed,
@@ -978,11 +1045,10 @@ class Store:
                                 item_id,
                             ),
                         )
-                except sqlite3.IntegrityError:
-                    logging.getLogger(__name__).warning("Skipping item %s with duplicate URL", item_id)
-                return False
-        try:
-            with self.db:
+                    except sqlite3.IntegrityError:
+                        logging.getLogger(__name__).warning("Skipping item %s with duplicate URL", item_id)
+                    return False
+            try:
                 self.db.execute(
                     f"""INSERT INTO items(id,url,source_id,payload,content_hash,cluster_key,first_seen,last_seen,priority_score)
                         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -991,10 +1057,10 @@ class Store:
                         priority_score=excluded.priority_score""",
                     (item_id, item["url"], item["source_id"], json.dumps(item, ensure_ascii=False), content_hash, cluster, observed, observed, score),
                 )
-        except sqlite3.IntegrityError:
-            logging.getLogger(__name__).warning("Skipping item %s with duplicate URL", item_id)
-            return False
-        return True
+            except sqlite3.IntegrityError:
+                logging.getLogger(__name__).warning("Skipping item %s with duplicate URL", item_id)
+                return False
+            return True
 
     def pending(self, limit: int, observed: str) -> list[dict]:
         """Due items, best first, after those waiting for a verification or a release-label repair."""
@@ -1388,15 +1454,27 @@ class Store:
         """Select eligible live multi-update or lifecycle-shifted stories needing a cohesive summary refresh."""
         if limit <= 0:
             return []
+        sr_cols = _table_columns(self.db, "story_refreshes")
+        if sr_cols:
+            policy_expr = "sr.policy_hash AS sr_policy_hash" if "policy_hash" in sr_cols else "'' AS sr_policy_hash"
+            sr_select = (
+                "sr.last_refreshed_at, sr.update_count AS sr_update_count,"
+                f" sr.refreshed_hash AS sr_refreshed_hash, sr.status AS sr_status, {policy_expr}"
+            )
+            sr_join = "LEFT JOIN story_refreshes sr ON sr.story_id=s.id"
+        else:
+            sr_select = (
+                "NULL AS last_refreshed_at, NULL AS sr_update_count,"
+                " NULL AS sr_refreshed_hash, NULL AS sr_status, '' AS sr_policy_hash"
+            )
+            sr_join = ""
         cursor = self.db.execute(
-            """SELECT s.id, s.cluster_key, s.published_at, s.updated_at,
+            f"""SELECT s.id, s.cluster_key, s.published_at, s.updated_at,
                       CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload_blob,
-                      sr.last_refreshed_at, sr.update_count AS sr_update_count,
-                      sr.refreshed_hash AS sr_refreshed_hash, sr.status AS sr_status,
-                      sr.policy_hash AS sr_policy_hash
+                      {sr_select}
                FROM stories s
                LEFT JOIN editorial_controls e ON e.story_id=s.id
-               LEFT JOIN story_refreshes sr ON sr.story_id=s.id
+               {sr_join}
                WHERE COALESCE(e.retracted, 0) != 1
                  AND COALESCE(e.locked, 0) != 1
                  AND NOT EXISTS (
@@ -1522,11 +1600,15 @@ class Store:
                 status = None
         if type(limit) is not int or not 1 <= limit <= decisions.MAX_LIMIT:
             raise ValueError(f"List limit must be between 1 and {decisions.MAX_LIMIT}")
+        sr_cols = _table_columns(self.db, "story_refreshes")
+        if not sr_cols:
+            return []
         where = "WHERE sr.status=?" if status is not None else ""
         params: tuple[object, ...] = (status, limit) if status is not None else (limit,)
+        policy_col = "sr.policy_hash" if "policy_hash" in sr_cols else "'' AS policy_hash"
         rows = self.db.execute(
             f"""SELECT sr.story_id, sr.last_refreshed_at, sr.update_count, sr.refreshed_hash,
-                       sr.status, sr.policy_hash,
+                       sr.status, {policy_col},
                        s.updated_at AS story_updated_at,
                        CASE WHEN typeof(s.payload)='text' THEN CAST(s.payload AS BLOB) END AS payload_blob,
                        d.code AS decision_code,

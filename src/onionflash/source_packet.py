@@ -88,8 +88,10 @@ def _load(db, source_id: str | None, url: str, analysis_key: str | None = None):
             ).fetchall()
             row = next((c for c in candidates if _citation_url_key(c["url"]) == target_key), None)
     raw_item = saved_object(row["payload"]) if row is not None else None
+    raw_payload = row["payload"] if row is not None else None
+    payload_hash = digest(raw_payload.hex()) if isinstance(raw_payload, (bytes, bytearray)) else None
     lookup = {"table": "item_lookup", "key": row["id"] if row else source_id or url, "by": "id" if row or source_id else "url",
-              "hash": None if row is None else (source_fingerprint(raw_item) if raw_item is not None else digest(row["payload"].hex()))}
+              "hash": None if row is None else (source_fingerprint(raw_item) if raw_item is not None else payload_hash)}
     if _matches_citation(raw_item, source_id, url):
         return raw_item, [lookup], "current", None
     resolved_id = source_id or (row["id"] if row is not None else None)
@@ -162,8 +164,20 @@ def _shares(needs, floors, budget):
             floor_alloc = min(floors[index], budget - 2 * later)
         shares[index] = min(needs[index], max(fair, floor_alloc))
         budget -= shares[index]
-    if order and floors[order[0]]:
-        shares[order[0]] += min(needs[order[0]] - shares[order[0]], budget)
+    for index in order:
+        if budget <= 0:
+            break
+        if floors[index] and shares[index] < needs[index]:
+            extra = min(needs[index] - shares[index], budget)
+            shares[index] += extra
+            budget -= extra
+    for index in order:
+        if budget <= 0:
+            break
+        if shares[index] < needs[index]:
+            extra = min(needs[index] - shares[index], budget)
+            shares[index] += extra
+            budget -= extra
     return shares
 
 
@@ -266,6 +280,7 @@ def build_packet(
         if isinstance(raw_url, str) and raw_url and (key := _citation_url_key(raw_url) or _safe_canonical(raw_url))
     }
     pinned_note_keys = {k for k in pinned_ref_keys if "#note_" in k}
+    pinned_sort_keys = pinned_ref_keys | {k.split("#", 1)[0] for k in pinned_note_keys}
     required_ids = {incoming["id"], writer_id}
     # Legacy grouped stories may predate writer provenance. Their complete
     # collected source set can still support a fresh review of the final prose;
@@ -275,7 +290,7 @@ def build_packet(
     references = sorted(payload["sources"], key=lambda source: (
         source.get("source_item_id", source.get("id")) not in required_ids,
         source.get("source_item_id", source.get("id")) != writer_id,
-        ((_citation_url_key(source["url"]) or _safe_canonical(source["url"])) not in pinned_ref_keys) if pinned_ref_keys else False,
+        ((_citation_url_key(source["url"]) or _safe_canonical(source["url"])) not in pinned_sort_keys) if pinned_sort_keys else False,
         source["url"],
     ))
     public_urls = {_safe_canonical(source["url"]) for source in public["sources"]}
