@@ -973,11 +973,32 @@ def test_metrics_alerts_skip_filters_noise_and_preserves_anomalies_and_discussio
             "Re: [metrics-alerts] Relays per country MEDIUM",
             "Investigated manually: this is actually a MAJOR censorship block affecting relays and bridges.",
         ),
+        (
+            "Re: [metrics-alerts] Relays per country MEDIUM",
+            "Confirmed a DDoS prevents access to 400 bridges. Operators reproduced the connection failures.",
+        ),
+        (
+            "[metrics-alerts] Relays per country HIGH",
+            "A DDoS took 60% of exit relays offline. The collector is down too.",
+        ),
+        (
+            "[metrics-alerts] Collector Index Stale",
+            "Triggered while investigating CVE-2026-9999 in directory authority descriptor sync.",
+        ),
     ]
     for title, content in allowed_cases:
         entry = _metrics_alert_item(title=title, content=content)
         assert evaluate_metrics_alerts_skip(entry) is None, title
         assert evaluate_pre_draft_skip(store.db, entry, None) is None, title
+
+    protected_metrics_issue = _metrics_alert_item(
+        kind="gitlab_issue",
+        title="[metrics-alerts] Relays per country MEDIUM",
+        content="Security regression affects relay flags.",
+        labels=["Security", "Severity::High"],
+    )
+    assert evaluate_metrics_alerts_skip(protected_metrics_issue) is None
+    assert evaluate_pre_draft_skip(store.db, protected_metrics_issue, None) is None
 
 
 def test_tpa_team_skip_gates_admin_chores_and_preserves_public_outages_and_security(llm_context):
@@ -1001,6 +1022,7 @@ def test_tpa_team_skip_gates_admin_chores_and_preserves_public_outages_and_secur
         _tpa_item(title="Ganeti cluster maintenance", labels=["emergency"], content="Emergency Ganeti node rebalance."),
         _tpa_item(title="Prometheus metrics unavailable", labels=["emergency"], content="Prometheus metrics scraping stopped."),
         _tpa_item(title="Kernel upgrade and reboot on gitlab-01", content="Planned reboot for kernel update; gitlab will be down briefly."),
+        _tpa_item(title="GitLab and Onionoo brief downtime", content="Scheduled kernel update during Sunday maintenance window requires a planned reboot."),
         _tpa_item(
             title="Shut down old staging runner",
             content="See https://gitlab.torproject.org/tpo/tpa/team/-/issues/42915 before we shut down old runner.",
@@ -1048,6 +1070,14 @@ def test_tpa_team_skip_gates_admin_chores_and_preserves_public_outages_and_secur
         _tpa_item(title="Urgent DNS hijack investigation", labels=["emergency"], content="Public DNS records altered."),
         _tpa_item(title="Nextcloud advisory", content="Patches CVE-2026-8888."),
         _tpa_item(title="Tor infra advisory", content="Tracks TROVE-2026-077."),
+        _tpa_item(
+            title="GitLab unavailable for all users",
+            content="GitLab crashes for all users after a kernel update. A reboot did not restore access.",
+        ),
+        _tpa_item(
+            title="GitLab authentication bypass exposes private repositories",
+            content="Unauthenticated users can read private source code.",
+        ),
     ]
     for entry in must_allow:
         assert evaluate_tpa_team_skip(entry) is None, entry["title"]

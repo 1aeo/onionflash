@@ -90,7 +90,8 @@ _HOUSEKEEPING_SECURITY_SIGNAL_RE = re.compile(
     r"(?:(?:heap|stack|integer)[- ]+)?buffer[- ]+overflow\w*|(?:heap|stack|integer)[- ]+overflow\w*|remote\s+code(?:\s+execution)?)\b"
     r"|\bbypass(?:es|ed|ing)?\b"
     r"|\bprivilege\s+escalation\b"
-    r"|\bunauthenticated\s+(?:clients?|users?|requests?)?\s*access\b"
+    r"|\bunauthenticated\s+(?:clients?|users?|requests?)?(?:\s*access|\s+(?:can\s+)?read)\b"
+    r"|\b(?:exposes?\s+private|private\s+(?:source\s+code|repositor(?:y|ies))\s+(?:exposure|leaks?))\b"
     r")",
     re.I,
 )
@@ -1510,7 +1511,8 @@ _METRICS_ALERTS_AUTO_SUBJECT_RE = re.compile(
 )
 _METRICS_ALERTS_AUTO_BODY_RE = re.compile(
     r"(?:\[(?:firing|resolved)(?::\d+)?\]|\balertname\s*[:=]|\bseverity\s*[:=]|"
-    r"\bview\s+in\s+alertmanager\b|\bthis\s+is\s+an\s+automated\s+alert\b)",
+    r"\bview\s+in\s+alertmanager\b|\bthis\s+is\s+an\s+automated\s+alert\b|"
+    r"\btotal\s+firing\s+alerts\b|##\s*firing\s+alerts\b)",
     re.I,
 )
 _METRICS_ALERTS_LOW_SEV_CASE_RE = re.compile(r"\b(?:LOW|MEDIUM|INFO|INFORMATIONAL)\b")
@@ -1533,9 +1535,22 @@ _METRICS_ALERTS_NETWORK_ANOMALY_RE = re.compile(
 )
 
 
+def _has_protected_security_signal(item: dict) -> bool:
+    labels = folded_labels(item)
+    return bool(
+        is_hackerone_item(item)
+        or is_trove_item(item)
+        or is_security_disclosure(item)
+        or cve_ids(item)
+        or trove_ids(item)
+        or (labels & _PROTECTED_LABELS)
+        or any(lbl.startswith("severity::") and lbl in HIGH_SECURITY_SEVERITIES for lbl in labels)
+    )
+
+
 def evaluate_metrics_alerts_skip(item: dict) -> tuple[str, str] | None:
     """Skip `metrics-alerts` cron/collector/infra/routine alertmail noise while preserving high-severity anomalies and human threads."""
-    if not isinstance(item, dict) or not is_metrics_alerts_item(item):
+    if not isinstance(item, dict) or not is_metrics_alerts_item(item) or _has_protected_security_signal(item):
         return None
     raw_title = str(item.get("title") or "")
     cleaned_title = _METRICS_ALERTS_STRIP_RE.sub("", raw_title).strip()
@@ -1548,9 +1563,11 @@ def evaluate_metrics_alerts_skip(item: dict) -> tuple[str, str] | None:
 
     if _METRICS_ALERTS_CRON_RE.search(raw_title) or _METRICS_ALERTS_CRON_RE.search(cleaned_title):
         return "skipped.gate.housekeeping", "Routine metrics-alerts cron notification"
-    if _METRICS_ALERTS_INFRA_EXACT_RE.search(full_text) or _METRICS_ALERTS_INFRA_ALERT_LABELS_RE.search(full_text):
-        return "skipped.gate.housekeeping", "Routine metrics-alerts collector or infrastructure alert"
-    if _METRICS_ALERTS_INFRA_ENTITY_RE.search(cleaned_title) and _METRICS_ALERTS_INFRA_FAILURE_RE.search(cleaned_title):
+    if (
+        _METRICS_ALERTS_INFRA_EXACT_RE.search(cleaned_title)
+        or _METRICS_ALERTS_INFRA_ALERT_LABELS_RE.search(cleaned_title)
+        or (_METRICS_ALERTS_INFRA_ENTITY_RE.search(cleaned_title) and _METRICS_ALERTS_INFRA_FAILURE_RE.search(cleaned_title))
+    ):
         return "skipped.gate.housekeeping", "Routine metrics-alerts collector or infrastructure alert"
 
     title_has_low = bool(
@@ -1562,12 +1579,38 @@ def evaluate_metrics_alerts_skip(item: dict) -> tuple[str, str] | None:
     body_has_high_field = bool(_METRICS_ALERTS_HIGH_SEV_FIELD_RE.search(body_and_comments))
     body_has_low_field = bool(_METRICS_ALERTS_LOW_SEV_FIELD_RE.search(body_and_comments))
     body_has_high_token = bool(_METRICS_ALERTS_HIGH_SEV_CASE_RE.search(body_and_comments))
+    has_high_severity = title_has_high or body_has_high_field or (body_has_high_token and not body_has_low_field)
+    has_network_anomaly = bool(_METRICS_ALERTS_NETWORK_ANOMALY_RE.search(full_text))
+
+    authored = "\n".join(
+        ln for ln in unquoted_body.splitlines() if ln.strip() and not ln.lstrip().startswith(">")
+    ).strip()
+    if (
+        is_reply
+        and len(normalize_evidence(authored)) >= 24
+        and not _METRICS_ALERTS_AUTO_BODY_RE.search(authored)
+        and not _METRICS_ALERTS_INFRA_EXACT_RE.search(authored)
+        and not _METRICS_ALERTS_LOW_SEV_FIELD_RE.search(authored)
+        and bool(_METRICS_ALERTS_NETWORK_ANOMALY_RE.search(f"{cleaned_title}\n{authored}"))
+    ):
+        return None
+
+    if title_has_low and not title_has_high:
+        if not (is_reply and (body_has_high_field or (body_has_high_token and not body_has_low_field)) and has_network_anomaly):
+            return "skipped.gate.housekeeping", "Routine low/medium/info metrics-alerts automated alertmail"
+
+    if body_has_low_field and not (title_has_high or body_has_high_field):
+        return "skipped.gate.housekeeping", "Routine low/medium/info metrics-alerts automated alertmail"
 
     is_auto = bool(
         _METRICS_ALERTS_AUTO_SUBJECT_RE.search(cleaned_title)
         or _METRICS_ALERTS_AUTO_BODY_RE.search(body_and_comments)
         or title_has_low
     )
+    if has_high_severity and has_network_anomaly:
+        return None
+    if _METRICS_ALERTS_INFRA_EXACT_RE.search(body_and_comments) or _METRICS_ALERTS_INFRA_ALERT_LABELS_RE.search(body_and_comments):
+        return "skipped.gate.housekeeping", "Routine metrics-alerts collector or infrastructure alert"
     if (
         is_auto
         and _METRICS_ALERTS_INFRA_ENTITY_RE.search(body_and_comments)
@@ -1575,22 +1618,7 @@ def evaluate_metrics_alerts_skip(item: dict) -> tuple[str, str] | None:
     ):
         return "skipped.gate.housekeeping", "Routine metrics-alerts collector or infrastructure alert"
 
-    if is_hackerone_item(item) or is_trove_item(item) or cve_ids(item) or trove_ids(item):
-        return None
-
-    if title_has_low and not title_has_high:
-        if is_reply and (body_has_high_field or (body_has_high_token and not body_has_low_field)):
-            if _METRICS_ALERTS_NETWORK_ANOMALY_RE.search(full_text):
-                return None
-        return "skipped.gate.housekeeping", "Routine low/medium/info metrics-alerts automated alertmail"
-
-    if body_has_low_field and not (title_has_high or body_has_high_field):
-        return "skipped.gate.housekeeping", "Routine low/medium/info metrics-alerts automated alertmail"
-
     if is_auto:
-        has_high_severity = title_has_high or body_has_high_field or (body_has_high_token and not body_has_low_field)
-        if has_high_severity and _METRICS_ALERTS_NETWORK_ANOMALY_RE.search(full_text):
-            return None
         return "skipped.gate.housekeeping", "Routine metrics-alerts automated alertmail without high-severity network anomaly"
 
     return None
@@ -1637,24 +1665,21 @@ _TPA_INTERNAL_CHORE_RE = re.compile(
     r")\b",
     re.I,
 )
+_TPA_PLANNED_MAINT_RE = re.compile(
+    r"\b(?:planned|scheduled|upcoming|routine)\s+(?:[a-z0-9_.-]+\s+){0,4}"
+    r"(?:maintenance|reboots?|kernel|upgrades?|downtime|outages?|windows?)\b"
+    r"|\bmaintenance\s+windows?\b",
+    re.I,
+)
 
 
 def evaluate_tpa_team_skip(item: dict) -> tuple[str, str] | None:
     """Allow only concrete public-service outages, security issues, or valid emergency incidents from `tpo/tpa/team`."""
-    if not isinstance(item, dict) or not is_tpa_team_item(item):
-        return None
-    if (
-        is_hackerone_item(item)
-        or is_trove_item(item)
-        or is_security_disclosure(item)
-        or bool(cve_ids(item))
-        or bool(trove_ids(item))
-    ):
+    if not isinstance(item, dict) or not is_tpa_team_item(item) or _has_protected_security_signal(item):
         return None
     labels = folded_labels(item)
     if any(
         lbl in {"security", "outage", "incident", "critical", "regression"}
-        or (lbl.startswith("severity::") and lbl in HIGH_SECURITY_SEVERITIES)
         or lbl.endswith(("::security", "::outage", "::incident"))
         for lbl in labels
     ):
@@ -1677,6 +1702,8 @@ def evaluate_tpa_team_skip(item: dict) -> tuple[str, str] | None:
         return "skipped.gate.housekeeping", "Routine TPA documentation or technical-debt issue"
     if _TPA_PACKAGE_REBUILD_RE.search(title) or _TPA_INTERNAL_CHORE_RE.search(title):
         return "skipped.gate.housekeeping", "Routine TPA infrastructure or administration issue"
+    if _HOUSEKEEPING_SECURITY_SIGNAL_RE.search(raw_text):
+        return None
 
     public_scan = _TPA_PROMETHEUS_METRICS_NOISE_RE.sub(" ", service_scan_text)
     outage_scan = _TPA_PHRASAL_DOWN_RE.sub(" ", service_scan_text)
@@ -1684,7 +1711,11 @@ def evaluate_tpa_team_skip(item: dict) -> tuple[str, str] | None:
     has_outage_signal = bool(_TPA_OUTAGE_INCIDENT_RE.search(outage_scan))
     has_active_breach = bool(_TPA_ACTIVE_BREACH_RE.search(outage_scan))
     has_body_chore = bool(_TPA_INTERNAL_CHORE_RE.search(body))
-    if has_public_service and has_outage_signal and (not has_body_chore or has_active_breach):
+    has_title_outage = bool(_TPA_OUTAGE_INCIDENT_RE.search(_TPA_PHRASAL_DOWN_RE.sub(" ", title)))
+    if has_public_service and has_outage_signal and (
+        has_active_breach
+        or (not _TPA_PLANNED_MAINT_RE.search(raw_text) and (not has_body_chore or has_title_outage))
+    ):
         return None
     return "skipped.gate.housekeeping", "Routine TPA infrastructure or administration issue"
 
