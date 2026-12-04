@@ -2268,3 +2268,132 @@ def test_gitlab_mr_high_signal_gating_and_limits(tmp_path):
         assert "107" not in seen_set
         assert "108" not in seen_set
         assert not any(str(200 + idx) in seen_set for idx in range(10))
+
+
+def test_gitlab_mr_tail_paging_skips_false_substring_matches_and_rotates_retracted_cited(comments_env, monkeypatch):
+    """Fill MR history quota past false URL substring matches and rotate live-cited retracted-story MRs."""
+    cfg, store = comments_env
+    src = gitlab_source(id="arti-merges", url="https://gitlab.torproject.org/api/v4/projects/647/merge_requests",
+                        kind="gitlab_mr", gitlab_project="tpo/core/arti", comments={"enabled": True})
+    cfg["sources"] = [src]
+    monkeypatch.setattr(comments, "MAX_ISSUES_PER_SOURCE", 2)
+    monkeypatch.setattr(comments, "MAX_ISSUES_PER_RUN", 2)
+    monkeypatch.setattr(comments, "fetch_comments", lambda _client, s, itm: comments._CommentWindow([]))
+
+    # 5 uncited MRs (ids mr_false_0..4) whose URLs are substrings of longer cited URL .../merge_requests/10099!
+    false_urls = [
+        "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/1",
+        "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/10",
+        "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/100",
+        "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/1009",
+        "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/10#dup",
+    ]
+    for idx, false_url in enumerate(false_urls):
+        item_f = {
+            "id": f"mr_false_{idx}",
+            "source_id": src["id"],
+            "url": false_url,
+            "title": f"False substring MR {idx}",
+            "content": "Ordinary cleanup.",
+            "kind": "gitlab_mr",
+            "product": "arti",
+            "authority": "development",
+            "upstream_state": "merged",
+            "published_at": DATE,
+            "updated_at": DATE,
+        }
+        with store.db:
+            store.db.execute(
+                "INSERT INTO items(id,url,source_id,payload,content_hash,cluster_key,first_seen,last_seen,status,story_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    f"mr_false_{idx}",
+                    false_url,
+                    src["id"],
+                    json.dumps(item_f),
+                    f"h{idx}",
+                    f"ckf{idx}",
+                    DATE,
+                    DATE,
+                    "ignored",
+                    None,
+                ),
+            )
+    with store.db:
+        store.db.execute(
+            "INSERT INTO stories VALUES(?,?,?,?,?)",
+            (
+                "live_story_1",
+                "ck_live_1",
+                json.dumps({
+                    "id": "live_story_1",
+                    "title": "Live story citing MR 10099",
+                    "summary": "Live story.",
+                    "why_it_matters": "",
+                    "category": "security",
+                    "priority": "normal",
+                    "confidence": "confirmed",
+                    "state": "merged",
+                    "products": ["arti"],
+                    "tags": ["security"],
+                    "sources": [{"url": "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/10099", "title": "MR 10099"}],
+                    "published_at": DATE,
+                    "updated_at": DATE,
+                }),
+                DATE,
+                DATE,
+            ),
+        )
+        # Retracted story owning MR 10099, which is ALSO cited by live_story_1!
+        store.db.execute(
+            "INSERT INTO stories VALUES(?,?,?,?,?)",
+            (
+                "retracted_story_1",
+                "ck_ret_1",
+                json.dumps({
+                    "id": "retracted_story_1",
+                    "title": "Retracted story",
+                    "summary": "Retracted.",
+                    "why_it_matters": "",
+                    "category": "feature",
+                    "priority": "normal",
+                    "confidence": "confirmed",
+                    "state": "merged",
+                    "products": ["arti"],
+                    "tags": [],
+                    "sources": [{"url": "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/10099", "title": "MR 10099"}],
+                    "published_at": DATE,
+                    "updated_at": DATE,
+                }),
+                DATE,
+                DATE,
+            ),
+        )
+        store.db.execute(
+            "INSERT INTO editorial_controls(story_id,revision,locked,retracted,notice_action,notice_reason,notice_at) VALUES(?,1,0,1,'retract','Retracted.',?)",
+            ("retracted_story_1", DATE),
+        )
+        mr_true = {
+            "id": "zz_mr_true",
+            "source_id": src["id"],
+            "url": "https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/10099",
+            "title": "Security fix MR 10099",
+            "content": "Fixes bug.",
+            "kind": "gitlab_mr",
+            "product": "arti",
+            "authority": "development",
+            "upstream_state": "merged",
+            "published_at": DATE,
+            "updated_at": DATE,
+        }
+        store.db.execute(
+            "INSERT INTO items(id,url,source_id,payload,content_hash,cluster_key,first_seen,last_seen,status,story_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("zz_mr_true", mr_true["url"], src["id"], json.dumps(mr_true), "htrue", "cktrue", DATE, DATE, "published", "retracted_story_1"),
+        )
+        # Seed recent_first=0 so tail rotation runs immediately and hits zz_mr_true even past mr_false_0..4!
+        store.db.execute(
+            "INSERT INTO comment_sources(source_id, source_key, rotation_cursor, recent_first) VALUES(?,?,?,?)",
+            (src["id"], comments._source_key(src), "mr_false_0", 0),
+        )
+
+    picked = comments._candidates(store, src, LATER, comments._source_key(src))
+    assert [r["id"] for r in picked] == ["zz_mr_true"]

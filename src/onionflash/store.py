@@ -1409,7 +1409,7 @@ class Store:
                         if (
                             existing_row is not None
                             and existing_obj is not None
-                            and story_id in ni_reason
+                            and (story_id in ni_reason or verdict.get("same_story") == story_id)
                             and not editorial.is_locked(self.db, story_id)
                         ):
                             self._append_citation(story_id, existing_obj, item_source(item_obj))

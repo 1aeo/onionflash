@@ -139,6 +139,12 @@ _COND_COMMA_CLAUSE_VERB_RE = re.compile(
 )
 
 
+_COND_PREPOSITION_INTRO_RE = re.compile(
+    r"^\s*(?:in|on|at|for|from|by|with|without|under|over|during|after|before|among|between|via|per)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_conditional_runtime_done_verb(left_win: str, right_win: str, word: str) -> bool:
     sent_left = re.split(r"(?:\.(?=\s|$)|[!?;\n])", left_win)[-1]
     matches = list(_COND_CLAUSE_INTRO_RE.finditer(sent_left))
@@ -158,7 +164,10 @@ def _is_conditional_runtime_done_verb(left_win: str, right_win: str, word: str) 
                 after_comma,
                 re.IGNORECASE,
             )
-            and _COND_COMMA_CLAUSE_VERB_RE.search(before_comma)
+            and (
+                _COND_COMMA_CLAUSE_VERB_RE.search(before_comma)
+                or (not _COND_PREPOSITION_INTRO_RE.match(before_comma) and len(before_comma.split()) >= 3)
+            )
         ):
             return False
     cond_after = re.split(
@@ -717,6 +726,13 @@ _DIRAUTH_SINGULAR_RELAY_PROOF_RE = re.compile(
 )
 
 
+_NAMED_OTHER_RELAY_FOLLOW_RE = re.compile(
+    r"^\s+(?:`[A-Za-z0-9_.-]{2,}`|\"[A-Za-z0-9_.-]{2,}\"|'[A-Za-z0-9_.-]{2,}'|\$[0-9A-F]{16,40}\b"
+    r"|(?!(?:is|are|was|were|has|have|had|will|would|can|could|may|might|must|should|did|does|do|"
+    r"that|which|who|and|or|but|in|on|at|to|from|with|for|of|under|when|if)\b)[A-Z][A-Za-z0-9_.-]{2,}\b)"
+)
+
+
 def _has_dirauth_role_relabel(texts: tuple[str, ...], packet: dict | None, all_proof: str) -> bool:
     sources = packet.get("sources") or () if isinstance(packet, dict) else ()
     title_ctx = "\n".join(str(s.get("title") or "") for s in sources if isinstance(s, dict))
@@ -733,11 +749,20 @@ def _has_dirauth_role_relabel(texts: tuple[str, ...], packet: dict | None, all_p
     }
     if not mentioned:
         return False
-    if (
-        any(_DIRAUTH_ANAPHORIC_RELAY_CAND_RE.search(t) for t in cand_plains)
-        and not _DIRAUTH_SINGULAR_RELAY_PROOF_RE.search(all_proof)
-    ):
-        return True
+    if not _DIRAUTH_SINGULAR_RELAY_PROOF_RE.search(all_proof):
+        for raw, cand in zip((t for t in texts if isinstance(t, str) and t), cand_plains):
+            search_from = 0
+            for match in _DIRAUTH_ANAPHORIC_RELAY_CAND_RE.finditer(cand):
+                # Allow "the relay Alpha" when followed by a distinct non-dirauth relay identifier.
+                after_cand = cand[match.end() :]
+                raw_idx = raw.lower().find(match.group(0).lower(), search_from)
+                if raw_idx >= 0:
+                    search_from = raw_idx + len(match.group(0))
+                after_raw = raw[raw_idx + len(match.group(0)) :] if raw_idx >= 0 else after_cand
+                named_m = _NAMED_OTHER_RELAY_FOLLOW_RE.match(after_raw)
+                if named_m and named_m.group(0).strip(" `\"'").casefold() not in mentioned:
+                    continue
+                return True
     for nick in mentioned:
         esc = re.escape(nick)
         app_pats = (
@@ -795,11 +820,11 @@ def _has_unattributed_commenter_scope_narrowing(texts: tuple[str, ...], packet: 
                     author_raw = str(p.get("author") or "").strip().lstrip("@")
                     if author_raw:
                         authors.add(author_raw.casefold())
-                    if p_text and (
-                        author_raw.casefold() not in trusted_users
-                        or _TENTATIVE_FIRST_PERSON_NARROW_RE.search(p_text)
-                    ):
-                        untrusted_parts.append(p_text)
+                    if p_text:
+                        if author_raw.casefold() not in trusted_users or _TENTATIVE_FIRST_PERSON_NARROW_RE.search(p_text):
+                            untrusted_parts.append(p_text)
+                        else:
+                            desc_parts.append(p_text)
                 elif p_text:
                     desc_parts.append(p_text)
     desc_proof = plain_for_guard("\n".join(desc_parts))

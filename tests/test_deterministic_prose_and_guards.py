@@ -1107,6 +1107,7 @@ def test_completed_action_excuses_runtime_conditional_clauses():
         "It tracks when the guard is disabled in Arti.",
         "Notes cover when the route is removed after the MR.",
         "When the compromise was reported, bastet's keys were rotated.",
+        "When bastet lost quorum, its keys were rotated.",
         "When a relay fails, and operators disabled the guard.",
         "The compromised relay disables logging.",
         "Tor removes the authority from consensus.",
@@ -1186,6 +1187,26 @@ def test_dirauth_role_relabel_guard():
     }
     assert final_holds(grounded_cand, {"packet": grounded_pkt, "mode": "story"}, grounded_pkt) == []
 
+    # Distinct named non-authority relay phrase ("the relay Alpha") is allowed when source is about maatuska + relay Alpha.
+    distinct_pkt = {
+        "sources": [{
+            "id": "S1",
+            "url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/41502",
+            "title": "dirauth: maatuska Guard flag drop",
+            "kind": "gitlab_issue",
+            "authority": "development",
+            "product": "tor",
+            "upstream_state": "opened",
+            "passages": [{"id": "S1:P1", "text": "Directory authority maatuska reports that relay Alpha lost its Guard flag."}],
+        }]
+    }
+    distinct_cand = {
+        **maatuska_cand,
+        "title": "Directory authority maatuska reports relay Alpha lost Guard flag",
+        "summary": "Directory authority maatuska reports that the relay Alpha lost its Guard flag.",
+    }
+    assert final_holds(distinct_cand, {"packet": distinct_pkt, "mode": "story"}, distinct_pkt) == []
+
     # Non-dirauth context does not trigger even if a nickname-like token appears.
     non_da_pkt = {
         "sources": [{
@@ -1224,6 +1245,19 @@ def test_unattributed_commenter_scope_narrowing_guard():
         "summary": "Commenter user-a says they can reproduce this only on the 1.3 branch, and notes 1.2.x is not affected.",
     }
     assert "unattributed_scope_narrowing" not in final_holds(attributed, prep, ec["packet"])
+
+    # Settled core-dev confirmation in the SAME thread clears the hold even alongside an untrusted tentative comment.
+    mixed_thread_pkt = copy.deepcopy(ec["packet"])
+    mixed_thread_pkt["sources"][0]["passages"].insert(
+        2,
+        {
+            "author": "core-dev",
+            "created_at": "2026-11-10T11:30:00Z",
+            "url": "https://example.org/sources/2428eec1be0fc04772dd66ec#note_3",
+            "text": "Confirmed: this only affects the unreleased 1.3 branch, and 1.2.x is not affected.",
+        },
+    )
+    assert "unattributed_scope_narrowing" not in final_holds(ec["candidate"], prep, mixed_thread_pkt)
 
     # Tentative first-person narrowing by a tor_core user still holds if stated as unattributed fact.
     core_tentative_pkt = copy.deepcopy(ec["packet"])

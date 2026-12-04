@@ -294,6 +294,8 @@ def _pre_gate_skip(
         triage_item["closed_at"] = source["closed_at"]
     if source.get("origin"):
         triage_item["origin"] = source["origin"]
+    if "tag_enriched" in source:
+        triage_item["tag_enriched"] = source["tag_enriched"]
     hit = pipeline.pre_draft_triage(
         pre_store.db,
         triage_item,

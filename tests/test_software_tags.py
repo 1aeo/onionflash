@@ -589,3 +589,49 @@ def test_tor_browser_tag_parsing_filtering_and_release_clustering():
     assert matches_tag_filters("mb-16.0.3", tb_source) is False
     assert matches_tag_filters("FIREFOX_153_9_0esr_BUILD1", tb_source) is False
     assert matches_tag_filters("tor-0.4.9.16", {"kind": "tag"}) is True
+
+
+def test_atom_fallback_ambiguity_preserved_when_excluded_tag_collides(tmp_path):
+    """Drop an ambiguous promoted tag entry even when its colliding sibling fails `tag_exclude`."""
+    from onionflash import collect
+    from onionflash.transport import Response
+    from helpers import source as mk_source
+
+    atom_xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Tor Browser Tags</title>
+  <entry>
+    <id>https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags</id>
+    <title>tor-browser-153.9.0esr-16.0-1</title>
+    <updated>2026-12-01T12:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags</id>
+    <title>tor-browser-153.9.0esr-16.0-1-build1</title>
+    <updated>2026-12-01T12:00:00Z</updated>
+  </entry>
+</feed>"""
+
+    class _FakeClient:
+        def get(self, *_args, **_kwargs):
+            return Response(
+                status=200,
+                body=atom_xml.encode("utf-8"),
+                headers={},
+                url="https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom",
+            )
+
+        request = get
+
+    src = mk_source(
+        id="tb-tags",
+        kind="tag",
+        product="tor-browser",
+        authority="official",
+        url="https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom",
+        tag_include=[r"^tor-browser-"],
+        tag_exclude=[r"-build\d+$"],
+    )
+    out = collect._feed(_FakeClient(), src, src["url"], {}, {"content_chars": 4000, "lookback_days": 14}, "2026-12-01T13:00:00Z")
+    assert out["items"] == []
+    assert out["skipped"] >= 1

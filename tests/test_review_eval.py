@@ -1552,3 +1552,45 @@ def test_evaluate_with_pre_gates_skips_before_llm_and_preserves_default(evaluati
         "--output", str(tmp_path / "cli2.jsonl"), "--with-pre-gates",
     ]) == 0
     assert seen_opts == [False, True]
+
+    # 5) Preserve tag_enriched when reconstructing triage items in _run_pre_gates.
+    with module.Store(":memory:") as pre_store:
+        enriched_tag_src = {
+            "id": "S1",
+            "url": "https://gitlab.torproject.org/tpo/core/arti/-/tags/arti-v2.9.0",
+            "title": "arti-v2.9.0",
+            "kind": "tag",
+            "authority": "official",
+            "product": "arti",
+            "published_at": "2026-12-01T12:05:51Z",
+            "updated_at": "2026-12-01T12:05:51Z",
+            "upstream_state": "",
+            "tag_enriched": True,
+            "passages": [{"id": "S1:P1", "text": "Release notes for arti-v2.9.0."}],
+        }
+        prior_tag = {
+            "id": "b" * 24,
+            "title": "Arti v2.9.0 tag",
+            "summary": "Release notes for arti-v2.9.0.",
+            "why_it_matters": "",
+            "category": "release",
+            "products": ["arti"],
+            "priority": "normal",
+            "confidence": "reported",
+            "state": "tagged",
+            "tags": ["release"],
+            "published_at": "2026-12-01T12:05:51Z",
+            "updated_at": "2026-12-01T12:05:51Z",
+            "sources": [{"url": enriched_tag_src["url"], "title": "arti-v2.9.0"}],
+        }
+        pre_res_tag = module._pre_gate_skip(
+            pre_store,
+            {"existing_coverage": {"prior_story": prior_tag, "recent": [], "truncated": False}},
+            prior_tag,
+            enriched_tag_src,
+            module.writer_item(enriched_tag_src),
+            draft=True,
+            dirauth_users=[],
+            tor_core_users=[],
+        )
+        assert pre_res_tag is None

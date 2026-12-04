@@ -1115,26 +1115,34 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
             rem = limit - len(developing)
             tail_cond = (
                 f"((i.story_id IS NOT NULL AND NOT {developing_expr} AND {live_story_cond}) "
-                f"OR (i.story_id IS NULL AND {cited_by_story}))"
+                f"OR {cited_by_story})"
             )
-            raw_tail = store.db.execute(
-                f"SELECT {columns},i.story_id AS _story_id,i.url AS _url FROM items i LEFT JOIN comment_cache c ON c.item_id=i.id "
-                f"WHERE i.source_id=? AND {due}{unlocked} AND {tail_cond} AND i.id>? ORDER BY i.id LIMIT ?",
-                (*args, cursor, rem),
-            ).fetchall()
-            if len(raw_tail) < rem:
-                raw_tail += store.db.execute(
-                    f"SELECT {columns},i.story_id AS _story_id,i.url AS _url FROM items i LEFT JOIN comment_cache c ON c.item_id=i.id "
-                    f"WHERE i.source_id=? AND {due}{unlocked} AND {tail_cond} AND i.id<=? ORDER BY i.id LIMIT ?",
-                    (*args, cursor, rem - len(raw_tail)),
-                ).fetchall()
-            tail = [
-                {k: trow[k] for k in ("id", "content_hash", "payload")}
-                for trow in raw_tail
-                if _is_mr_cited_by_live_story(
-                    trow["id"], trow["_url"], trow["_story_id"], story_citations, live_story_ids
-                )
-            ]
+            batch_size = max(rem * 4, 25)
+            def _scan_mr_tail(op: str, bound: str, *, upper: str | None = None) -> None:
+                after_id = bound
+                while len(tail) < rem:
+                    upper_sql = " AND i.id<=?" if upper is not None else ""
+                    upper_args = (upper,) if upper is not None else ()
+                    batch = store.db.execute(
+                        f"SELECT {columns},i.story_id AS _story_id,i.url AS _url FROM items i LEFT JOIN comment_cache c ON c.item_id=i.id "
+                        f"WHERE i.source_id=? AND {due}{unlocked} AND {tail_cond} AND i.id{op}?{upper_sql} ORDER BY i.id LIMIT ?",
+                        (*args, after_id, *upper_args, batch_size),
+                    ).fetchall()
+                    if not batch:
+                        break
+                    after_id = batch[-1]["id"]
+                    for trow in batch:
+                        if _is_mr_cited_by_live_story(
+                            trow["id"], trow["_url"], trow["_story_id"], story_citations, live_story_ids
+                        ):
+                            tail.append({k: trow[k] for k in ("id", "content_hash", "payload")})
+                            if len(tail) >= rem:
+                                break
+                    if len(batch) < batch_size:
+                        break
+            _scan_mr_tail(">", cursor)
+            if len(tail) < rem:
+                _scan_mr_tail(">", "", upper=cursor)
     else:
         developing = store.db.execute(
             select + f" AND i.story_id IS NOT NULL AND {developing_expr} "

@@ -443,3 +443,112 @@ def test_gitlab_metadata_passage_reserved_against_long_description_and_multi_sou
     assert pkt_huge["truncated"] is True
     assert pkt_huge["sources"][0]["passages"][-1]["text"] == "GitLab metadata: state=closed; labels=Blocker."
     assert pkt_huge["sources"][0]["passages"][-1]["metadata"] is True
+
+    # Many long labels stay bounded to passage_chars at label boundaries.
+    monkeypatch.setattr(
+        source_packet,
+        "LIMITS",
+        {"max_sources": 4, "max_passages": 16, "passage_chars": 220, "max_source_chars": 2000},
+    )
+    many_labels = [f"Label-{n:02d}-" + ("x" * 40) for n in range(25)]
+    bounded_meta = source_packet._metadata_passages(
+        {"kind": "gitlab_mr", "upstream_state": "merged", "labels": many_labels}
+    )
+    assert len(bounded_meta) == 1 and len(bounded_meta[0]["text"]) <= 220
+    assert bounded_meta[0]["text"].endswith(".") and "Label-00-" in bounded_meta[0]["text"]
+
+    # When description tail fits alongside metadata, all retained prose passages precede the metadata passage.
+    monkeypatch.setattr(
+        source_packet,
+        "LIMITS",
+        {"max_sources": 4, "max_passages": 64, "passage_chars": 1800, "max_source_chars": 24000},
+    )
+    tail_issue = item(
+        kind="gitlab_issue",
+        url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41494",
+        title="Tail ordering issue",
+        content=("A" * 14500) + "\n\nTAIL_MARKER_END",
+        upstream_state="opened",
+        labels=["Security"],
+    )
+    pkt_tail, _ = source_packet.build_packet(
+        None,
+        tail_issue,
+        {"sources": [{"id": tail_issue["id"], "url": tail_issue["url"]}]},
+        {"sources": []},
+        tail_issue["id"],
+    )
+    tail_passages = pkt_tail["sources"][0]["passages"]
+    assert "TAIL_MARKER_END" in tail_passages[-2]["text"] and not tail_passages[-2].get("metadata")
+    assert tail_passages[-1] == {
+        "id": f"S1:P{len(tail_passages)}",
+        "text": "GitLab metadata: state=opened; labels=Security.",
+        "metadata": True,
+    }
+
+
+def test_store_skip_cites_existing_release_when_same_story_omits_id_in_reason(context):
+    """Cite an existing release story on skip when `same_story` matches even if reason text omits the ID."""
+    cfg, store = context
+    first = item(
+        kind="feed",
+        authority="official",
+        product="arti",
+        title="Arti 2.9.0 released",
+        url="https://forum.torproject.org/t/arti-2-9-0/1",
+        content="Arti 2.9.0 is released.",
+    )
+    first_draft = analysis(
+        title="Arti 2.9.0 released",
+        summary="Arti 2.9.0 is released.",
+        why_it_matters="",
+        category="release",
+        tags=["release"],
+        state="released",
+        confidence="confirmed",
+        products=["arti"],
+        evidence=["Arti 2.9.0 is released."],
+    )
+    released = seed_source_story(store, first, first_draft)
+    with store.db:
+        store.db.execute("UPDATE stories SET cluster_key=? WHERE id=?", ("release:arti:2.9.0", released["id"]))
+
+    mirror = item(
+        kind="feed",
+        authority="official",
+        product="arti",
+        title="Arti 2.9.0 released",
+        url="https://blog.torproject.org/arti-2-9-0-released/",
+        content="Arti 2.9.0 is released.",
+    )
+    mirror_row = pending(store, mirror)
+    prep = store.prepare_candidate(mirror_row, first_draft, LATER)
+    prep["coverage"]["recent"] = [{
+        "id": released["id"],
+        "title": released["title"],
+        "summary": released["summary"],
+        "products": released["products"],
+        "state": "released",
+        "category": "release",
+        "updated_at": LATER,
+    }]
+    validated = review.validate_review(
+        verdict(
+            "skip",
+            criterion="new_information",
+            same_story=released["id"],
+            reason="Duplicate release notice already covered.",
+        ),
+        prep["packet"],
+        coverage=prep["coverage"],
+    )
+    res = store.commit_candidate(
+        {**prep, "story_id": released["id"]},
+        prep["candidate"],
+        "skip-same-story-no-id",
+        LATER,
+        **insert_approval(store, prep, result=validated),
+        decision="skip",
+    )
+    assert res["status"] == "ignored" and res["story_id"] == released["id"]
+    assert mirror["url"] in {s["url"] for s in story_payload(store, released["id"])["sources"]}

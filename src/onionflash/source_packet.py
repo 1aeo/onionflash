@@ -145,21 +145,36 @@ def _passages(text, size, **note):
 
 
 def _metadata_passages(unit: dict) -> list[dict]:
-    """Return one compact metadata passage for GitLab issues/MRs when state or labels exist."""
+    """Return one compact metadata passage bounded to `LIMITS['passage_chars']`."""
     if unit.get("kind") not in {"gitlab_issue", "gitlab_mr"}:
         return []
     state = unit.get("upstream_state").strip() if isinstance(unit.get("upstream_state"), str) else ""
     labels = [lbl.strip() for lbl in (unit.get("labels") or ()) if isinstance(lbl, str) and lbl.strip()]
     if not state and not labels:
         return []
-    parts: list[str] = []
+    max_chars = LIMITS["passage_chars"]
+    base_parts: list[str] = []
     if state:
-        parts.append(f"state={state}")
+        base_parts.append(f"state={state}")
     if state == "closed" and isinstance(closed_at := unit.get("closed_at"), str) and closed_at.strip():
-        parts.append(f"closed_at={closed_at.strip()}")
-    if labels:
-        parts.append(f"labels={', '.join(labels)}")
-    return [{"text": f"GitLab metadata: {'; '.join(parts)}.", "metadata": True}]
+        base_parts.append(f"closed_at={closed_at.strip()}")
+    kept_labels: list[str] = []
+    for lbl in labels:
+        cand_parts = [*base_parts, f"labels={', '.join([*kept_labels, lbl])}"]
+        if len(f"GitLab metadata: {'; '.join(cand_parts)}.") <= max_chars:
+            kept_labels.append(lbl)
+        else:
+            break
+    final_parts = [*base_parts]
+    if kept_labels:
+        final_parts.append(f"labels={', '.join(kept_labels)}")
+    elif labels and not base_parts:
+        prefix = "GitLab metadata: labels="
+        final_parts.append(f"labels={labels[0][:max(0, max_chars - len(prefix) - 1)]}")
+    if not final_parts:
+        return []
+    text = f"GitLab metadata: {'; '.join(final_parts)}."[:max_chars]
+    return [{"text": text, "metadata": True}]
 
 
 def _shares(needs, floors, budget):
@@ -449,7 +464,7 @@ def build_packet(
     # room the others leave. They share passages, then characters, each smallest need
     # first, so a source with many short notes keeps them while longer ones fill the
     # characters.
-    evidences = [view + meta + tail for _, view, meta, tail, *_ in units]
+    evidences = [view + tail + meta for _, view, meta, tail, *_ in units]
     counts = _shares([len(ev) for ev in evidences], [len(wv) for *_, wv in units], LIMITS["max_passages"])
     chars = _shares([sum(len(p["text"]) for p in ev[:count]) for ev, count in zip(evidences, counts)],
                     [sum(len(p["text"]) for p in wv) for *_, wv in units], LIMITS["max_source_chars"])
@@ -460,17 +475,17 @@ def build_packet(
         evidence = evidences[index]
         count_budget, char_budget = counts[index], chars[index]
         meta_chars = sum(len(p["text"]) for p in meta_passages)
-        pre_count = max(0, count_budget - len(meta_passages))
-        pre_chars = max(0, char_budget - meta_chars)
+        prose_count = max(0, count_budget - len(meta_passages))
+        prose_chars = max(0, char_budget - meta_chars)
         passages: list[dict] = []
-        for passage in view[:pre_count]:
-            if pre_chars <= 0:
+        for passage in (*view, *tail_passages):
+            if len(passages) >= prose_count or prose_chars <= 0:
                 break
-            passages.append({**passage, "text": passage["text"][:pre_chars]})
-            pre_chars -= len(passages[-1]["text"])
+            passages.append({**passage, "text": passage["text"][:prose_chars]})
+            prose_chars -= len(passages[-1]["text"])
         rem_count = max(0, count_budget - len(passages))
         rem_chars = max(0, char_budget - sum(len(p["text"]) for p in passages))
-        for passage in (*meta_passages, *tail_passages):
+        for passage in meta_passages:
             if rem_count <= 0 or rem_chars <= 0:
                 break
             passages.append({**passage, "text": passage["text"][:rem_chars]})
