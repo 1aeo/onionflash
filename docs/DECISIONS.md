@@ -98,6 +98,8 @@ or `app`. Codes are stable, so counts can be compared over time.
 | `held.final_check.unsubstantiated_developer_role` | The prose calls a named person a developer without committed C-Tor code evidence in the packet. |
 | `held.final_check.invented_count` | The story or update states a quantitative scale/count claim absent from every packet source. |
 | `held.final_check.ungrounded_delivery` | A delivery mechanism or shipping channel claim lacks explicit support in the cited packet sources. |
+| `held.final_check.dirauth_role_relabel` | The candidate relabels a named directory authority as a generic relay. |
+| `held.final_check.unattributed_scope_narrowing` | The candidate states an unattributed commenter scope narrowing as settled fact. |
 | `failed.writer.invalid_output` | The writer's draft did not match its schema. |
 | `failed.writer.evidence_too_short` | A draft evidence quote was too short. |
 | `failed.writer.evidence_not_exact` | A draft evidence quote was not an exact excerpt of the source. |

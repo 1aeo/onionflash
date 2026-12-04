@@ -1230,6 +1230,32 @@ class Store:
         if not cursor.rowcount:
             raise editorial.RetiredStory("Story is retired")
 
+    def _release_duplicate_target(
+        self, row_cluster: str, exclude_id: str, verdict: dict,
+    ) -> tuple[str, dict] | None:
+        """Return `(dup_id, dup_obj)` when a skipped release mirror names a unique live released story."""
+        reason = ((verdict.get("criteria") or {}).get("new_information") or {}).get("reason")
+        raw_refs: list[str] = []
+        if isinstance(same_story := verdict.get("same_story"), str) and STORY_ID_RE.fullmatch(same_story):
+            raw_refs.append(same_story)
+        if isinstance(reason, str) and reason:
+            raw_refs.extend(re.findall(r"\b[A-Za-z0-9_-]{1,64}\b", reason))
+        matches: list[tuple[str, dict]] = []
+        seen: set[str] = set()
+        for ref_id in raw_refs:
+            if ref_id in seen or ref_id == exclude_id or not STORY_ID_RE.fullmatch(ref_id):
+                continue
+            seen.add(ref_id)
+            if editorial.retired(self.db, story_id=ref_id) is not None:
+                continue
+            dup_row, dup_obj = self._load_story(ref_id)
+            if dup_row is None or dup_obj is None or dup_obj.get("state") != "released":
+                continue
+            dup_cluster = dup_row["cluster_key"]
+            if dup_cluster == row_cluster or candidate.release_story_key(dup_cluster, dup_obj) == row_cluster:
+                matches.append((ref_id, dup_obj))
+        return matches[0] if len(matches) == 1 else None
+
     def add_citation(self, row: dict, story_id: str, observed: str) -> dict:
         """Attach a corroborating tag source without model calls or moving updated_at."""
         with immediate_transaction(self.db, "Citation commit requires a fresh transaction"):
@@ -1359,7 +1385,7 @@ class Store:
                         )
             if not operator:
                 candidate.verify_prepared_binding(self.db, prepared)
-            cited_on_skip = False
+            cited_story_id = None
             if not locked:
                 if decision == "approve":
                     payload = copy.deepcopy(prepared["payload"])
@@ -1373,16 +1399,30 @@ class Store:
                     skipped = ("Final review skipped: " + ", ".join(failed_criteria))[:160]
                     code = decisions.skip_code(review_record, verdict)
                     item_obj = json.loads(row["payload"])
+                    row_cluster = row.get("cluster_key") or ""
+                    ni_reason = ((verdict.get("criteria") or {}).get("new_information") or {}).get("reason") or ""
                     if (
                         failed_criteria == ["new_information"]
-                        and ((row.get("cluster_key") or "").startswith("release:") or item_obj.get("kind") == "metrics_timeline")
-                        and story_id in verdict["criteria"]["new_information"]["reason"]
-                        and not editorial.is_locked(self.db, story_id)
+                        and (row_cluster.startswith("release:") or item_obj.get("kind") == "metrics_timeline")
                     ):
                         existing_row, existing_obj = self._load_story(story_id)
-                        if existing_row is not None and existing_obj is not None:
+                        if (
+                            existing_row is not None
+                            and existing_obj is not None
+                            and (story_id in ni_reason or verdict.get("same_story") == story_id)
+                            and not editorial.is_locked(self.db, story_id)
+                        ):
                             self._append_citation(story_id, existing_obj, item_source(item_obj))
-                            cited_on_skip = True
+                            cited_story_id = story_id
+                        elif (
+                            existing_row is None
+                            and row_cluster.startswith("release:")
+                            and item_obj.get("authority") == "official"
+                            and (dup := self._release_duplicate_target(row_cluster, story_id, verdict)) is not None
+                            and not editorial.is_locked(self.db, dup[0])
+                        ):
+                            self._append_citation(dup[0], dup[1], item_source(item_obj))
+                            cited_story_id = dup[0]
             analysis_key = self.record_analysis(row, result, cache_key, observed, review_record=review_record)
             if payload is not None:
                 if prepared.get("mode", "story") == "story" and payload.get("editorial_item") == row["id"]:
@@ -1399,8 +1439,10 @@ class Store:
             elif locked:
                 editorial.record_held(self.db, story_id)
             published = decision == "approve"
-            if published or cited_on_skip:
+            if published:
                 mapped_id = story_id
+            elif cited_story_id is not None:
+                mapped_id = cited_story_id
             elif row.get("story_id"):
                 prior_story_id = row["story_id"]
                 keep_mapping = bool(

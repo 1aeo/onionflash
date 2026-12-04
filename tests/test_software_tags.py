@@ -523,3 +523,115 @@ def test_editorial_merge_tolerates_missing_software_table(tmp_path):
         assert result["merged_into"] == sid_surv
     finally:
         st.db.close()
+
+
+def test_tor_browser_tag_parsing_filtering_and_release_clustering():
+    """Parse Tor Browser tags, enforce tag_include/tag_exclude filters, and keep non-promoted tags out of release clusters."""
+    from onionflash.deterministic.sources import (
+        is_tor_browser_release_tag,
+        item_cluster,
+        matches_tag_filters,
+        parse_tor_browser_tag,
+    )
+
+    promoted = parse_tor_browser_tag("tor-browser-153.9.0esr-16.0-1")
+    assert promoted is not None
+    assert promoted["family"] == "tor-browser"
+    assert promoted["firefox_version"] == "153.9.0esr"
+    assert promoted["version"] == "16.0"
+    assert promoted["release_revision"] == 1
+    assert promoted["is_build_candidate"] is False
+    assert promoted["is_release"] is True
+    assert is_tor_browser_release_tag("tor-browser-153.9.0esr-16.0-1") is True
+    assert is_tor_browser_release_tag("tor-browser-16.0.4") is True
+    assert is_tor_browser_release_tag("tbb-16.0.3") is True
+    assert is_tor_browser_release_tag("tor-browser-16.0a14") is True
+
+    for non_release in (
+        "tor-browser-153.9.0esr-16.0-1-build1",
+        "tor-browser-156.0a1-17.0-2-build2",
+        "tor-browser-156.0a1-17.0-2",
+        "base-browser-153.9.0esr-16.0-1-build1",
+        "base-browser-153.9.0esr-16.0-1",
+        "base-browser-16.0.3",
+        "mullvad-browser-153.9.0esr-16.0-1",
+        "mullvad-browser-16.0.3",
+        "mb-17.0a1-build2",
+        "mb-16.0.3",
+        "tbb-16.0.3-build1",
+        "FIREFOX_153_9_0esr_BUILD1",
+        "FIREFOX_NIGHTLY_162_END",
+    ):
+        assert is_tor_browser_release_tag(non_release) is False
+        cluster = item_cluster(
+            tag(
+                product="tor-browser",
+                title=non_release,
+                url=f"https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags/{non_release}",
+            )
+        )
+        assert cluster.startswith("url:"), (non_release, cluster)
+
+    assert item_cluster(tag(product="tor-browser", title="tor-browser-153.9.0esr-16.0-1")) == "release:tor-browser:16.0"
+    assert item_cluster(tag(product="tor-browser", title="tor-browser-16.0.4")) == "release:tor-browser:16.0.4"
+    assert item_cluster(tag(product="tor-browser", title="tbb-16.0.3")) == "release:tor-browser:16.0.3"
+    assert item_cluster(tag(product="tor-browser", title="tor-browser-16.0a14")) == "release:tor-browser:16.0a14"
+
+    tb_source = {
+        "kind": "tag",
+        "tag_include": [r"^(?:tor-browser|tbb)-"],
+        "tag_exclude": [r"-build\d+$", r"^base-browser-", r"^(?:mullvad-browser|mb)-"],
+    }
+    assert matches_tag_filters("tor-browser-153.9.0esr-16.0-1", tb_source) is True
+    assert matches_tag_filters("tbb-16.0.3", tb_source) is True
+    assert matches_tag_filters("tor-browser-153.9.0esr-16.0-1-build1", tb_source) is False
+    assert matches_tag_filters("base-browser-153.9.0esr-16.0-1", tb_source) is False
+    assert matches_tag_filters("mb-16.0.3", tb_source) is False
+    assert matches_tag_filters("FIREFOX_153_9_0esr_BUILD1", tb_source) is False
+    assert matches_tag_filters("tor-0.4.9.16", {"kind": "tag"}) is True
+
+
+def test_atom_fallback_ambiguity_preserved_when_excluded_tag_collides(tmp_path):
+    """Drop an ambiguous promoted tag entry even when its colliding sibling fails `tag_exclude`."""
+    from onionflash import collect
+    from onionflash.transport import Response
+    from helpers import source as mk_source
+
+    atom_xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Tor Browser Tags</title>
+  <entry>
+    <id>https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags</id>
+    <title>tor-browser-153.9.0esr-16.0-1</title>
+    <updated>2026-12-01T12:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags</id>
+    <title>tor-browser-153.9.0esr-16.0-1-build1</title>
+    <updated>2026-12-01T12:00:00Z</updated>
+  </entry>
+</feed>"""
+
+    class _FakeClient:
+        def get(self, *_args, **_kwargs):
+            return Response(
+                status=200,
+                body=atom_xml.encode("utf-8"),
+                headers={},
+                url="https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom",
+            )
+
+        request = get
+
+    src = mk_source(
+        id="tb-tags",
+        kind="tag",
+        product="tor-browser",
+        authority="official",
+        url="https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom",
+        tag_include=[r"^tor-browser-"],
+        tag_exclude=[r"-build\d+$"],
+    )
+    out = collect._feed(_FakeClient(), src, src["url"], {}, {"content_chars": 4000, "lookback_days": 14}, "2026-12-01T13:00:00Z")
+    assert out["items"] == []
+    assert out["skipped"] >= 1

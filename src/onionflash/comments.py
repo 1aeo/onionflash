@@ -16,10 +16,17 @@ import time
 from itertools import zip_longest
 from urllib.parse import unquote, urlsplit
 
+from .deterministic.sources import (
+    CVE_RE,
+    is_hackerone_item,
+    source_item_text,
+    tor_core_user_set,
+    trove_ids,
+)
 from .transport import DeadlineReached, FetchError, HttpClient
 from .util import (
     GITLAB_PROJECT_PATH, SKIPPED_COOLDOWN_CODES, after, backoff_until, canonical_url, digest,
-    dirauth_user_set, effective_authority, gitlab_url_variants, has_invalid_text_chars,
+    dirauth_user_set, effective_authority, folded_labels, gitlab_url_variants, has_invalid_text_chars,
     has_material_requeue_escalation, immediate_transaction, is_housekeeping_item,
     is_valid_gitlab_user, is_within_skipped_cooldown, item_cluster, normalize_evidence, now_iso,
     plain_text, safe_canonical_url, saved_object, timestamp, valid_note_list,
@@ -31,6 +38,15 @@ QUERY = """query PublicIssueNotes($project: ID!, $iid: String!, $size: Int!) {
     id fullPath visibility webUrl
     issue(iid: $iid) {
       iid confidential state closedAt webUrl
+      notes(last: $size) { nodes { id body createdAt lastEditedAt internal system url author { username } } }
+    }
+  }
+}"""
+MR_QUERY = """query PublicMRNotes($project: ID!, $iid: String!, $size: Int!) {
+  project(fullPath: $project) {
+    id fullPath visibility webUrl
+    mergeRequest(iid: $iid) {
+      iid state mergedAt webUrl
       notes(last: $size) { nodes { id body createdAt lastEditedAt internal system url author { username } } }
     }
   }
@@ -108,8 +124,15 @@ def _identity(source):
         or any(p in {".", ".."} for p in project.split("/"))
     ):
         raise CommentError("Comments require a configured project identity")
+    kind = source.get("kind") or "gitlab_issue"
+    if kind == "gitlab_mr":
+        endpoint_pat = r"/api/v4/projects/([^/]+)/merge_requests"
+    elif kind == "gitlab_issue":
+        endpoint_pat = r"/api/v4/projects/([^/]+)/issues"
+    else:
+        raise CommentError("Comments require a GitLab issue or merge request source")
     rest = urlsplit(canonical_url(source["url"]))
-    match = re.fullmatch(r"/api/v4/projects/([^/]+)/issues", rest.path)
+    match = re.fullmatch(endpoint_pat, rest.path)
     if not match or (not match[1].isdigit() and unquote(match[1]) != project):
         raise CommentError("Configured REST project identity does not match")
     origin = f"https://{rest.netloc}"
@@ -117,14 +140,27 @@ def _identity(source):
     return project, origin, origin + "/api/graphql", match[1]
 
 
-def _issue_identity(source, item):
+def _item_identity(source, item):
     project, origin, endpoint, project_id = _identity(source)
-    issue_url = canonical_url(item["url"])
-    parsed = urlsplit(issue_url)
-    match = re.fullmatch(re.escape("/" + project) + r"/-/(?:issues|work_items)/(\d+)", parsed.path)
+    source_kind = source.get("kind") or "gitlab_issue"
+    item_kind = item.get("kind") or source_kind
+    if item_kind != source_kind or item_kind not in {"gitlab_issue", "gitlab_mr"}:
+        raise CommentError("Item kind does not match configured GitLab comment source")
+    item_url = canonical_url(item["url"])
+    parsed = urlsplit(item_url)
+    if item_kind == "gitlab_mr":
+        path_pat = re.escape("/" + project) + r"/-/merge_requests/(\d+)"
+        err = "Merge request URL is outside its configured project"
+    else:
+        path_pat = re.escape("/" + project) + r"/-/(?:issues|work_items)/(\d+)"
+        err = "Issue URL is outside its configured project"
+    match = re.fullmatch(path_pat, parsed.path)
     if not match or parsed.query or parsed.fragment or f"https://{parsed.netloc}" != origin:
-        raise CommentError("Issue URL is outside its configured project")
-    return project, origin, endpoint, project_id, match[1], issue_url
+        raise CommentError(err)
+    return project, origin, endpoint, project_id, match[1], item_url
+
+
+_issue_identity = _item_identity
 
 
 def prior_notes(raw_comments: object) -> dict[str, dict]:
@@ -219,15 +255,20 @@ def _source_key(source):
 
 def fetch_comments(client, source, item):
     """Read the newest-note window in one request; any unusable part rejects the answer."""
-    project, origin, endpoint, project_id, iid, issue_url = _issue_identity(source, item)
+    project, origin, endpoint, project_id, iid, item_url = _item_identity(source, item)
+    is_mr = (item.get("kind") or source.get("kind") or "gitlab_issue") == "gitlab_mr"
     req_base = (source.get("_request_urls") or {}).get(source["url"])
     request_endpoint = (
         f"https://{urlsplit(req_base).netloc}/api/graphql"
         if isinstance(req_base, str) and req_base
         else endpoint
     )
-    response = client.request("POST", request_endpoint, headers={"Accept": "application/json"},
-                              json_body={"query": QUERY, "variables": {"project": project, "iid": iid, "size": NOTE_WINDOW}})
+    response = client.request(
+        "POST",
+        request_endpoint,
+        headers={"Accept": "application/json"},
+        json_body={"query": MR_QUERY if is_mr else QUERY, "variables": {"project": project, "iid": iid, "size": NOTE_WINDOW}},
+    )
     received = now_iso()
     data = response.json()
     if not isinstance(data, dict) or data.get("errors") or not isinstance(data.get("data"), dict):
@@ -237,18 +278,36 @@ def fetch_comments(client, source, item):
             or obj.get("fullPath") != project or obj.get("webUrl") != origin + "/" + project
             or (project_id.isdigit() and obj.get("id") != "gid://gitlab/Project/" + project_id)):
         raise EndpointError("Public project identity not verified")
-    issue = obj.get("issue")
-    if (not isinstance(issue, dict) or issue.get("confidential") is not False
-            or issue.get("iid") != iid or not isinstance(issue.get("webUrl"), str)
-            or canonical_url(issue["webUrl"]) != issue_url):
-        raise CommentError("Public issue identity not verified")
-    raw_state = issue.get("state")
-    norm_state = raw_state.strip().lower() if isinstance(raw_state, str) else ""
-    upstream_state = norm_state if norm_state in {"opened", "closed"} else ""
-    raw_closed = issue.get("closedAt")
-    closed_ts = timestamp(raw_closed, "") if upstream_state == "closed" and isinstance(raw_closed, str) else ""
-    closed_at = min(closed_ts, received) if closed_ts else ""
-    connection = issue.get("notes")
+    if is_mr:
+        target = obj.get("mergeRequest")
+        if (
+            not isinstance(target, dict)
+            or target.get("iid") != iid
+            or not isinstance(target.get("webUrl"), str)
+            or canonical_url(target["webUrl"]) != item_url
+        ):
+            raise CommentError("Public merge request identity not verified")
+        raw_state = target.get("state")
+        norm_state = raw_state.strip().lower() if isinstance(raw_state, str) else ""
+        upstream_state = norm_state if norm_state in {"opened", "closed", "merged"} else ""
+        closed_at = ""
+    else:
+        target = obj.get("issue")
+        if (
+            not isinstance(target, dict)
+            or target.get("confidential") is not False
+            or target.get("iid") != iid
+            or not isinstance(target.get("webUrl"), str)
+            or canonical_url(target["webUrl"]) != item_url
+        ):
+            raise CommentError("Public issue identity not verified")
+        raw_state = target.get("state")
+        norm_state = raw_state.strip().lower() if isinstance(raw_state, str) else ""
+        upstream_state = norm_state if norm_state in {"opened", "closed"} else ""
+        raw_closed = target.get("closedAt")
+        closed_ts = timestamp(raw_closed, "") if upstream_state == "closed" and isinstance(raw_closed, str) else ""
+        closed_at = min(closed_ts, received) if closed_ts else ""
+    connection = target.get("notes")
     if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
         raise CommentError("Public notes unavailable")
     notes = {}
@@ -274,8 +333,8 @@ def fetch_comments(client, source, item):
             raise CommentError("Invalid public note identity")
         seen_node_keys.add(match[1])
         url = canonical_url(note.get("url", ""))
-        if url != issue_url + "#note_" + match[1]:
-            raise CommentError("Public note URL does not match issue")
+        if url != item_url + "#note_" + match[1]:
+            raise CommentError("Public note URL does not match " + ("merge request" if is_mr else "issue"))
         author = note.get("author")
         if not isinstance(author, dict) or not isinstance(author.get("username"), str):
             raise CommentError("Public note attribution unavailable")
@@ -517,7 +576,12 @@ def _compose(
     else:
         result.pop("dirauth_notes", None)
     fetched_state, fetched_closed = (notes.upstream_state, notes.closed_at) if is_window else ("", "")
-    if fetched_state == "closed":
+    if result.get("kind") == "gitlab_mr":
+        if fetched_state in {"opened", "closed", "merged"} and fetched_state != result.get("upstream_state"):
+            result["upstream_state"] = fetched_state
+            result.pop("closed_at", None)
+            result["lifecycle_observed_at"] = checked
+    elif fetched_state == "closed":
         was_closed = result.get("upstream_state") == "closed"
         closed_at = min(fetched_closed, checked) if fetched_closed else ""
         if not was_closed:
@@ -634,6 +698,85 @@ def _is_cited_by_any_story(db, item_id: str, item_url: str | None = None) -> boo
     return False
 
 
+_HIGH_SIGNAL_MR_LABELS = frozenset({
+    "security",
+    "blocker",
+    "dirauth",
+    "directory authority",
+    "directory authority (dirauth)",
+    "trove",
+    "bug",
+    "regression",
+    "critical",
+    "apps::impact::high",
+    "apps::type::bug",
+})
+_HIGH_SIGNAL_MR_LABEL_PREFIXES = ("severity::high", "severity::critical", "hackerone::")
+_HIGH_SIGNAL_MR_LABEL_SUFFIXES = ("::security", "::bug", "::blocker")
+_MR_SECURITY_REF_RE = re.compile(
+    r"(?:"
+    r"\b(?:TROVE-\d{4}-\d{3,5}|CVE-\d{4}-\d{4,7}|RUSTSEC-\d{4}-\d{4,}|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})\b"
+    r"|\[security\]"
+    r"|\bsecurity\s*:"
+    r"|\bsecurity\s+(?:fix\w*|patch\w*|updat\w*|advisor\w*|issue\w*|bug\w*|flaw\w*|vulnerabilit\w*|releas\w*|hardening|regression\w*|incident\w*|hole\w*|report\w*)\b"
+    r"|\b(?:vulnerabilit\w*|exploit\w*|deanonymiz\w*|use[- ]after[- ]free|out[- ]of[- ]bounds|buffer[- ]+overflow\w*|sandbox\s+escape\w*|remote\s+code(?:\s+execution)?)\b"
+    r")",
+    re.I,
+)
+
+
+def _live_story_ids(db) -> set[str]:
+    """Return story IDs for all non-retracted stories."""
+    return {
+        row[0]
+        for row in db.execute(
+            """SELECT s.id FROM stories s LEFT JOIN editorial_controls e ON e.story_id=s.id
+               WHERE COALESCE(e.retracted, 0) != 1"""
+        )
+        if isinstance(row[0], str) and row[0]
+    }
+
+
+def _is_mr_cited_by_live_story(
+    item_id: str,
+    item_url: str | None,
+    story_id: str | None,
+    story_citations: tuple[set[str], set[str], set[str]],
+    live_story_ids: set[str],
+) -> bool:
+    """Return whether a `gitlab_mr` item belongs to or is cited by a live published story."""
+    if isinstance(story_id, str) and story_id and story_id in live_story_ids:
+        return True
+    cited_ids, cited_urls, _ = story_citations
+    return _item_matches_story_citations(cited_ids, cited_urls, item_id, item_url)
+
+
+def _is_high_signal_mr(item: dict, *, dirauth_users=None, tor_core_users=None) -> bool:
+    """Return whether an uncited `gitlab_mr` carries non-housekeeping security/authority/bug signal."""
+    if not isinstance(item, dict) or item.get("kind") != "gitlab_mr":
+        return False
+    if is_housekeeping_item(item, dirauth_users=dirauth_users, tor_core_users=tor_core_users) is not None:
+        return False
+    labels = folded_labels(item)
+    if any(
+        lbl in _HIGH_SIGNAL_MR_LABELS
+        or lbl.startswith(_HIGH_SIGNAL_MR_LABEL_PREFIXES)
+        or lbl.endswith(_HIGH_SIGNAL_MR_LABEL_SUFFIXES)
+        for lbl in labels
+    ):
+        return True
+    if trove_ids(item) or is_hackerone_item(item):
+        return True
+    text = source_item_text(item, include_comments=False, authored_passages=False)
+    if CVE_RE.search(text) or _MR_SECURITY_REF_RE.search(text):
+        return True
+    author = item.get("author")
+    if isinstance(author, str) and (clean_author := author.strip().lower()):
+        if clean_author in dirauth_user_set(dirauth_users) or clean_author in tor_core_user_set(tor_core_users):
+            return True
+    return False
+
+
 def _is_suppressed_dead_item(
     db,
     item_id: str,
@@ -694,7 +837,7 @@ def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=N
 
     REST activity after the last check, or a missing snapshot, requests a check at any status.
     """
-    if item.get("kind") != "gitlab_issue" or not source.get("gitlab_project"):
+    if item.get("kind") not in {"gitlab_issue", "gitlab_mr"} or not source.get("gitlab_project"):
         return item
     row = store.db.execute(
         "SELECT id,status,story_id,cluster_key,last_seen,CASE WHEN typeof(payload)='text' THEN CAST(payload AS BLOB) END AS payload FROM items WHERE url=?",
@@ -712,24 +855,34 @@ def merge_cached_comments(store, item, source, observed=None, *, dirauth_users=N
     )
     current = valid_notes and old.get("comments_source_key") == key
     if observed and (not current or item["updated_at"] > old["comments_checked_at"]):
-        cluster = item_cluster(item) if isinstance(item.get("title"), str) and isinstance(item.get("content"), str) else row["cluster_key"]
-        suppress_request = (
-            row["story_id"] is None
-            and row["status"] in {"skipped", "ignored", "rejected"}
-            and not _is_cited_by_any_story(store.db, row["id"], item.get("url"))
-            and not _has_live_story_cluster(store.db, cluster)
-            and _is_suppressed_dead_item(
-                store.db,
-                row["id"],
-                row["status"],
-                row["last_seen"],
-                old if old else None,
-                item,
-                observed,
-                dirauth_users=dirauth_users,
-                tor_core_users=tor_core_users,
+        if item.get("kind") == "gitlab_mr":
+            cited = (
+                (isinstance(row["story_id"], str) and row["story_id"] in _live_story_ids(store.db))
+                or _is_cited_by_any_story(store.db, row["id"], item.get("url"))
             )
-        )
+            suppress_request = not cited and (
+                row["status"] not in {"pending", "rejected"}
+                or not _is_high_signal_mr(item, dirauth_users=dirauth_users, tor_core_users=tor_core_users)
+            )
+        else:
+            cluster = item_cluster(item) if isinstance(item.get("title"), str) and isinstance(item.get("content"), str) else row["cluster_key"]
+            suppress_request = (
+                row["story_id"] is None
+                and row["status"] in {"skipped", "ignored", "rejected"}
+                and not _is_cited_by_any_story(store.db, row["id"], item.get("url"))
+                and not _has_live_story_cluster(store.db, cluster)
+                and _is_suppressed_dead_item(
+                    store.db,
+                    row["id"],
+                    row["status"],
+                    row["last_seen"],
+                    old if old else None,
+                    item,
+                    observed,
+                    dirauth_users=dirauth_users,
+                    tor_core_users=tor_core_users,
+                )
+            )
         if not suppress_request:
             with store.db:
                 _request(store.db, row["id"], key, observed)
@@ -770,15 +923,41 @@ def _request(db, item_id, key, observed):
 
 
 def request_check(db, config, row, observed):
-    """Ask the next comments phase to check an unverified issue (caller owns the transaction)."""
+    """Ask the next comments phase to check an unverified issue or high-signal MR (caller owns the transaction)."""
     source = next((s for s in config["sources"] if s["id"] == row["source_id"]), None)
-    if config["comments"]["enabled"] and source and source["enabled"] and source.get("gitlab_project"):
+    if (
+        config["comments"]["enabled"]
+        and source
+        and source["enabled"]
+        and source.get("gitlab_project")
+        and source.get("kind") in {"gitlab_issue", "gitlab_mr"}
+    ):
+        if source.get("kind") == "gitlab_mr":
+            parsed = saved_object(row["payload"]) if "payload" in row.keys() else None
+            if parsed is not None:
+                story_id = row["story_id"] if "story_id" in row.keys() else None
+                cited = (
+                    (isinstance(story_id, str) and story_id in _live_story_ids(db))
+                    or _is_cited_by_any_story(db, row["id"], parsed.get("url"))
+                )
+                status_val = row["status"] if "status" in row.keys() else ""
+                coll = config.get("collection") or {}
+                if not cited and (
+                    status_val not in {"pending", "rejected"}
+                    or not _is_high_signal_mr(
+                        parsed,
+                        dirauth_users=coll.get("dirauth_gitlab_users"),
+                        tor_core_users=coll.get("tor_core_gitlab_users"),
+                    )
+                ):
+                    return
         _request(db, row["id"], _source_key(source), observed)
 
 
 def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_users=None):
     """Requested checks, then half recent candidates, half rotating unlocked published history."""
     limit = MAX_ISSUES_PER_SOURCE
+    is_mr = source.get("kind") == "gitlab_mr"
     state = store.db.execute("SELECT * FROM comment_sources WHERE source_id=? AND source_key=?", (source["id"], key)).fetchone()
     if state and state["next_fetch_at"] and state["next_fetch_at"] > observed:
         return []
@@ -794,7 +973,8 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
     # Serve explicit requests and unpublished retry backoffs; CROSS JOIN keeps comment_cache outer.
     cited_by_story = (
         "EXISTS("
-        "  SELECT 1 FROM stories s WHERE typeof(s.payload)='text' AND ("
+        "  SELECT 1 FROM stories s LEFT JOIN editorial_controls le ON le.story_id=s.id"
+        "  WHERE COALESCE(le.retracted,0)=0 AND typeof(s.payload)='text' AND ("
         "    instr(s.payload, i.id) > 0 OR instr(s.payload, i.url) > 0 "
         "    OR instr(s.payload, replace(i.url, '/-/work_items/', '/-/issues/')) > 0 "
         "    OR instr(s.payload, replace(i.url, '/-/issues/', '/-/work_items/')) > 0"
@@ -811,7 +991,9 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
     suppressed_req_ids: list[str] = []
     batch_size = max(limit * 4, 100)
     offset = 0
-    story_citations: tuple[set[str], set[str], set[str]] | None = None
+    story_citations = _story_citation_index(store.db) if is_mr else None
+    live_story_ids = _live_story_ids(store.db) if is_mr else set()
+    req_rejected_filter = "" if is_mr else f" AND NOT ({rejected_standalone})"
     while len(requested) < limit:
         raw_requested = store.db.execute(
             f"SELECT {columns},i.status AS _status,i.story_id AS _story_id,i.url AS _url,"
@@ -820,7 +1002,7 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
             f"LEFT JOIN comment_request_deferrals d ON d.item_id=c.item_id "
             f"WHERE c.next_fetch_at<=? AND (d.deferred_until IS NULL OR d.deferred_until<=?) AND i.source_id=?"
             f" AND (c.next_fetch_at<=c.checked_at OR (c.failures>0 AND i.story_id IS NULL))"
-            f" AND NOT ({rejected_standalone})"
+            f"{req_rejected_filter}"
             + unlocked +
             " ORDER BY i.status<>'pending',c.next_fetch_at,i.id LIMIT ? OFFSET ?",
             (observed, observed, source["id"], batch_size, offset),
@@ -829,7 +1011,22 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
             break
         for req_row in raw_requested:
             entry = {k: req_row[k] for k in ("id", "content_hash", "payload")}
-            if req_row["_story_id"] is None and req_row["_status"] in {"skipped", "ignored", "rejected"}:
+            if is_mr:
+                parsed_req = saved_object(req_row["payload"])
+                if parsed_req is not None:
+                    assert story_citations is not None
+                    cited = _is_mr_cited_by_live_story(
+                        req_row["id"], req_row["_url"], req_row["_story_id"], story_citations, live_story_ids
+                    )
+                    if not cited and (
+                        req_row["_status"] not in {"pending", "rejected"}
+                        or not _is_high_signal_mr(
+                            parsed_req, dirauth_users=dirauth_users, tor_core_users=tor_core_users
+                        )
+                    ):
+                        suppressed_req_ids.append(req_row["id"])
+                        continue
+            elif req_row["_story_id"] is None and req_row["_status"] in {"skipped", "ignored", "rejected"}:
                 if story_citations is None:
                     story_citations = _story_citation_index(store.db)
                 cited_ids, cited_urls, live_clusters = story_citations
@@ -864,30 +1061,110 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
                 "INSERT OR REPLACE INTO comment_request_deferrals(item_id, deferred_until) VALUES(?, ?)",
                 [(iid, defer_to) for iid in suppressed_req_ids],
             )
-    recent = store.db.execute(select + " AND i.status='pending' AND i.last_seen>=? ORDER BY i.priority_score DESC,i.last_seen DESC,i.id LIMIT ?",
-                             (*args, after(-CANDIDATE_DAYS * 86400, observed), limit)).fetchall()
+    recent_cutoff = after(-CANDIDATE_DAYS * 86400, observed)
+    if is_mr:
+        assert story_citations is not None
+        recent = []
+        rec_offset = 0
+        while len(recent) < limit:
+            raw_recent = store.db.execute(
+                f"SELECT {columns},i.story_id AS _story_id,i.url AS _url FROM items i LEFT JOIN comment_cache c ON c.item_id=i.id "
+                f"WHERE i.source_id=? AND {due}{unlocked} AND i.status IN ('pending','rejected') AND i.last_seen>=? "
+                "ORDER BY i.status<>'pending',i.priority_score DESC,i.last_seen DESC,i.id LIMIT ? OFFSET ?",
+                (*args, recent_cutoff, batch_size, rec_offset),
+            ).fetchall()
+            if not raw_recent:
+                break
+            for rrow in raw_recent:
+                parsed = saved_object(rrow["payload"])
+                if parsed is None or (
+                    _is_mr_cited_by_live_story(
+                        rrow["id"], rrow["_url"], rrow["_story_id"], story_citations, live_story_ids
+                    )
+                    or _is_high_signal_mr(parsed, dirauth_users=dirauth_users, tor_core_users=tor_core_users)
+                ):
+                    recent.append({k: rrow[k] for k in ("id", "content_hash", "payload")})
+                if len(recent) >= limit:
+                    break
+            if len(raw_recent) < batch_size:
+                break
+            rec_offset += len(raw_recent)
+    else:
+        recent = store.db.execute(
+            select + " AND i.status='pending' AND i.last_seen>=? ORDER BY i.priority_score DESC,i.last_seen DESC,i.id LIMIT ?",
+            (*args, recent_cutoff, limit),
+        ).fetchall()
     developing_expr = (
         "EXISTS(SELECT 1 FROM stories s WHERE s.id=i.story_id AND typeof(s.payload)='text'"
         " AND json_valid(s.payload) AND json_type(s.payload)='object'"
         " AND json_extract(s.payload,'$.state')='developing')"
     )
-    developing = store.db.execute(
-        select + f" AND i.story_id IS NOT NULL AND {developing_expr} "
-        "ORDER BY COALESCE(CASE WHEN c.source_key=? THEN c.checked_at END,'') ASC,i.last_seen DESC,i.id LIMIT ?",
-        (*args, key, limit),
-    ).fetchall()
-    tail = []
-    if len(developing) < limit:
-        rem = limit - len(developing)
-        tail = store.db.execute(
-            select + f" AND i.story_id IS NOT NULL AND NOT {developing_expr} AND i.id>? ORDER BY i.id LIMIT ?",
-            (*args, cursor, rem),
+    if is_mr:
+        assert story_citations is not None
+        live_story_cond = (
+            "EXISTS(SELECT 1 FROM stories ls LEFT JOIN editorial_controls le ON le.story_id=ls.id "
+            "WHERE ls.id=i.story_id AND COALESCE(le.retracted,0)=0)"
+        )
+        developing = store.db.execute(
+            select + f" AND i.story_id IS NOT NULL AND {developing_expr} AND {live_story_cond} "
+            "ORDER BY COALESCE(CASE WHEN c.source_key=? THEN c.checked_at END,'') ASC,i.last_seen DESC,i.id LIMIT ?",
+            (*args, key, limit),
         ).fetchall()
-        if len(tail) < rem:
-            tail += store.db.execute(
-                select + f" AND i.story_id IS NOT NULL AND NOT {developing_expr} AND i.id<=? ORDER BY i.id LIMIT ?",
-                (*args, cursor, rem - len(tail)),
+        tail = []
+        if len(developing) < limit:
+            rem = limit - len(developing)
+            seen_ids = {r["id"] for r in developing}
+            tail_cond = (
+                f"((i.story_id IS NOT NULL AND NOT {developing_expr} AND {live_story_cond}) "
+                f"OR {cited_by_story})"
+            )
+            batch_size = max(rem * 4, 25)
+            def _scan_mr_tail(op: str, bound: str, *, upper: str | None = None) -> None:
+                after_id = bound
+                while len(tail) < rem:
+                    upper_sql = " AND i.id<=?" if upper is not None else ""
+                    upper_args = (upper,) if upper is not None else ()
+                    batch = store.db.execute(
+                        f"SELECT {columns},i.story_id AS _story_id,i.url AS _url FROM items i LEFT JOIN comment_cache c ON c.item_id=i.id "
+                        f"WHERE i.source_id=? AND {due}{unlocked} AND {tail_cond} AND i.id{op}?{upper_sql} ORDER BY i.id LIMIT ?",
+                        (*args, after_id, *upper_args, batch_size),
+                    ).fetchall()
+                    if not batch:
+                        break
+                    after_id = batch[-1]["id"]
+                    for trow in batch:
+                        if trow["id"] in seen_ids:
+                            continue
+                        if _is_mr_cited_by_live_story(
+                            trow["id"], trow["_url"], trow["_story_id"], story_citations, live_story_ids
+                        ):
+                            seen_ids.add(trow["id"])
+                            tail.append({k: trow[k] for k in ("id", "content_hash", "payload")})
+                            if len(tail) >= rem:
+                                break
+                    if len(batch) < batch_size:
+                        break
+            _scan_mr_tail(">", cursor)
+            if len(tail) < rem:
+                _scan_mr_tail(">", "", upper=cursor)
+    else:
+        developing = store.db.execute(
+            select + f" AND i.story_id IS NOT NULL AND {developing_expr} "
+            "ORDER BY COALESCE(CASE WHEN c.source_key=? THEN c.checked_at END,'') ASC,i.last_seen DESC,i.id LIMIT ?",
+            (*args, key, limit),
+        ).fetchall()
+        tail = []
+        if len(developing) < limit:
+            rem = limit - len(developing)
+            tail = store.db.execute(
+                select + f" AND i.story_id IS NOT NULL AND NOT {developing_expr} AND i.id>? ORDER BY i.id LIMIT ?",
+                (*args, cursor, rem),
             ).fetchall()
+            if len(tail) < rem:
+                tail += store.db.execute(
+                    select + f" AND i.story_id IS NOT NULL AND NOT {developing_expr} AND i.id<=? ORDER BY i.id LIMIT ?",
+                    (*args, cursor, rem - len(tail)),
+                ).fetchall()
     groups = (
         [(row, False) for row in recent],
         [*((row, "developing") for row in developing), *((row, True) for row in tail)],
@@ -922,7 +1199,11 @@ def enrich_comments(config, store, observed, *, deadline=None):
     if not report["enabled"]:
         return report
     deadline = min(deadline or float("inf"), time.monotonic() + RUN_BUDGET_SECONDS)
-    sources = [s for s in config["sources"] if s.get("enabled", True) and s.get("kind") == "gitlab_issue" and s.get("gitlab_project")]
+    sources = [
+        s
+        for s in config["sources"]
+        if s.get("enabled", True) and s.get("kind") in {"gitlab_issue", "gitlab_mr"} and s.get("gitlab_project")
+    ]
     last_source = store.get_meta("comments_source_cursor") or ""
     sources.sort(key=lambda s: (s["id"] <= last_source, s["id"]))
     with store.db:
@@ -949,11 +1230,15 @@ def enrich_comments(config, store, observed, *, deadline=None):
                 store.set_meta(comments_source_cursor=source["id"])
                 try:
                     item = saved_object(row["payload"]) if len(row["payload"]) <= 1048576 else None
-                    if (item is None or item.get("kind") != "gitlab_issue"
-                            or not isinstance(item.get("title"), str)
-                            or not isinstance(item.get("source_content", item.get("content")), str)):
+                    if (
+                        item is None
+                        or item.get("kind") != source.get("kind")
+                        or item.get("kind") not in {"gitlab_issue", "gitlab_mr"}
+                        or not isinstance(item.get("title"), str)
+                        or not isinstance(item.get("source_content", item.get("content")), str)
+                    ):
                         raise ValueError
-                    _issue_identity(source, item)
+                    _item_identity(source, item)
                 except (CommentError, ValueError, TypeError, KeyError, RecursionError):
                     report["skipped"] += 1
                     with store.db:

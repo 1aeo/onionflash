@@ -159,7 +159,8 @@ _SOURCE_DEFAULTS = {
 }
 _SOURCE_KEYS = {
     "id", "name", "url", "website_url", "alert_format", "publish",
-    "gitlab_project", "hackerone_team", "max_pages", "max_items", "lookback_days", *_SOURCE_DEFAULTS,
+    "gitlab_project", "hackerone_team", "tag_include", "tag_exclude",
+    "max_pages", "max_items", "lookback_days", *_SOURCE_DEFAULTS,
 }
 
 
@@ -307,6 +308,20 @@ def _validate_source(source: dict, config: dict, ids: set[str]) -> None:
     ):
         if not isinstance(source[key], str) or source[key] not in allowed:
             raise ValueError(err)
+    for tag_filter_key in ("tag_include", "tag_exclude"):
+        if tag_filter_key in source:
+            if source["kind"] != "tag":
+                raise ValueError(f"{tag_filter_key} requires kind = 'tag'")
+            raw_patterns = source[tag_filter_key]
+            if not isinstance(raw_patterns, list) or not raw_patterns or len(raw_patterns) > 100:
+                raise ValueError(f"Invalid source {tag_filter_key}")
+            for pattern in raw_patterns:
+                if not isinstance(pattern, str) or not pattern or len(pattern) > 500 or _CTL_RE.search(pattern):
+                    raise ValueError(f"Invalid source {tag_filter_key}")
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise ValueError(f"Invalid regex in source {tag_filter_key}") from exc
     if "hackerone_team" in source and source["kind"] != "hackerone":
         raise ValueError("hackerone_team requires kind = 'hackerone'")
     if source["kind"] == "hackerone":
@@ -342,8 +357,8 @@ def _validate_source(source: dict, config: dict, ids: set[str]) -> None:
     if request_urls:
         source["_request_urls"] = request_urls
     if "gitlab_project" in source:
-        if source["kind"] != "gitlab_issue":
-            raise ValueError("Comment configuration requires a GitLab issue source")
+        if source["kind"] not in {"gitlab_issue", "gitlab_mr"}:
+            raise ValueError("Comment configuration requires a GitLab issue or merge request source")
         from .comments import CommentError, _identity
 
         try:

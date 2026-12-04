@@ -295,7 +295,8 @@ def test_a_cited_source_with_a_damaged_saved_copy_reads_as_its_snapshot_or_missi
     prepared = store.prepare_candidate(row, update_analysis(), LATER)
     cited = next(s for s in prepared["packet"]["sources"] if s["url"] == "https://example.org/news/1")
     assert cited["snapshot"] == ("current" if kind == "blob" else "historical-analysis")
-    assert cited["passages"][-1]["text"] == BODY and not prepared["packet"]["missing_sources"]
+    content_passages = [p for p in cited["passages"] if not p.get("metadata")]
+    assert content_passages[-1]["text"] == BODY and not prepared["packet"]["missing_sources"]
     with store.db:
         store.db.execute("DELETE FROM analyses WHERE source_item_id=?", (old["editorial_item"],))
     missing = store.prepare_candidate(row, update_analysis(), LATER)["packet"]["missing_sources"]
@@ -342,7 +343,7 @@ def test_writer_source_keeps_the_text_its_writer_saw_and_short_sources_leave_roo
     assert url + "#note_1" in {s["url"] for s in prepared["candidate"]["sources"]}
     packet = {s["url"]: s["passages"] for s in prepared["packet"]["sources"]}
     assert len(packet) == 8
-    assert "".join(p["text"] for p in packet[url] if "author" not in p) == writer["title"] + writer["content"]
+    assert "".join(p["text"] for p in packet[url] if "author" not in p and not p.get("metadata")) == writer["title"] + writer["content"]
     assert [p["text"] for p in packet[url] if "author" in p] == [note["body"] for note in notes]
     assert "".join(p["text"] for p in packet[long_mirror["url"]]) == long_mirror["title"] + long_mirror["content"]
     assert sum(len(p["text"]) for passages in packet.values() for p in passages) <= source_packet.LIMITS["max_source_chars"]
@@ -377,8 +378,8 @@ def test_empty_title_and_body_are_not_review_evidence(store):
     assert prepared["packet"]["missing_sources"] and prepared["packet"]["sources"] == []
 
 
-def test_source_labels_are_bounded_packet_metadata_never_passages(store):
-    """Expose sanitized, bounded `labels` metadata on packet sources without leaking into passages."""
+def test_source_labels_and_state_emit_bounded_metadata_passage(store):
+    """Expose sanitized, bounded `labels` metadata on packet sources and a single bounded metadata passage."""
     overlong = "Severity::" + ("x" * 120)
     raw_labels = ["  Security \n", "Severity::medium", "<b>Tag</b>", "", "   ", overlong, *(f"extra-{n}" for n in range(35))]
     labeled = item(kind="gitlab_issue", url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/41412",
@@ -391,7 +392,10 @@ def test_source_labels_are_bounded_packet_metadata_never_passages(store):
     assert len(src["labels"]) == 28
     assert src["labels"][:3] == ["Security", "Severity::medium", "<b>Tag</b>"]
     assert len(src["labels"][3]) == 100 and src["labels"][3].startswith("Severity::")
-    assert all("Severity::" not in p["text"] and "<b>Tag</b>" not in p["text"] for p in src["passages"])
+    prose_passages = [p for p in src["passages"] if not p.get("metadata")]
+    meta_passages = [p for p in src["passages"] if p.get("metadata")]
+    assert all("Severity::" not in p["text"] and "<b>Tag</b>" not in p["text"] for p in prose_passages)
+    assert len(meta_passages) == 1 and "Severity::medium" in meta_passages[0]["text"] and "<b>Tag</b>" in meta_passages[0]["text"]
     assert review._packet_refs(prepared["packet"]) == {"S1", *(p["id"] for p in src["passages"])}
     excerpts = _writer_schema({"title": labeled["title"], "content": BODY, "labels": src["labels"],
                                "kind": "gitlab_issue", "authority": "development", "upstream_state": "opened"})

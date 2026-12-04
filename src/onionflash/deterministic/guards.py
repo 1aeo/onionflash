@@ -12,9 +12,13 @@ from .labels import (
 )
 from .prose import has_malformed_tor_version, has_shouting_caps
 from .sources import (
+    DIRAUTH_NICKNAMES,
+    DIRAUTH_NICKNAME_RE,
+    dirauth_user_set,
     is_official_release_announcement,
     is_trove_item,
     source_full_text,
+    tor_core_user_set,
 )
 from ..util import LIST_ARCHIVE_HOST, _url_host, canonical_url, has_unnegated_match, normalize_evidence
 
@@ -107,14 +111,93 @@ def plain_for_guard(text: str) -> str:
     return normalize_evidence(text).replace("n't", " not")
 
 
+_COND_CLAUSE_INTRO_RE = re.compile(r"\b(?:if|when|whenever|unless|whether)\b", re.IGNORECASE)
+_COND_PASSIVE_AUX_RE = re.compile(
+    r"\b(?:is|are|gets?|becomes?|were)\s+(?:(?:being|automatically|subsequently)\s+)*$",
+    re.IGNORECASE,
+)
+_COND_PASSIVE_WORDS = frozenset({"removed", "disabled", "revoked", "rotated", "dropped"})
+_COND_PRESENT_WORDS = frozenset({"removes", "disables", "revokes", "rotates", "deploys", "ships"})
+_COND_ENGINEERING_ANCHOR_RE = re.compile(
+    r"\b(?:tor|arti|0\.\d+|merg(?:e|ed|es|ing)|prs?|mrs?|commits?|committed|patch(?:es|ed|ing)?|releas(?:e|ed|es|ing))\b",
+    re.IGNORECASE,
+)
+_COND_RUNTIME_COMPONENT_NOUNS = (
+    r"relays?|dirauths?|authorit(?:y|ies)|clients?|bridges?|consensus(?:es)?|flags?|"
+    r"guards?|hsdirs?|circuits?|nodes?|peers?|caches?|descriptors?|services?|streams?"
+)
+_COND_RUNTIME_SUBJECT_RE = re.compile(
+    rf"\b(?:{_COND_RUNTIME_COMPONENT_NOUNS})\b"
+    r"(?:\s+(?:automatically|subsequently|also|now|always|silently|typically|generally|temporarily|immediately))*\s*$",
+    re.IGNORECASE,
+)
+_COND_COMMA_CLAUSE_VERB_RE = re.compile(
+    r"\b(?:is|are|was|were|has|have|had|can|could|will|would|may|might|should|must|"
+    r"does|do|did|gets?|becomes?|fails?|stalls?|crashes?|happens?|occurs?|persists?|"
+    r"expires?|restarts?|stops?|starts?|closes?|merges?|ships?|reported|closed|merged|shipped|failed|crashed|expired|occurred)\b",
+    re.IGNORECASE,
+)
+
+
+_COND_PREPOSITION_INTRO_RE = re.compile(
+    r"^\s*(?:in|on|at|for|from|by|with|without|under|over|during|after|before|among|between|via|per)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_conditional_runtime_done_verb(left_win: str, right_win: str, word: str) -> bool:
+    sent_left = re.split(r"(?:\.(?=\s|$)|[!?;\n])", left_win)[-1]
+    matches = list(_COND_CLAUSE_INTRO_RE.finditer(sent_left))
+    if not matches:
+        return False
+    intro = matches[-1]
+    after_conj = sent_left[intro.end() :]
+    if "," in after_conj:
+        if re.search(r",\s*(?:and|but|so|yet|while|whereas|however|then)\b", after_conj, re.IGNORECASE):
+            return False
+        before_comma, after_comma = after_conj.rsplit(",", 1)
+        before_comma = before_comma.lstrip(" ,")
+        if (
+            before_comma.strip()
+            and not re.match(r"^\s*(?:or|and)\b", after_comma, re.IGNORECASE)
+            and not re.match(
+                r"^\s*(?:is|are|gets?|becomes?|were|removes?|disables?|revokes?|rotates?|deploys?|ships?)\b",
+                after_comma,
+                re.IGNORECASE,
+            )
+            and (
+                _COND_COMMA_CLAUSE_VERB_RE.search(before_comma)
+                or (not _COND_PREPOSITION_INTRO_RE.match(before_comma) and len(before_comma.split()) >= 3)
+            )
+        ):
+            return False
+    cond_after = re.split(
+        r"(?:\.(?=\s|$)|[!?;\n,]|\b(?:while|whereas|because|since|although|though|and|but|or)\b)",
+        right_win,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    cond_clause = sent_left[intro.start() :] + word + cond_after
+    if _COND_ENGINEERING_ANCHOR_RE.search(cond_clause):
+        return False
+    low_word = word.casefold()
+    if low_word in _COND_PASSIVE_WORDS and _COND_PASSIVE_AUX_RE.search(after_conj):
+        return True
+    if low_word in _COND_PRESENT_WORDS and _COND_RUNTIME_SUBJECT_RE.search(after_conj):
+        return True
+    return False
+
+
 def is_excused_done_verb(text: str, start: int, end: int, word: str) -> bool:
-    """Return whether normalized `text[start:end]` (`word`) is modal/negated or descriptive dependency behavior."""
+    """Return whether normalized `text[start:end]` (`word`) is modal/negated, conditional runtime, or descriptive dependency behavior."""
     if _DONE_EXCUSED_PREFIX_RE.search(text[max(0, start - 90) : start]):
         return True
     left_win = text[max(0, start - 120) : start]
     clause_before = _DONE_CLAUSE_BOUNDARY_RE.split(left_win)[-1]
     right_win = text[end : min(len(text), end + 120)]
     clause_after = _DONE_CLAUSE_BOUNDARY_RE.split(right_win, 1)[0]
+    if _is_conditional_runtime_done_verb(left_win, right_win, word):
+        return True
     if word in {"disables", "removes", "ships"}:
         if _EXT_DEP_CORE_SUBJECT_RE.search(clause_before):
             return True
@@ -630,6 +713,225 @@ def release_labels_match_state(candidate: dict) -> bool:
     return candidate["state"] in {"released", "tagged"} or (candidate["category"] != "release" and "release" not in candidate["tags"])
 
 
+_DIRAUTH_CONTEXT_RE = re.compile(
+    r"(?:\b(?:dirauth|directory\s+authorit(?:y|ies)|authorit(?:y|ies)|v3ident)\b|^\s*dirauth:)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_DIRAUTH_ANAPHORIC_RELAY_CAND_RE = re.compile(
+    r"\b(?:the|this|that)\s+(?:(?:exit|guard|bridge)\s+)?relay\b",
+    re.IGNORECASE,
+)
+_DIRAUTH_SINGULAR_RELAY_PROOF_RE = re.compile(
+    r"\b(?:the|this|that|an?)\s+(?:(?:exit|guard|bridge)\s+)?relay\b",
+    re.IGNORECASE,
+)
+
+
+_NAMED_OTHER_RELAY_FOLLOW_RE = re.compile(
+    r"^\s+(?:`[A-Za-z0-9_.-]{2,}`|\"[A-Za-z0-9_.-]{2,}\"|'[A-Za-z0-9_.-]{2,}'|\$[0-9A-F]{16,40}\b"
+    r"|(?!(?:is|are|was|were|has|have|had|will|would|can|could|may|might|must|should|did|does|do|"
+    r"that|which|who|and|or|but|in|on|at|to|from|with|for|of|under|when|if)\b)[A-Z][A-Za-z0-9_.-]{2,}\b)"
+)
+
+
+def _has_dirauth_role_relabel(texts: tuple[str, ...], packet: dict | None, all_proof: str) -> bool:
+    sources = packet.get("sources") or () if isinstance(packet, dict) else ()
+    title_ctx = "\n".join(str(s.get("title") or "") for s in sources if isinstance(s, dict))
+    source_context = plain_for_guard(f"{title_ctx}\n{all_proof}")
+    if not _DIRAUTH_CONTEXT_RE.search(source_context):
+        return False
+    cand_plains = [plain_for_guard(t) for t in texts if isinstance(t, str) and t]
+    if not cand_plains:
+        return False
+    mentioned = {
+        m.group(0).casefold()
+        for blob in (*cand_plains, source_context)
+        for m in DIRAUTH_NICKNAME_RE.finditer(blob)
+    }
+    if not mentioned:
+        return False
+    if not _DIRAUTH_SINGULAR_RELAY_PROOF_RE.search(all_proof):
+        for raw, cand in zip((t for t in texts if isinstance(t, str) and t), cand_plains):
+            search_from = 0
+            for match in _DIRAUTH_ANAPHORIC_RELAY_CAND_RE.finditer(cand):
+                # Allow "the relay Alpha" when followed by a distinct non-dirauth relay identifier.
+                after_cand = cand[match.end() :]
+                raw_idx = raw.lower().find(match.group(0).lower(), search_from)
+                if raw_idx >= 0:
+                    search_from = raw_idx + len(match.group(0))
+                after_raw = raw[raw_idx + len(match.group(0)) :] if raw_idx >= 0 else after_cand
+                named_m = _NAMED_OTHER_RELAY_FOLLOW_RE.match(after_raw)
+                if named_m and named_m.group(0).strip(" `\"'").casefold() not in mentioned:
+                    continue
+                return True
+    for nick in mentioned:
+        esc = re.escape(nick)
+        app_pats = (
+            re.compile(rf"\b{esc}(?:\s+(?:is|was)\s+|,\s*|\s+)(?:an?\s+)?(?:(?:exit|guard|bridge)\s+)?relay\b", re.IGNORECASE),
+            re.compile(rf"\b(?:exit|guard|bridge)\s+relay\s+{esc}\b", re.IGNORECASE),
+        )
+        if any(pat.search(t) and not pat.search(all_proof) for pat in app_pats for t in cand_plains):
+            return True
+    return False
+
+
+_UNIVERSAL_SCOPE_NARROW_RE = re.compile(
+    r"\b(?:affects?\s+only|only\s+affects?|limited\s+to\s+only|only\s+impacts?|impacts?\s+only|"
+    r"(?:is|are)\s+not\s+affected|does\s+not\s+affect|do\s+not\s+affect)\b",
+    re.IGNORECASE,
+)
+_SCOPE_ATTRIBUTION_CUE_RE = re.compile(
+    r"\b(?:says|said|reports|reported|notes|noted|writes|wrote|claims|claimed|"
+    r"according\s+to|commenter|reproduce)\b",
+    re.IGNORECASE,
+)
+_COMMENT_NARROWING_RE = re.compile(
+    r"\b(?:only\s+on|only\s+affects?|not\s+on|not\s+affected|unaffected)\b",
+    re.IGNORECASE,
+)
+_AFFIRMATIVE_SCOPE_CAND_RE = re.compile(
+    r"\b(?:affects?\s+only|only\s+affects?|limited\s+to\s+only|only\s+impacts?|impacts?\s+only)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_SCOPE_CAND_RE = re.compile(
+    r"\b(?:(?:is|are)\s+not\s+affected|does\s+not\s+affect|do\s+not\s+affect)\b",
+    re.IGNORECASE,
+)
+_SCOPE_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*[;,]\s*|\s+\b(?:but|while|though|although|yet|whereas)\b\s*|"
+    r"\s+\band\b(?=\s+(?:(?!\band\b).){1,80}\b(?:not\s+(?:affected|on|in)|unaffected|does\s+not\s+affect|do\s+not\s+affect|only\s+(?:on|affects?|impacts?|in)|affects?\s+only|impacts?\s+only)\b)",
+    re.IGNORECASE,
+)
+_SETTLED_SCOPE_NARROW_RE = re.compile(
+    r"\b(?:only\s+(?:on|affects?|impacts?|in)|"
+    r"(?P<neg>(?:(?:is|are|was|were)\s+not\s+affected|does\s+not\s+affect|do\s+not\s+affect|not\s+affected|unaffected))|"
+    r"not\s+(?:on|in)\s+(?P<not_on_span>(?:(?!\b(?:but|while|though|although|yet|whereas)\b)[^.!?\n;,])+))",
+    re.IGNORECASE,
+)
+_SCOPE_TOKEN_STOPWORDS = frozenset({
+    "the", "and", "only", "not", "this", "that", "these", "those", "with", "from", "into",
+    "affect", "affects", "affected", "impact", "impacts", "impacted", "branch", "branches",
+    "release", "releases", "version", "versions", "issue", "crash", "relay", "relays",
+    "confirmed", "test", "tests", "yet", "for", "are", "was", "were", "or",
+})
+_TENTATIVE_FIRST_PERSON_NARROW_RE = re.compile(
+    r"\b(?:i\s+(?:can|could)\s+reproduce\b[^.!?\n]{0,80}\bonly\s+(?:on|in|with)\b"
+    r"|i\s+only\s+(?:see|reproduce|observe|hit|notice|ran\s+into)\b[^.!?\n]{0,40}\b(?:on|in|with)\b)",
+    re.IGNORECASE,
+)
+
+
+def _scope_tokens(text: str) -> set[str]:
+    return {
+        tok for tok in re.findall(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", text.casefold())
+        if len(tok) >= 2 and tok not in _SCOPE_TOKEN_STOPWORDS
+    }
+
+
+def _clause_supported_by_proof_clauses(
+    c_tokens: set[str],
+    *,
+    want_neg: bool,
+    proof_clauses: list[str],
+) -> bool:
+    for pc in proof_clauses:
+        pc_tokens = _scope_tokens(pc)
+        for m in _SETTLED_SCOPE_NARROW_RE.finditer(pc):
+            if (not_on_span := m.group("not_on_span")) is not None:
+                if want_neg and c_tokens and (_scope_tokens(not_on_span) & c_tokens):
+                    return True
+                continue
+            if m.group("neg") is not None:
+                if want_neg and (not c_tokens or (c_tokens & pc_tokens)):
+                    return True
+                continue
+            if not want_neg and (not c_tokens or (c_tokens & pc_tokens)):
+                return True
+    return False
+
+
+def _trusted_scope_supports_sentence(sent: str, trusted_proofs: list[str]) -> bool:
+    proof_clauses = [
+        c.strip()
+        for proof in trusted_proofs
+        for c in _SCOPE_CLAUSE_SPLIT_RE.split(proof)
+        if c and c.strip()
+    ]
+    if not proof_clauses:
+        return False
+    cand_clauses = [c.strip() for c in _SCOPE_CLAUSE_SPLIT_RE.split(sent) if c and c.strip() and _UNIVERSAL_SCOPE_NARROW_RE.search(c)]
+    if not cand_clauses:
+        return False
+    for clause in cand_clauses:
+        c_tokens = _scope_tokens(clause)
+        c_aff = bool(_AFFIRMATIVE_SCOPE_CAND_RE.search(clause))
+        c_neg = bool(_NEGATIVE_SCOPE_CAND_RE.search(clause))
+        if not c_aff and not c_neg:
+            return False
+        if c_aff and not _clause_supported_by_proof_clauses(c_tokens, want_neg=False, proof_clauses=proof_clauses):
+            return False
+        if c_neg and not _clause_supported_by_proof_clauses(c_tokens, want_neg=True, proof_clauses=proof_clauses):
+            return False
+    return True
+
+
+def _has_unattributed_commenter_scope_narrowing(texts: tuple[str, ...], packet: dict | None, prepared: dict) -> bool:
+    sources = packet.get("sources") or () if isinstance(packet, dict) else ()
+    if not sources or not all(
+        isinstance(s, dict) and s.get("kind") == "gitlab_issue" and s.get("authority") != "official"
+        for s in sources
+    ):
+        return False
+    prep = prepared if isinstance(prepared, dict) else {}
+    trusted_users = tor_core_user_set(prep.get("tor_core_users")) | dirauth_user_set(prep.get("dirauth_users"))
+    desc_parts: list[str] = []
+    trusted_parts: list[str] = []
+    untrusted_parts: list[str] = []
+    authors: set[str] = set()
+    for src in sources:
+        if isinstance(title := src.get("title"), str) and title:
+            desc_parts.append(title)
+        for p in src.get("passages") or ():
+            if isinstance(p, str):
+                if p:
+                    desc_parts.append(p)
+            elif isinstance(p, dict):
+                p_text = str(p.get("text") or "")
+                if "author" in p:
+                    author_raw = str(p.get("author") or "").strip().lstrip("@")
+                    if author_raw:
+                        authors.add(author_raw.casefold())
+                    if p_text:
+                        if author_raw.casefold() not in trusted_users or _TENTATIVE_FIRST_PERSON_NARROW_RE.search(p_text):
+                            untrusted_parts.append(p_text)
+                        else:
+                            trusted_parts.append(plain_for_guard(p_text))
+                elif p_text:
+                    desc_parts.append(p_text)
+    desc_proof = plain_for_guard("\n".join(desc_parts))
+    untrusted_proof = plain_for_guard("\n".join(untrusted_parts))
+    if not untrusted_proof or _COMMENT_NARROWING_RE.search(desc_proof) or not _COMMENT_NARROWING_RE.search(untrusted_proof):
+        return False
+    author_res = [
+        re.compile(rf"(?<![a-z0-9_-])@?{re.escape(a)}(?![a-z0-9_-])", re.IGNORECASE)
+        for a in authors
+        if len(a) >= 2
+    ]
+    for raw in texts:
+        if not isinstance(raw, str) or not raw:
+            continue
+        for raw_sent in re.split(r"(?<=[.!?])\s+|\n+", raw):
+            sent = plain_for_guard(raw_sent)
+            if not sent or not _UNIVERSAL_SCOPE_NARROW_RE.search(sent):
+                continue
+            if _SCOPE_ATTRIBUTION_CUE_RE.search(sent) or any(pat.search(sent) for pat in author_res):
+                continue
+            if trusted_parts and _trusted_scope_supports_sentence(sent, trusted_parts):
+                continue
+            return True
+    return False
+
+
 def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> list[str]:
     """Return `review_gate.HOLDS` reasons blocking publication, or `[]` when clean."""
     pkt = packet if packet is not None else prepared["packet"]
@@ -643,7 +945,9 @@ def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> 
         for source in sources
     )
     merged = plain_for_guard("\n".join(source["title"] for source in sources if source.get("kind") == "gitlab_mr" and source.get("upstream_state") == "merged"))
-    all_proof = plain_for_guard("\n".join(passage["text"] for source in sources for passage in source["passages"]))
+    all_proof = plain_for_guard("\n".join(
+        passage["text"] for source in sources for passage in source["passages"] if not passage.get("metadata")
+    ))
     if prepared.get("mode") == "update":
         if prior.get("confidence") == "confirmed" and "confirmed" not in limits["confidence"]:
             limits = {**limits, "confidence": [*limits["confidence"], "confirmed"]}
@@ -659,7 +963,7 @@ def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> 
         claimed = claimed_done_verbs(entry["text"]) if any(source.get("kind") == "gitlab_issue" for source, _ in cited_sources) else []
         proof = plain_for_guard("\n".join(
             passage["text"] for source, source_url in cited_sources for passage in source["passages"]
-            if (canonical_url(passage["url"]) if "url" in passage else source_url) in exact_urls
+            if not passage.get("metadata") and (canonical_url(passage["url"]) if "url" in passage else source_url) in exact_urls
         ))
         lead = plain_for_guard(entry["text"])
         texts = (entry["text"],)
@@ -716,6 +1020,8 @@ def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> 
             ("unsubstantiated_developer_role", not is_alert and has_unsubstantiated_developer_role(candidate, pkt, update=is_update) is not None),
             ("invented_count", not is_alert and _has_invented_scale_count(texts, all_proof)),
             ("ungrounded_delivery", not is_alert and _has_ungrounded_browser_delivery(texts, sources, all_proof)),
+            ("dirauth_role_relabel", not is_alert and _has_dirauth_role_relabel(texts, pkt, all_proof)),
+            ("unattributed_scope_narrowing", not is_alert and not is_update and _has_unattributed_commenter_scope_narrowing(texts, pkt, prepared)),
         )
         if held
     ]

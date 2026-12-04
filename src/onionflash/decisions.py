@@ -30,6 +30,7 @@ CODES = frozenset({
         "completed_action", "compromise_headline", "confirmed_source", "merge_state",
         "shouting_caps", "malformed_version", "untrusted_operator_claim", "trove_category",
         "release_state", "unsubstantiated_developer_role", "invented_count", "ungrounded_delivery",
+        "dirauth_role_relabel", "unattributed_scope_narrowing",
     )),
     *(f"failed.writer.{reason}" for reason in ("invalid_output", "evidence_too_short", "evidence_not_exact",
                                                "no_literal_evidence", "quoted_only_evidence", "invalid_input",
