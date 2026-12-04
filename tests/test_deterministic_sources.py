@@ -2069,3 +2069,34 @@ def test_tag_filter_config_validation_and_collector_skip_without_enrichment_call
     assert res_mixed["skipped"] == 3
     assert res_mixed["items"][0]["tag_enriched"] is True
     assert len(client_mixed.calls) == 2
+
+
+def test_metrics_alerts_and_tpa_team_item_classifiers():
+    """Identify `metrics-alerts` list items and `tpo/tpa/team` GitLab items without URL-spoofing false positives."""
+    from onionflash.deterministic.sources import is_metrics_alerts_item, is_tpa_team_item
+
+    ma_base = "https://lists.torproject.org/mailman3/hyperkitty/list/metrics-alerts@lists.torproject.org"
+    assert is_metrics_alerts_item({"url": f"{ma_base}/thread/ABC123/", "title": "Relays per Flag MEDIUM"}) is True
+    assert is_metrics_alerts_item({"url": f"{ma_base}/message/DEF456/", "title": "Something"}) is True
+    assert is_metrics_alerts_item({"url": ma_base.replace("@", "%40") + "/thread/XYZ/", "title": "Subject"}) is True
+    assert is_metrics_alerts_item({"url": "lists.torproject.org/mailman3/hyperkitty/list/metrics-alerts@lists.torproject.org/thread/1", "title": "Alert"}) is True
+    assert is_metrics_alerts_item({"url": "https://example.org/post", "title": "[metrics-alerts] Relays per country HIGH"}) is True
+    assert is_metrics_alerts_item({"url": "https://example.org/post", "title": "Re: [Metrics-Alerts] Sudden relay drop"}) is True
+    assert is_metrics_alerts_item({"url": "https://example.org/post", "title": "Fwd: [metrics-alerts] Collector Index Stale"}) is True
+
+    assert is_metrics_alerts_item({"url": "https://example.org/post", "title": "Note mentioning [metrics-alerts] inline"}) is False
+    assert is_metrics_alerts_item({"url": "https://lists.torproject.org/mailman3/hyperkitty/list/tor-dev@lists.torproject.org/thread/1", "title": "Proposal 372"}) is False
+    assert is_metrics_alerts_item({"url": f"https://evil.example/?next={ma_base}/thread/1", "title": "Spoofed"}) is False
+    assert is_metrics_alerts_item({}) is False
+    assert is_metrics_alerts_item(None) is False  # type: ignore[arg-type]
+
+    assert is_tpa_team_item({"url": "https://gitlab.torproject.org/tpo/tpa/team/-/issues/42824"}) is True
+    assert is_tpa_team_item({"url": "https://gitlab.torproject.org/tpo/tpa/team/-/work_items/42922"}) is True
+    assert is_tpa_team_item({"url": "https://gitlab.torproject.org/tpo/tpa/team/-/merge_requests/12"}) is True
+    assert is_tpa_team_item({"url": "gitlab.torproject.org/tpo/tpa/team/-/issues/42915"}) is True
+
+    assert is_tpa_team_item({"url": "https://gitlab.torproject.org/tpo/core/tor/-/issues/42824"}) is False
+    assert is_tpa_team_item({"url": "https://gitlab.torproject.org/tpo/tpa/other/-/issues/1"}) is False
+    assert is_tpa_team_item({"url": "https://evil.example/?u=https://gitlab.torproject.org/tpo/tpa/team/-/issues/1"}) is False
+    assert is_tpa_team_item({}) is False
+    assert is_tpa_team_item(None) is False  # type: ignore[arg-type]
