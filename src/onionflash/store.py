@@ -1231,29 +1231,38 @@ class Store:
             raise editorial.RetiredStory("Story is retired")
 
     def _release_duplicate_target(
-        self, row_cluster: str, exclude_id: str, verdict: dict,
+        self, row_cluster: str, exclude_id: str, verdict: dict, *, coverage: dict | None = None,
     ) -> tuple[str, dict] | None:
-        """Return `(dup_id, dup_obj)` when a skipped release mirror names a unique live released story."""
+        """Return `(dup_id, dup_obj)` when a skipped release mirror names or matches a unique live released story."""
         reason = ((verdict.get("criteria") or {}).get("new_information") or {}).get("reason")
         raw_refs: list[str] = []
         if isinstance(same_story := verdict.get("same_story"), str) and STORY_ID_RE.fullmatch(same_story):
             raw_refs.append(same_story)
         if isinstance(reason, str) and reason:
             raw_refs.extend(re.findall(r"\b[A-Za-z0-9_-]{1,64}\b", reason))
-        matches: list[tuple[str, dict]] = []
-        seen: set[str] = set()
-        for ref_id in raw_refs:
-            if ref_id in seen or ref_id == exclude_id or not STORY_ID_RE.fullmatch(ref_id):
-                continue
-            seen.add(ref_id)
-            if editorial.retired(self.db, story_id=ref_id) is not None:
-                continue
-            dup_row, dup_obj = self._load_story(ref_id)
-            if dup_row is None or dup_obj is None or dup_obj.get("state") != "released":
-                continue
-            dup_cluster = dup_row["cluster_key"]
-            if dup_cluster == row_cluster or candidate.release_story_key(dup_cluster, dup_obj) == row_cluster:
-                matches.append((ref_id, dup_obj))
+
+        def _matching_released(ref_ids: Iterable[str]) -> list[tuple[str, dict]]:
+            matches: list[tuple[str, dict]] = []
+            seen: set[str] = set()
+            for ref_id in ref_ids:
+                if ref_id in seen or ref_id == exclude_id or not STORY_ID_RE.fullmatch(ref_id):
+                    continue
+                seen.add(ref_id)
+                if editorial.retired(self.db, story_id=ref_id) is not None:
+                    continue
+                dup_row, dup_obj = self._load_story(ref_id)
+                if dup_row is None or dup_obj is None or dup_obj.get("state") != "released":
+                    continue
+                dup_cluster = dup_row["cluster_key"]
+                if dup_cluster == row_cluster or candidate.release_story_key(dup_cluster, dup_obj) == row_cluster:
+                    matches.append((ref_id, dup_obj))
+            return matches
+
+        matches = _matching_released(raw_refs)
+        if not matches and isinstance(coverage, dict) and isinstance(recent := coverage.get("recent"), list):
+            matches = _matching_released(
+                s["id"] for s in recent if isinstance(s, dict) and isinstance(s.get("id"), str)
+            )
         return matches[0] if len(matches) == 1 else None
 
     def add_citation(self, row: dict, story_id: str, observed: str) -> dict:
@@ -1409,7 +1418,11 @@ class Store:
                         if (
                             existing_row is not None
                             and existing_obj is not None
-                            and (story_id in ni_reason or verdict.get("same_story") == story_id)
+                            and (
+                                (mode == "update" and verdict.get("same_story") in (None, story_id))
+                                or story_id in ni_reason
+                                or verdict.get("same_story") == story_id
+                            )
                             and not editorial.is_locked(self.db, story_id)
                         ):
                             self._append_citation(story_id, existing_obj, item_source(item_obj))
@@ -1418,7 +1431,12 @@ class Store:
                             existing_row is None
                             and row_cluster.startswith("release:")
                             and item_obj.get("authority") == "official"
-                            and (dup := self._release_duplicate_target(row_cluster, story_id, verdict)) is not None
+                            and (
+                                dup := self._release_duplicate_target(
+                                    row_cluster, story_id, verdict, coverage=prepared.get("coverage"),
+                                )
+                            )
+                            is not None
                             and not editorial.is_locked(self.db, dup[0])
                         ):
                             self._append_citation(dup[0], dup[1], item_source(item_obj))
