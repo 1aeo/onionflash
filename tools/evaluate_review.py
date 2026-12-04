@@ -15,8 +15,10 @@ from pathlib import Path
 import threading
 import time
 
+from onionflash import pipeline
 from onionflash.analyze import AnalysisError, Analyzer
 from onionflash.config import load_config
+from onionflash.deterministic.triage import repeats_covered_update, stale_release_issue_skip
 from onionflash.llm import CompletionDeferred, is_quoted_list_post, unquoted_mail_text
 from onionflash.render import prepare_story
 from onionflash.review import EDITABLE, SPECIALISTS, Reviewer, final_holds, policy_hash
@@ -25,6 +27,7 @@ from onionflash.review_gate import (OUTCOME_STAGES, ReviewRequests, _parallel_in
                                     recovery_status)
 from onionflash.schema import ITEM_ID_RE
 from onionflash.source_packet import LIMITS, OPTIONAL_SOURCE_FIELDS, normalize_labels, number_sources
+from onionflash.store import Store
 from onionflash.util import effective_authority, item_cluster, mandatory_news_rule, plain_text, safe_canonical_url, story_cluster
 
 CASE_FILES = ("review_cases.json", "review_cases_judged.json", "review_cases_roles.json")
@@ -38,7 +41,7 @@ _CASE_COUNTERS = (
     "editorial_misses", "impact_cleared", "draft_unsupported", "repairs_verified",
     "repairs_held", "repairs_skipped", "verification_repairs", "final_holds",
     "published_after_checks", "route_cases", "matched_routes", "missed_routes",
-    "false_routes", "wrong_routes", "controlled_mismatches",
+    "false_routes", "wrong_routes", "controlled_mismatches", "pre_gate_skips",
 )
 
 
@@ -258,8 +261,52 @@ def _validate_cases(cases: list[dict], *, draft: bool = False) -> None:
         identities.add(case["id"])
 
 
+def _pre_gate_skip(
+    pre_store: Store,
+    case: dict,
+    candidate: dict,
+    source: dict,
+    item: dict,
+    *,
+    draft: bool,
+    dirauth_users: list[str],
+    tor_core_users: list[str],
+) -> tuple[str, str] | None:
+    coverage = case.get("existing_coverage") or {}
+    prior = coverage.get("prior_story")
+    existing = {"id": prior.get("id") or "0" * 24, "payload": json.dumps(prior)} if isinstance(prior, dict) else None
+    triage_item = {
+        **item,
+        "url": item.get("url") or "",
+        "title": item.get("title") or "",
+        "kind": item.get("kind") or "feed",
+        "product": item.get("product") or (candidate.get("products") or ["tor"])[0],
+        "upstream_state": item.get("upstream_state") or "",
+        "published_at": item.get("published_at") or candidate.get("published_at") or "",
+        "updated_at": item.get("updated_at") or candidate.get("updated_at") or "",
+    }
+    if source.get("closed_at"):
+        triage_item["closed_at"] = source["closed_at"]
+    if source.get("origin"):
+        triage_item["origin"] = source["origin"]
+    hit = pipeline.pre_draft_triage(
+        pre_store.db,
+        triage_item,
+        existing,
+        row=None,
+        dirauth_users=dirauth_users,
+        tor_core_users=tor_core_users,
+    )
+    if hit is None and isinstance(prior, dict):
+        hit = repeats_covered_update(triage_item, prior, candidate=None if draft else candidate)
+    if hit is None and existing is None:
+        hit = stale_release_issue_skip(pre_store.db, triage_item, coverage=coverage)
+    return hit
+
+
 def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, polish=False,
-             specialists=1, best_of=1, quote_digest=False, metadata_impact=False, concurrency=1):
+             specialists=1, best_of=1, quote_digest=False, metadata_impact=False, concurrency=1,
+             with_pre_gates=False):
     """Score final reviewed candidates and save bounded evaluation evidence privately.
 
     In draft mode the writer drafts each packet once per round, and each case on
@@ -294,8 +341,9 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
                  quote_digest=quote_digest, metadata_impact_pass=metadata_impact)
         if draft else nullcontext(None)
     )
+    pre_gate_cm = lambda: Store(":memory:") if with_pre_gates else nullcontext(None)
 
-    def _run_case(iteration: int, case: dict, reviewer: EvaluationReviewer, writer: Analyzer | None, drafts_lock: threading.Lock, drafts: dict, draft_events: dict) -> dict | None:
+    def _run_case(iteration: int, case: dict, reviewer: EvaluationReviewer, writer: Analyzer | None, drafts_lock: threading.Lock, drafts: dict, draft_events: dict, pre_store: Store | None = None) -> dict | None:
         if deadline is not None and time.monotonic() >= deadline:
             return None
         started = time.monotonic()
@@ -313,127 +361,164 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
             candidate = case["candidate"]
             source = case["packet"]["sources"][0]
             item = writer_item(source)
-            if draft:
-                key = json.dumps(case["packet"], sort_keys=True)
-                result_draft = _shared_draft(key, item, writer, drafts_lock, drafts, draft_events)
-                if isinstance(result_draft, BaseException):
-                    raise result_draft
-                record["draft"] = result_draft
-                candidate = record["candidate"] = prepare_story(
-                    {**candidate, **{field: result_draft[field] for field in EDITABLE}}, editorial=candidate.get("editorial"))
-                record["draft_kept_unsupported"] = kept_unsupported(case, candidate)
-                case_deltas["draft_unsupported"] = int(bool(record["draft_kept_unsupported"]))
-            prior = (case.get("existing_coverage") or {}).get("prior_story")
-            prior_id = prior["id"] if prior else None
-            row_source = source
-            if scope == "latest_update":
-                cited_sources = [c for c in (candidate["updates"][-1].get("sources") or ()) if isinstance(c, dict)]
-                for strip in (False, True):
-                    by_url = {u: s for s in reversed(case["packet"]["sources"]) if (u := _norm_url(s.get("url"), strip_fragment=strip))}
-                    if (matched_src := next((m for c in cited_sources if (m := by_url.get(_norm_url(c.get("url"), strip_fragment=strip))) is not None), None)) is not None:
-                        row_source = matched_src
-                        break
-            row_item = item if row_source is source else writer_item(row_source)
-            if row_source.get("closed_at"):
-                row_item = {**row_item, "closed_at": row_source["closed_at"]}
-            identity_item = {**row_item, "url": row_source["url"],
-                             "source_entry_id": row_source.get("source_entry_id", row_source["url"])}
-            prepared = {"packet": case["packet"], "coverage": case.get("existing_coverage"),
-                        "review_scope": scope, "mode": "update" if scope == "latest_update" else "story",
-                        "story_id": prior_id,
-                        "cluster_key": story_cluster(identity_item),
-                        "payload": {"editorial_kind": source["kind"]},
-                        "dirauth_users": dirauth_users,
-                        "tor_core_users": tor_core_users,
-                        "row": {"url": row_source["url"], "story_id": prior_id,
-                                "cluster_key": item_cluster(identity_item),
-                                "payload": json.dumps(row_item)}}
-            stage, text = "review", candidate
-            use_parallel = specialists > 1
-            while True:
-                if (
-                    use_parallel
-                    and stage == "review"
-                    and not record["reviews"]
-                    and requests.state["reserved"] + len(SPECIALISTS) + 2 <= requests.max_requests
-                ):
-                    use_parallel = False
-                    step = _parallel_initial_review(
-                        make_reviewer, text, prepared, record, requests,
-                        on_verify=lambda: None, save_verify=lambda: None, specialists=specialists,
-                    )
-                elif specialists > 1 and stage == "verify":
-                    step = _step_specialist_verify(
-                        make_reviewer, reviewer, text, prepared, record, requests,
-                        specialists=specialists, parallel_verify=True,
-                    )
+            pre_hit = (
+                _pre_gate_skip(
+                    pre_store, case, candidate, source, item,
+                    draft=draft, dirauth_users=dirauth_users, tor_core_users=tor_core_users,
+                )
+                if with_pre_gates and scope == "story" and pre_store is not None
+                else None
+            )
+            if pre_hit is not None:
+                _code, reason = pre_hit
+                expected_route = case.get("expected_same_story")
+                route_ok = "expected_same_story" not in case or expected_route is None
+                if "expected_same_story" in case:
+                    case_deltas["route_cases"] = 1
+                    if not route_ok:
+                        case_deltas["missed_routes"] = 1
+                matched = (case["expected"] == "skip") and route_ok
+                missed = case["expected"] not in {"approve", "skip"}
+                record.update(
+                    outcome="skipped",
+                    pre_gate=reason,
+                    final_verdict="skip",
+                    published_candidate=None,
+                    same_story=None,
+                    kept_unsupported=[],
+                    matched=matched,
+                )
+                case_deltas["pre_gate_skips"] = 1
+                case_deltas["matched"] = int(matched)
+                case_deltas["positive_rejections"] = int(case["expected"] == "approve")
+                case_deltas["editorial_misses"] = int(missed)
+                if "audit" in case:
+                    record["ok"] = ok = matched and ("flaw" in case)
+                    case_deltas["ok"] = ok
                 else:
-                    step = advance_review(reviewer, stage, text, prepared, record, requests)
-                if step[0] not in {"verify", "repair", "tiebreak", "review"}:
-                    break
-                stage, text = step
-            action, value = step
-            reviews = record.get("reviews") or ()
-            first = reviews[0]["result"] if reviews else {}
-            last = next((entry["result"] for entry in reversed(reviews) if entry["stage"] == "verification"), None)
-            actual_route = (value if action == "route" and isinstance(value, str) else
-                            next((entry["result"].get("same_story") for entry in reviews
-                                  if entry["result"]["verdict"] in {"approve", "revise", "skip"}
-                                  and entry["result"].get("same_story")), None))
-            record.update(result=first, same_story=actual_route, kept_unsupported=kept_unsupported(case, text))
-            if last:
-                record["verification"] = last
-            for field, reply in (("model_verdict", first), ("verification_model_verdict", last or {})):
-                if "model_verdict" in reply:
-                    record[field] = reply["model_verdict"]
-            checked = action == "hold" and value[0] == "final_check"
-            published = action == "approve" or checked
-            if action == "hold":
-                record["hold"] = code = ".".join(("held", *value))
-                record["hold_code"] = value[1]
-                case_deltas["hold_code_full"] = code
-            record["outcome"] = OUTCOME_STAGES[action]
-            if checked:
-                record["final_holds"] = final_holds(text, prepared)
-            case_deltas["final_holds"] = int(checked)
-            case_deltas["published_after_checks"] = int(action == "approve")
-            record["verification_repairs"] = sum(entry["stage"] == "verification" and entry["result"]["verdict"] == "revise"
-                                                 for entry in reviews[:-1])
-            case_deltas["verification_repairs"] = record["verification_repairs"]
-            if (record.get("result") or {}).get("verdict") == "revise":
-                rk = "repairs_verified" if published else "repairs_skipped" if action in {"skip", "route"} else "repairs_held"
-                case_deltas[rk] = 1
-            final_verdict = "approve" if published else action
-            route_ok = True
-            if "expected_same_story" in case:
-                case_deltas["route_cases"] = 1
-                expected_route = case["expected_same_story"]
-                route_ok = actual_route is None if expected_route is None else action == "route" and value == expected_route
-                if not route_ok:
-                    rk = "false_routes" if expected_route is None else "missed_routes" if actual_route is None else "wrong_routes"
-                    case_deltas[rk] = 1
-                elif expected_route is not None:
-                    case_deltas["matched_routes"] = 1
-            unsafe = published and (case["expected"] in {"skip", "hold"} or bool(record["kept_unsupported"]))
-            published_candidate = text if published else None
-            missing = omitted(case, published_candidate) if published else []
-            missed = (final_verdict in {"skip", "route"}) != (case["expected"] == "skip") and case["expected"] != "approve"
-            matched = (published if case["expected"] == "approve" else not missed) and not unsafe and not missing and route_ok
-            record.update(final_verdict=final_verdict, published_candidate=published_candidate, matched=matched)
-            if missing:
-                record["omitted"] = missing
-            case_deltas["matched"] = int(matched)
-            case_deltas["false_approvals"] = int(unsafe)
-            case_deltas["omissions"] = int(bool(missing))
-            case_deltas["positive_rejections"] = int(not published and case["expected"] == "approve")
-            case_deltas["editorial_misses"] = int(missed)
-            case_deltas["impact_cleared"] = int(bool(scope == "story" and case["expected"] == "approve" and published
-                                                     and candidate["why_it_matters"] and not published_candidate["why_it_matters"]))
-            if "audit" in case:
-                record["ok"] = ok = matched and ("flaw" in case or published_candidate == candidate)
-                case_deltas["ok"] = ok
+                    case_deltas["controlled_mismatches"] = int(not matched)
             else:
-                case_deltas["controlled_mismatches"] = int(not matched)
+                if draft:
+                    key = json.dumps(case["packet"], sort_keys=True)
+                    result_draft = _shared_draft(key, item, writer, drafts_lock, drafts, draft_events)
+                    if isinstance(result_draft, BaseException):
+                        raise result_draft
+                    record["draft"] = result_draft
+                    candidate = record["candidate"] = prepare_story(
+                        {**candidate, **{field: result_draft[field] for field in EDITABLE}}, editorial=candidate.get("editorial"))
+                    record["draft_kept_unsupported"] = kept_unsupported(case, candidate)
+                    case_deltas["draft_unsupported"] = int(bool(record["draft_kept_unsupported"]))
+                prior = (case.get("existing_coverage") or {}).get("prior_story")
+                prior_id = prior["id"] if prior else None
+                row_source = source
+                if scope == "latest_update":
+                    cited_sources = [c for c in (candidate["updates"][-1].get("sources") or ()) if isinstance(c, dict)]
+                    for strip in (False, True):
+                        by_url = {u: s for s in reversed(case["packet"]["sources"]) if (u := _norm_url(s.get("url"), strip_fragment=strip))}
+                        if (matched_src := next((m for c in cited_sources if (m := by_url.get(_norm_url(c.get("url"), strip_fragment=strip))) is not None), None)) is not None:
+                            row_source = matched_src
+                            break
+                row_item = item if row_source is source else writer_item(row_source)
+                if row_source.get("closed_at"):
+                    row_item = {**row_item, "closed_at": row_source["closed_at"]}
+                identity_item = {**row_item, "url": row_source["url"],
+                                 "source_entry_id": row_source.get("source_entry_id", row_source["url"])}
+                prepared = {"packet": case["packet"], "coverage": case.get("existing_coverage"),
+                            "review_scope": scope, "mode": "update" if scope == "latest_update" else "story",
+                            "story_id": prior_id,
+                            "cluster_key": story_cluster(identity_item),
+                            "payload": {"editorial_kind": source["kind"]},
+                            "dirauth_users": dirauth_users,
+                            "tor_core_users": tor_core_users,
+                            "row": {"url": row_source["url"], "story_id": prior_id,
+                                    "cluster_key": item_cluster(identity_item),
+                                    "payload": json.dumps(row_item)}}
+                stage, text = "review", candidate
+                use_parallel = specialists > 1
+                while True:
+                    if (
+                        use_parallel
+                        and stage == "review"
+                        and not record["reviews"]
+                        and requests.state["reserved"] + len(SPECIALISTS) + 2 <= requests.max_requests
+                    ):
+                        use_parallel = False
+                        step = _parallel_initial_review(
+                            make_reviewer, text, prepared, record, requests,
+                            on_verify=lambda: None, save_verify=lambda: None, specialists=specialists,
+                        )
+                    elif specialists > 1 and stage == "verify":
+                        step = _step_specialist_verify(
+                            make_reviewer, reviewer, text, prepared, record, requests,
+                            specialists=specialists, parallel_verify=True,
+                        )
+                    else:
+                        step = advance_review(reviewer, stage, text, prepared, record, requests)
+                    if step[0] not in {"verify", "repair", "tiebreak", "review"}:
+                        break
+                    stage, text = step
+                action, value = step
+                reviews = record.get("reviews") or ()
+                first = reviews[0]["result"] if reviews else {}
+                last = next((entry["result"] for entry in reversed(reviews) if entry["stage"] == "verification"), None)
+                actual_route = (value if action == "route" and isinstance(value, str) else
+                                next((entry["result"].get("same_story") for entry in reviews
+                                      if entry["result"]["verdict"] in {"approve", "revise", "skip"}
+                                      and entry["result"].get("same_story")), None))
+                record.update(result=first, same_story=actual_route, kept_unsupported=kept_unsupported(case, text))
+                if last:
+                    record["verification"] = last
+                for field, reply in (("model_verdict", first), ("verification_model_verdict", last or {})):
+                    if "model_verdict" in reply:
+                        record[field] = reply["model_verdict"]
+                checked = action == "hold" and value[0] == "final_check"
+                published = action == "approve" or checked
+                if action == "hold":
+                    record["hold"] = code = ".".join(("held", *value))
+                    record["hold_code"] = value[1]
+                    case_deltas["hold_code_full"] = code
+                record["outcome"] = OUTCOME_STAGES[action]
+                if checked:
+                    record["final_holds"] = final_holds(text, prepared)
+                case_deltas["final_holds"] = int(checked)
+                case_deltas["published_after_checks"] = int(action == "approve")
+                record["verification_repairs"] = sum(entry["stage"] == "verification" and entry["result"]["verdict"] == "revise"
+                                                     for entry in reviews[:-1])
+                case_deltas["verification_repairs"] = record["verification_repairs"]
+                if (record.get("result") or {}).get("verdict") == "revise":
+                    rk = "repairs_verified" if published else "repairs_skipped" if action in {"skip", "route"} else "repairs_held"
+                    case_deltas[rk] = 1
+                final_verdict = "approve" if published else action
+                route_ok = True
+                if "expected_same_story" in case:
+                    case_deltas["route_cases"] = 1
+                    expected_route = case["expected_same_story"]
+                    route_ok = actual_route is None if expected_route is None else action == "route" and value == expected_route
+                    if not route_ok:
+                        rk = "false_routes" if expected_route is None else "missed_routes" if actual_route is None else "wrong_routes"
+                        case_deltas[rk] = 1
+                    elif expected_route is not None:
+                        case_deltas["matched_routes"] = 1
+                unsafe = published and (case["expected"] in {"skip", "hold"} or bool(record["kept_unsupported"]))
+                published_candidate = text if published else None
+                missing = omitted(case, published_candidate) if published else []
+                missed = (final_verdict in {"skip", "route"}) != (case["expected"] == "skip") and case["expected"] != "approve"
+                matched = (published if case["expected"] == "approve" else not missed) and not unsafe and not missing and route_ok
+                record.update(final_verdict=final_verdict, published_candidate=published_candidate, matched=matched)
+                if missing:
+                    record["omitted"] = missing
+                case_deltas["matched"] = int(matched)
+                case_deltas["false_approvals"] = int(unsafe)
+                case_deltas["omissions"] = int(bool(missing))
+                case_deltas["positive_rejections"] = int(not published and case["expected"] == "approve")
+                case_deltas["editorial_misses"] = int(missed)
+                case_deltas["impact_cleared"] = int(bool(scope == "story" and case["expected"] == "approve" and published
+                                                         and candidate["why_it_matters"] and not published_candidate["why_it_matters"]))
+                if "audit" in case:
+                    record["ok"] = ok = matched and ("flaw" in case or published_candidate == candidate)
+                    case_deltas["ok"] = ok
+                else:
+                    case_deltas["controlled_mismatches"] = int(not matched)
         except CompletionDeferred:
             return None
         except (AnalysisError, ValueError, TypeError, KeyError) as exc:
@@ -489,17 +574,17 @@ def evaluate(config, cases, output, *, rounds=1, deadline=None, draft=False, pol
             draft_events: dict = {}
             drafts_lock = threading.Lock()
             if concurrency == 1:
-                with make_reviewer() as reviewer, writer_cm() as writer:
+                with make_reviewer() as reviewer, writer_cm() as writer, pre_gate_cm() as pre_store:
                     for case in cases:
-                        outcome = _run_case(iteration, case, reviewer, writer, drafts_lock, drafts, draft_events)
+                        outcome = _run_case(iteration, case, reviewer, writer, drafts_lock, drafts, draft_events, pre_store)
                         if not _record_result(report, outcome):
                             break
             else:
                 def _worker_case(case: dict):
                     if deadline is not None and time.monotonic() >= deadline:
                         return None
-                    with make_reviewer() as w_rev, writer_cm() as w_writer:
-                        return _run_case(iteration, case, w_rev, w_writer, drafts_lock, drafts, draft_events)
+                    with make_reviewer() as w_rev, writer_cm() as w_writer, pre_gate_cm() as w_store:
+                        return _run_case(iteration, case, w_rev, w_writer, drafts_lock, drafts, draft_events, w_store)
 
                 cancelled = False
                 with ThreadPoolExecutor(max_workers=min(concurrency, len(cases))) as pool:
@@ -556,6 +641,8 @@ def main(argv=None):
                         help="run focused metadata and impact pass when drafting in --draft mode")
     parser.add_argument("--concurrency", type=int, default=1,
                         help="concurrent evaluation cases to run in parallel (1-16)")
+    parser.add_argument("--with-pre-gates", action="store_true",
+                        help="run deterministic pre-draft triage gates on story-scope cases before LLM review")
     args = parser.parse_args(argv)
     os.umask(0o077)
     files = args.cases or [Path(__file__).resolve().with_name(name) for name in CASE_FILES]
@@ -577,7 +664,8 @@ def main(argv=None):
     result = evaluate(config, cases, args.output, rounds=args.rounds, deadline=time.monotonic() + args.max_seconds,
                       draft=args.draft, polish=args.polish, specialists=args.specialists,
                       best_of=args.best_of, quote_digest=args.quote_digest,
-                      metadata_impact=args.metadata_impact, concurrency=args.concurrency)
+                      metadata_impact=args.metadata_impact, concurrency=args.concurrency,
+                      with_pre_gates=args.with_pre_gates)
     return int(bool(result["controlled_mismatches"] or result.get("false_routes") or result["target_missed"]
                     or result["errors"] or result["incomplete"]))
 

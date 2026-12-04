@@ -1405,3 +1405,150 @@ def test_evaluate_parallel_preserves_shared_writer_errors_deadline_summary_and_s
         "clean": {"cases": 10, "ok": 10, "unique": 10},
     }
     assert module._judged_metrics(judged_a)["target_missed"] == module._judged_metrics(judged_b)["target_missed"] == ["catch", "badge_misuse", "overclaim"]
+
+
+def test_evaluate_with_pre_gates_skips_before_llm_and_preserves_default(evaluation, tmp_path, monkeypatch):
+    """Skip deterministic pre-gate story items without LLM calls under `--with-pre-gates` while preserving defaults."""
+    module, config = evaluation
+    config["llm"].update(base_url="https://model.example/v1", api_key_env="REVIEW_TEST_KEY")
+    monkeypatch.setenv("REVIEW_TEST_KEY", "synthetic-fixture-value")
+
+    repeat_case = copy.deepcopy(BY_ID["unchanged-existing-update"])
+    plumbing_case = copy.deepcopy(BY_ID["incremental-arti-relay-drain-rate-merge"])
+    approve_case = copy.deepcopy(BY_ID["bastet-corrected"])
+    update_case = copy.deepcopy(BY_ID["update-fix-merged"])
+
+    # Candidate-level repeat when item alone differs slightly but candidate updates repeat prior_story.
+    cand_repeat_case = copy.deepcopy(repeat_case)
+    cand_repeat_case["id"] = "candidate-repeats-prior-story"
+    cand_repeat_case["candidate"]["updates"] = [{
+        "at": DATE,
+        "text": "A report describes a crash caused by malformed relay protocol tokens.",
+        "sources": [{"url": cand_repeat_case["packet"]["sources"][0]["url"], "title": "Update"}],
+    }]
+    cand_repeat_case["packet"]["sources"][0]["title"] = "Protocol-parser crash report"
+    cand_repeat_case["packet"]["sources"][0]["passages"] = [
+        {"id": "S1:P1", "text": "Protocol-parser crash report"},
+        {"id": "S1:P2", "text": "Monitoring this."},
+    ]
+
+    # Synthetic packet with omitted optional item fields must not fail pre-gate reconstruction.
+    sparse_case = {
+        "id": "sparse-pre-gate-ack",
+        "scope": "story",
+        "expected": "skip",
+        "candidate": {
+            "id": "f" * 24,
+            "title": "Thanks!",
+            "summary": "Thanks!",
+            "why_it_matters": "",
+            "category": "network",
+            "priority": "normal",
+            "confidence": "reported",
+            "state": "developing",
+            "products": ["tor"],
+            "tags": ["network"],
+            "published_at": DATE,
+            "updated_at": DATE,
+            "sources": [{"url": "https://example.org/sparse", "title": "Sparse"}],
+            "updates": [],
+        },
+        "packet": {
+            "sources": [{
+                "id": "S1",
+                "url": "https://example.org/sparse",
+                "title": "Re: test",
+                "passages": [{"id": "S1:P1", "text": "Re: test"}, {"id": "S1:P2", "text": "Thanks!"}],
+            }],
+            "missing_sources": [],
+            "truncated": False,
+        },
+        "existing_coverage": {"prior_story": None, "recent": [], "truncated": False},
+    }
+
+    review_calls = []
+    draft_calls = []
+
+    class _CountingRev(_ClientBase):
+        last_decoded = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def review(self, cand, packet, *, coverage=None, verification=False, update=False, on_request=None, **_kw):
+            if on_request:
+                on_request(1)
+            review_calls.append((cand["title"], update))
+            return verdict("approve", update=update)
+
+    def _counting_draft(incoming, _prior=None):
+        draft_calls.append(incoming["title"])
+        return analysis(title=incoming["title"], summary="Draft summary.", why_it_matters="", evidence=[incoming["title"]])
+
+    monkeypatch.setattr(module, "EvaluationReviewer", _CountingRev)
+    monkeypatch.setattr(module, "Analyzer", Writer.cls_for(_counting_draft))
+
+    # 1) Default with_pre_gates=False runs LLM review on every case.
+    default_out = tmp_path / "default.jsonl"
+    default_res = module.evaluate(config, [repeat_case, plumbing_case], default_out)
+    assert default_res["pre_gate_skips"] == 0
+    assert len(review_calls) == 4  # 2 cases x (initial + verification)
+
+    # 2) with_pre_gates=True skips story pre-gate items without LLM calls, while leaving clean story and latest_update intact.
+    review_calls.clear()
+    pre_out = tmp_path / "pre_gates.jsonl"
+    pre_res = module.evaluate(
+        config,
+        [repeat_case, plumbing_case, approve_case, update_case, cand_repeat_case, sparse_case],
+        pre_out,
+        with_pre_gates=True,
+    )
+    assert pre_res["pre_gate_skips"] == 4
+    assert pre_res["matched"] == 6
+    assert pre_res["errors"] == 0
+    assert pre_res["controlled_mismatches"] == 0
+    assert len(review_calls) == 4  # only approve_case and update_case ran initial + verification
+
+    rows = {r["case"]: r for r in map(json.loads, pre_out.read_text().splitlines()[:-1])}
+    for skipped_id in (repeat_case["id"], plumbing_case["id"], cand_repeat_case["id"], sparse_case["id"]):
+        rec = rows[skipped_id]
+        assert rec["outcome"] == "skipped"
+        assert isinstance(rec["pre_gate"], str) and rec["pre_gate"]
+        assert rec["final_verdict"] == "skip"
+        assert rec["review_request_count"] == 0
+        assert rec["matched"] is True
+
+    # 3) Concurrent + draft mode with_pre_gates=True skips before writer.analyze().
+    review_calls.clear()
+    draft_calls.clear()
+    par_pre_out = tmp_path / "par_pre_gates.jsonl"
+    par_pre_res = module.evaluate(
+        config,
+        [plumbing_case, approve_case],
+        par_pre_out,
+        draft=True,
+        concurrency=2,
+        with_pre_gates=True,
+    )
+    assert par_pre_res["pre_gate_skips"] == 1
+    assert par_pre_res["errors"] == 0
+    assert draft_calls == [approve_case["packet"]["sources"][0]["title"]]
+
+    # 4) CLI --with-pre-gates forwards to evaluate(..., with_pre_gates=True).
+    seen_opts = []
+    monkeypatch.setattr(module, "load_config", lambda _: config)
+    monkeypatch.setattr(
+        module,
+        "evaluate",
+        lambda _cfg, cs, _out, **opt: seen_opts.append(opt["with_pre_gates"]) or {
+            "controlled_mismatches": 0, "target_missed": [], "errors": 0, "incomplete": False,
+        },
+    )
+    cfg_path = write_toml(tmp_path, '[llm]\nbase_url = "https://model.example/v1"\n')
+    cases_path = Path(__file__).resolve().parents[1] / "tools/review_cases.json"
+    assert module.main(["--config", str(cfg_path), "--cases", str(cases_path), "--output", str(tmp_path / "cli1.jsonl")]) == 0
+    assert module.main([
+        "--config", str(cfg_path), "--cases", str(cases_path),
+        "--output", str(tmp_path / "cli2.jsonl"), "--with-pre-gates",
+    ]) == 0
+    assert seen_opts == [False, True]
