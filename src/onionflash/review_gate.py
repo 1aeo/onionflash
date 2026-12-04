@@ -88,6 +88,8 @@ HOLDS = {
     "trove_category": "a verified TROVE advisory must be categorized as security",
     "invented_count": "the candidate states a large scale count absent from its sources",
     "ungrounded_delivery": "the candidate claims downstream product delivery unsupported by its sources",
+    "dirauth_role_relabel": "the candidate relabels a directory authority as a generic relay",
+    "unattributed_scope_narrowing": "the candidate states an unattributed commenter scope narrowing as settled fact",
 }
 
 

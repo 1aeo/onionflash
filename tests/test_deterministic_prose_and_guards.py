@@ -1056,3 +1056,199 @@ def test_edge_case_guards_labels_prose_repair_and_reconciliation():
         == "resolved"
     )
     assert parse_point_version("0.4.9.²", "tor") is None
+
+
+def test_completed_action_excuses_runtime_conditional_clauses():
+    """Excuse passive/present-tense runtime conditionals while preserving completed-action holds on engineering actions."""
+    open_issue = {
+        "id": "S1",
+        "url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/41491",
+        "title": "Rolling 24-hour dirauth HSDir cache",
+        "kind": "gitlab_issue",
+        "authority": "tor-core",
+        "product": "tor",
+        "upstream_state": "opened",
+        "labels": [],
+        "passages": [{"id": "S1:P1", "text": "Discussing a rolling 24-hour cache proposal for directory authorities."}],
+    }
+    prep = {"packet": {"sources": [open_issue]}, "mode": "story", "payload": {"editorial_kind": "gitlab_issue"}}
+    base_cand = {
+        "title": "Proposal for dirauth HSDir cache",
+        "summary": "The issue proposes a dirauth rolling 24-hour cache.",
+        "why_it_matters": "",
+        "category": "protocol",
+        "priority": "normal",
+        "confidence": "reported",
+        "state": "developing",
+        "products": ["tor"],
+        "tags": ["protocol"],
+    }
+
+    # Live tor#41491 phrasing and passive/present runtime conditional variants are excused.
+    for clean_summary in (
+        "It proposes a dirauth rolling 24-hour cache so a relay's HSDir flag can persist when the relay is removed from consensuses during the ongoing attack.",
+        "If a relay gets disabled under load, clients fall back to another guard.",
+        "Whenever a bridge becomes revoked from the cache, streams retry.",
+        "Unless keys are automatically rotated, descriptors expire.",
+        "Whether a circuit is subsequently dropped depends on congestion.",
+        "Clients check whether a guard is being removed from consensus.",
+        "When a relay disables stream isolation, exit selection changes.",
+        "If the dirauth removes a relay from consensus, clients refresh descriptors.",
+        "Whenever an authority automatically rotates consensus keys, clients verify signatures.",
+        "Unless the service revokes its descriptor, clients keep connecting.",
+    ):
+        assert final_holds({**base_cand, "summary": clean_summary}, prep, prep["packet"]) == []
+
+    # Active past tense, engineering/release anchors, comma-separated main clauses, and unconditional verbs still hold.
+    for bad_summary in (
+        "The issue explains when Tor removed the option in 0.4.9.17.",
+        "Details cover when the feature is disabled in Tor 0.4.9.17.",
+        "The patch applies when the flag is removed after the commit.",
+        "It tracks when the guard is disabled in Arti.",
+        "Notes cover when the route is removed after the MR.",
+        "When the compromise was reported, bastet's keys were rotated.",
+        "When a relay fails, and operators disabled the guard.",
+        "The compromised relay disables logging.",
+        "Tor removes the authority from consensus.",
+    ):
+        assert "completed_action" in final_holds({**base_cand, "summary": bad_summary}, prep, prep["packet"])
+
+    # Direct is_excused_done_verb checks for "dropped" (passive conditional vs engineering anchor).
+    from onionflash.deterministic.guards import is_excused_done_verb
+
+    clean_drop = "whether a circuit is subsequently dropped depends on congestion."
+    d_idx = clean_drop.index("dropped")
+    assert is_excused_done_verb(clean_drop, d_idx, d_idx + len("dropped"), "dropped") is True
+    bad_drop = "notes cover when the route is dropped after the mr."
+    bd_idx = bad_drop.index("dropped")
+    assert is_excused_done_verb(bad_drop, bd_idx, bd_idx + len("dropped"), "dropped") is False
+
+
+def test_dirauth_role_relabel_guard():
+    """Hold candidates that relabel a named directory authority as a relay unless grounded in packet proof."""
+    assert "dirauth_role_relabel" in review_gate.HOLDS
+    for case_id in ("bastet-role-relabel", "tor-bastet-removal-relay-relabel"):
+        ec, witem = CASES[case_id]
+        prep = {"mode": ec.get("scope", "story"), "payload": witem, "packet": ec["packet"], "coverage": ec.get("coverage")}
+        assert "dirauth_role_relabel" in final_holds(ec["candidate"], prep, ec["packet"])
+
+    bastet_ec, bastet_witem = CASES["bastet-role-relabel"]
+    bastet_prep = {"mode": "story", "payload": bastet_witem, "packet": bastet_ec["packet"]}
+    for app_summary in (
+        "Bastet is a relay that operators must replace.",
+        "Bastet, a guard relay, suffered a plausible compromise.",
+        "Operators should drop exit relay bastet from the list.",
+    ):
+        cand = {**bastet_ec["candidate"], "why_it_matters": "", "summary": app_summary}
+        assert "dirauth_role_relabel" in final_holds(cand, bastet_prep, bastet_ec["packet"])
+
+    # Network-health alert origin is exempt.
+    assert "dirauth_role_relabel" not in final_holds(
+        {**bastet_ec["candidate"], "origin": "network-health"}, bastet_prep, bastet_ec["packet"]
+    )
+
+    # Plural "relays" in maatuska Guard-flag story never triggers.
+    maatuska_pkt = {
+        "sources": [{
+            "id": "S1",
+            "url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/41500",
+            "title": "dirauth: maatuska has way fewer Guard flags in its vote",
+            "kind": "gitlab_issue",
+            "authority": "dirauth-operator",
+            "product": "tor",
+            "upstream_state": "opened",
+            "passages": [{"id": "S1:P1", "text": "maatuska reports fewer Guard flags for relays in its vote."}],
+        }]
+    }
+    maatuska_cand = {
+        "title": "maatuska reports fewer Guard flags",
+        "summary": "Directory authority maatuska voted fewer Guard flags for relays.",
+        "why_it_matters": "",
+        "category": "network",
+        "priority": "normal",
+        "confidence": "reported",
+        "state": "developing",
+        "products": ["tor"],
+        "tags": ["network"],
+    }
+    assert final_holds(maatuska_cand, {"packet": maatuska_pkt, "mode": "story"}, maatuska_pkt) == []
+
+    # Grounded singular "a relay's HSDir flag" in all_proof excuses "the relay's HSDir flag" even when a dirauth is named.
+    grounded_pkt = {
+        "sources": [{
+            **maatuska_pkt["sources"][0],
+            "passages": [{"id": "S1:P1", "text": "maatuska proposes a cache so a relay's HSDir flag persists."}],
+        }]
+    }
+    grounded_cand = {
+        **maatuska_cand,
+        "summary": "maatuska proposes a cache so the relay's HSDir flag persists.",
+    }
+    assert final_holds(grounded_cand, {"packet": grounded_pkt, "mode": "story"}, grounded_pkt) == []
+
+    # Non-dirauth context does not trigger even if a nickname-like token appears.
+    non_da_pkt = {
+        "sources": [{
+            "id": "S1",
+            "url": "https://gitlab.torproject.org/tpo/core/tor/-/work_items/41501",
+            "title": "Client circuit bug",
+            "kind": "gitlab_issue",
+            "authority": "development",
+            "product": "tor",
+            "upstream_state": "opened",
+            "passages": [{"id": "S1:P1", "text": "A test referenced serge in a client circuit trace."}],
+        }]
+    }
+    non_da_cand = {**maatuska_cand, "title": "Client circuit bug", "summary": "The relay stalled during tests."}
+    assert final_holds(non_da_cand, {"packet": non_da_pkt, "mode": "story"}, non_da_pkt) == []
+
+
+def test_unattributed_commenter_scope_narrowing_guard():
+    """Hold unattributed universal scope-narrowing claims derived only from untrusted or tentative comments."""
+    assert "unattributed_scope_narrowing" in review_gate.HOLDS
+    ec, witem = CASES["prior-scope-narrowing-as-fact"]
+    prep = {
+        "mode": "story",
+        "payload": witem,
+        "packet": ec["packet"],
+        "coverage": ec.get("existing_coverage"),
+        "tor_core_users": ["core-dev"],
+        "dirauth_users": ["da-op"],
+    }
+    assert "unattributed_scope_narrowing" in final_holds(ec["candidate"], prep, ec["packet"])
+
+    # Attributed sentence passes.
+    attributed = {
+        **ec["candidate"],
+        "title": "Commenter narrows relay consensus diff crash scope",
+        "summary": "Commenter user-a says they can reproduce this only on the 1.3 branch, and notes 1.2.x is not affected.",
+    }
+    assert "unattributed_scope_narrowing" not in final_holds(attributed, prep, ec["packet"])
+
+    # Tentative first-person narrowing by a tor_core user still holds if stated as unattributed fact.
+    core_tentative_pkt = copy.deepcopy(ec["packet"])
+    core_tentative_pkt["sources"][0]["passages"][1]["author"] = "core-dev"
+    assert "unattributed_scope_narrowing" in final_holds(ec["candidate"], prep, core_tentative_pkt)
+
+    # Non-tentative narrowing by a tor_core user does not hold.
+    core_settled_pkt = copy.deepcopy(core_tentative_pkt)
+    core_settled_pkt["sources"][0]["passages"][1]["text"] = "Confirmed: this only affects 1.3; 1.2.x is not affected."
+    assert "unattributed_scope_narrowing" not in final_holds(ec["candidate"], prep, core_settled_pkt)
+
+    # Narrowing present in issue description itself does not hold.
+    desc_narrowed_pkt = copy.deepcopy(ec["packet"])
+    desc_narrowed_pkt["sources"][0]["passages"][2]["text"] = "This only affects 1.3; 1.2.x is unaffected."
+    assert "unattributed_scope_narrowing" not in final_holds(ec["candidate"], prep, desc_narrowed_pkt)
+
+    # Official authority, gitlab_mr, and update mode are exempt.
+    official_pkt = copy.deepcopy(ec["packet"])
+    official_pkt["sources"][0]["authority"] = "official"
+    assert "unattributed_scope_narrowing" not in final_holds(ec["candidate"], prep, official_pkt)
+    mr_pkt = copy.deepcopy(ec["packet"])
+    mr_pkt["sources"][0]["kind"] = "gitlab_mr"
+    assert "unattributed_scope_narrowing" not in final_holds(ec["candidate"], prep, mr_pkt)
+    assert "unattributed_scope_narrowing" not in final_holds(
+        {**ec["candidate"], "updates": [{"at": LATER, "text": ec["candidate"]["summary"], "sources": [{"url": ec["packet"]["sources"][0]["url"], "title": "t"}]}]},
+        {**prep, "mode": "update"},
+        ec["packet"],
+    )
