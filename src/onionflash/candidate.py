@@ -750,8 +750,26 @@ def associate(db, row: dict) -> tuple[dict | None, str | None]:
         legacy, _ = _lookup_story(db, cluster_key=cluster)
         if legacy is not None:
             public = _decode_payload(legacy["payload"])
-            if isinstance(public, dict) and story_cites_item(public, item.get("id"), item.get("url")):
-                return legacy, "source"
+            if isinstance(public, dict):
+                if story_cites_item(public, item.get("id"), item.get("url")):
+                    return legacy, "source"
+                if (
+                    public.get("state") == "tagged"
+                    and item.get("authority") == "official"
+                    and is_official_release_announcement(item)
+                ):
+                    return legacy, "release_tag"
+        else:
+            tag_matches = [
+                s for s in _mapped_stories(db, "cluster_key=?", cluster)
+                if isinstance(p := _decode_payload(s["payload"]), dict) and p.get("state") == "tagged"
+            ]
+            if (
+                len(tag_matches) == 1
+                and item.get("authority") == "official"
+                and is_official_release_announcement(item)
+            ):
+                return tag_matches[0], "release_tag"
         cluster = story_cluster(item)
     elif isinstance(item, dict) and is_github_prerelease_item(item) and editorial.retired(db, cluster_key=cluster) is None:
         cluster = story_cluster(item)

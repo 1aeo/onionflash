@@ -224,7 +224,20 @@ def test_release_announcement_can_publish_distinct_incident_development(context,
     cfg, store = context
     tag = item(kind="tag", authority="official", title="tor-0.4.9.17", content="",
                url="https://gitlab.torproject.org/tpo/core/tor/-/tags/tor-0.4.9.17")
-    release = seed_source_story(store, tag)
+    release = seed_source_story(
+        store,
+        tag,
+        analysis(
+            title="Tor 0.4.9.17 released",
+            summary="Tor 0.4.9.17 is available with security fixes.",
+            why_it_matters="",
+            category="release",
+            tags=["release"],
+            state="released",
+            confidence="confirmed",
+            evidence=["tor-0.4.9.17"],
+        ),
+    )
     incoming = item(kind="feed", authority="official", product="tor", title=title,
                     url="https://forum.torproject.org/t/security-release-0-4-9-17/22454",
                     content="The announcement describes an ongoing relay attack and evaluation of further defenses.")
@@ -243,6 +256,45 @@ def test_release_announcement_can_publish_distinct_incident_development(context,
     assert len(store.stories()) == 2
     original = next(s for s in store.stories() if s["id"] == release["id"])
     assert original == release
+
+
+def test_official_release_feed_upgrades_tagged_story_before_mirrors_cite(context):
+    """Upgrade a `tagged` stub on the first official release feed while citing later mirrors onto it."""
+    cfg, store = context
+    tag = item(kind="tag", authority="official", product="arti", title="arti-v2.9.0", content="",
+               url="https://gitlab.torproject.org/tpo/core/arti/-/tags/arti-v2.9.0")
+    tagged = seed_source_story(store, tag)
+    assert tagged["state"] == "tagged"
+
+    forum = item(kind="feed", authority="official", product="arti", title="Arti 2.9.0 released",
+                 url="https://forum.torproject.org/t/arti-2-9-0-released/23000",
+                 content="Arti 2.9.0 is released with onion service improvements.")
+    forum_row = pending(store, forum)
+    assert forum_row["cluster_key"] == "release:arti:2.9.0"
+    matched, how = candidate.associate(store.db, forum_row)
+    assert matched is not None and matched["id"] == tagged["id"] and how == "release_tag"
+
+    forum_draft = analysis(
+        title="Arti 2.9.0 released", summary=forum["content"], why_it_matters="",
+        category="release", tags=["release"], state="released", confidence="confirmed", products=["arti"],
+        evidence=[forum["content"]],
+    )
+    assert run_gate(cfg, store, forum_row, Writer(forum_draft), Reviewer(verdict()))["status"] == "published"
+    assert len(store.stories()) == 1
+    upgraded = store.stories()[0]
+    assert upgraded["id"] == tagged["id"] and upgraded["state"] == "released"
+    assert {s["url"] for s in upgraded["sources"]} == {tag["url"], forum["url"]}
+
+    blog = item(kind="feed", authority="official", product="arti", title="Arti 2.9.0 released",
+                url="https://blog.torproject.org/arti-2-9-0-released/",
+                content="Arti 2.9.0 is released with onion service improvements.")
+    blog_row = pending(store, blog)
+    assert candidate.associate(store.db, blog_row) == (None, None)
+    skip = verdict("skip", criterion="new_information", same_story=None,
+                   reason=f"Already covered by {upgraded['id']}.")
+    assert run_gate(cfg, store, blog_row, Writer(forum_draft), Reviewer(skip))["status"] == "ignored"
+    assert len(store.stories()) == 1
+    assert {s["url"] for s in store.stories()[0]["sources"]} == {tag["url"], forum["url"], blog["url"]}
 
 
 def test_feed_first_release_hints_find_release_but_never_attach_tag_to_response_story(store):

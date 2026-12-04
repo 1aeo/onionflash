@@ -144,6 +144,24 @@ def _passages(text, size, **note):
     return [{**note, "text": text[start:start + size]} for start in range(0, len(text), size) if text[start:start + size].strip()]
 
 
+def _metadata_passages(unit: dict) -> list[dict]:
+    """Return one compact metadata passage for GitLab issues/MRs when state or labels exist."""
+    if unit.get("kind") not in {"gitlab_issue", "gitlab_mr"}:
+        return []
+    state = unit.get("upstream_state").strip() if isinstance(unit.get("upstream_state"), str) else ""
+    labels = [lbl.strip() for lbl in (unit.get("labels") or ()) if isinstance(lbl, str) and lbl.strip()]
+    if not state and not labels:
+        return []
+    parts: list[str] = []
+    if state:
+        parts.append(f"state={state}")
+    if state == "closed" and isinstance(closed_at := unit.get("closed_at"), str) and closed_at.strip():
+        parts.append(f"closed_at={closed_at.strip()}")
+    if labels:
+        parts.append(f"labels={', '.join(labels)}")
+    return [{"text": f"GitLab metadata: {'; '.join(parts)}.", "metadata": True}]
+
+
 def _shares(needs, floors, budget):
     """Split budget smallest need first, so a source that needs less leaves the rest to the
     others. A source with a floor goes first, gets at least it and takes what the others
@@ -411,16 +429,18 @@ def build_packet(
             )
         ]
         view = title_passages + pinned_passages + other_note_passages + _passages(description, size)
+        meta_passages = _metadata_passages(unit)
+        tail_passages = _passages(body[len(description):], size)
         floor = (
-            view
+            (view + meta_passages)
             if writer_id and item.get("id") == writer_id
-            else (title_passages + pinned_passages if pinned_passages else [])
+            else (title_passages + pinned_passages + meta_passages if (pinned_passages or meta_passages) else [])
         )
-        units.append((unit, view + _passages(body[len(description):], size), required, source_bindings, floor))
+        units.append((unit, view, meta_passages, tail_passages, required, source_bindings, floor))
     if writer_id and not any(ref.get("source_item_id", ref.get("id")) == writer_id for ref in references):
         missing.append("retained-writer-source-unavailable")
     cap = min(LIMITS["max_sources"], LIMITS["max_passages"] // 2, LIMITS["max_source_chars"] // 2)
-    for unit, _, required, *_ in units[cap:]:
+    for unit, _, _, _, required, *_ in units[cap:]:
         if required:
             missing.append(unit["url"])
     truncated |= len(units) > cap
@@ -429,19 +449,33 @@ def build_packet(
     # room the others leave. They share passages, then characters, each smallest need
     # first, so a source with many short notes keeps them while longer ones fill the
     # characters.
-    counts = _shares([len(ev) for _, ev, *_ in units], [len(wv) for _, _, _, _, wv in units], LIMITS["max_passages"])
-    chars = _shares([sum(len(p["text"]) for p in ev[:count]) for (_, ev, *_), count in zip(units, counts)],
-                    [sum(len(p["text"]) for p in wv) for _, _, _, _, wv in units], LIMITS["max_source_chars"])
+    evidences = [view + meta + tail for _, view, meta, tail, *_ in units]
+    counts = _shares([len(ev) for ev in evidences], [len(wv) for *_, wv in units], LIMITS["max_passages"])
+    chars = _shares([sum(len(p["text"]) for p in ev[:count]) for ev, count in zip(evidences, counts)],
+                    [sum(len(p["text"]) for p in wv) for *_, wv in units], LIMITS["max_source_chars"])
     trimmed = []
-    for index, (unit, evidence, _, source_bindings, _) in enumerate(units):
+    for index, (unit, view, meta_passages, tail_passages, _, source_bindings, _) in enumerate(units):
         for binding in source_bindings:
             bindings[(binding["table"], binding["key"])] = binding
-        passages, left = [], chars[index]
-        for passage in evidence[:counts[index]]:
-            if left <= 0:
+        evidence = evidences[index]
+        count_budget, char_budget = counts[index], chars[index]
+        meta_chars = sum(len(p["text"]) for p in meta_passages)
+        pre_count = max(0, count_budget - len(meta_passages))
+        pre_chars = max(0, char_budget - meta_chars)
+        passages: list[dict] = []
+        for passage in view[:pre_count]:
+            if pre_chars <= 0:
                 break
-            passages.append({**passage, "text": passage["text"][:left]})
-            left -= len(passages[-1]["text"])
+            passages.append({**passage, "text": passage["text"][:pre_chars]})
+            pre_chars -= len(passages[-1]["text"])
+        rem_count = max(0, count_budget - len(passages))
+        rem_chars = max(0, char_budget - sum(len(p["text"]) for p in passages))
+        for passage in (*meta_passages, *tail_passages):
+            if rem_count <= 0 or rem_chars <= 0:
+                break
+            passages.append({**passage, "text": passage["text"][:rem_chars]})
+            rem_chars -= len(passages[-1]["text"])
+            rem_count -= 1
         truncated |= passages != evidence
         trimmed.append((unit, passages))
     return {"sources": number_sources(trimmed), "missing_sources": list(dict.fromkeys(missing)), "truncated": truncated}, list(bindings.values())
