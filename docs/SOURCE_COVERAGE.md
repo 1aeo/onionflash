@@ -153,9 +153,11 @@ bounded on noisy repositories, `gitlab_mr` note enrichment only polls MRs that a
 cited by a live published story or are `pending`/`rejected`, non-housekeeping, and carry a
 high-signal label (`security`, `blocker`, `dirauth`, `directory authority`, `trove`,
 `bug`, etc.), a TROVE/CVE/security reference, or a configured `dirauth_gitlab_users` /
-`tor_core_gitlab_users` author. Each check reads an item's newest notes in
-one bounded request; checks repeat after 30 minutes and share fixed per-run
-limits, so older notes can be missing. A failed or unverifiable check keeps the
+`tor_core_gitlab_users` author. Each check reads an item's newest notes backward
+with bounded GraphQL cursor pagination (`before` / `pageInfo.startCursor`, up to
+3 pages of 40 raw nodes when system notes fill the latest page); checks repeat after
+30 minutes and share fixed per-run limits, so older notes beyond that bounded window
+can still be missing. A failed or unverifiable check keeps the
 last verified notes. Notes stay attributed, untrusted reports with their authors,
 creation dates (and edit timestamps when edited) and exact URLs. A new, edited or
 deleted note queues the item for analysis again, and only a newly cited note
@@ -205,18 +207,53 @@ context can update its own story, but cannot replace a richer existing news
 summary merely because the repository was edited later; corroborating source
 citations follow the [publication review](FINAL_REVIEW.md) update and tag rules.
 
+### Deterministic stream filters (`metrics-alerts` and `tpo/tpa/team`)
+
+When enabled in a deployment configuration, two noisy operational streams are filtered
+deterministically inside `evaluate_pre_draft_skip` (`skipped.gate.housekeeping`) before
+any model call:
+
+- **`metrics-alerts` (`lists.torproject.org/mailman3/hyperkitty/list/metrics-alerts@lists.torproject.org` / `[metrics-alerts]`):**
+  `is_metrics_alerts_item` and `evaluate_metrics_alerts_skip` run ahead of
+  `torproject_new_thread` promotion so `@torproject.org` automated senders do not bypass
+  noise filtering. Cron mail (`Cron <...>`), `Collector Index Stale`,
+  `consensus-ns`/`consensus-microdesc` missing-from-collector alerts, `JobDown`/`HostDown`/
+  exporter/Prometheus/Alertmanager/Onionoo/Collector/Onionperf/ExoneraTor/MetricsWeb/
+  DiskSpace/CertExpir/systemd infrastructure alerts, and routine `LOW`/`MEDIUM`/`INFO`
+  automated alertmail churn (such as `Relays per Flag MEDIUM` or `Relays per country MEDIUM`)
+  are skipped deterministically. Explicit `HIGH`/`CRITICAL`/`EMERGENCY`/`MAJOR` Tor network
+  anomaly alerts (relays, bridges, guard/exit/HSDir, bandwidth, clients, country/AS,
+  censorship, or onion-service drops/surges, excluding infra alerts) and human discussion
+  threads about real Tor network anomalies pass through to normal review.
+- **`tpo/tpa/team` (`gitlab.torproject.org/tpo/tpa/team/`):**
+  `is_tpa_team_item` and `evaluate_tpa_team_skip` filter new candidate issues (`existing is None`,
+  so follow-up updates on already-published TPA incident stories still flow normally).
+  Items carrying `Security`, `Outage`, `Incident`, `Critical`, `Severity::high`,
+  `Severity::critical`, `HackerOne`, `TROVE`, or `CVE` signals—or an `emergency` label that
+  is neither a routine package rebuild (`package: New C-tor release ...`) nor an
+  internal-only admin service (`Nextcloud`, `RT`, `LDAP`, `Weblate`, `Ganeti`,
+  `Prometheus`)—pass through, as do concrete public-facing Tor service incidents
+  (`gitlab`, `forum`, `torproject.org`, `onionoo`, `collector`, `metrics`, `bridges`,
+  `snowflake`, `webtunnel`, `deb.torproject.org`, `dist.torproject.org`,
+  `lists.torproject.org`, `tails.net`, `tb-manual`, `support.torproject.org`,
+  `community.torproject.org`) paired with outage/degradation/compromise/incident signals
+  without internal-only chore markers (`lifecycle`, `Kind::Documentation`,
+  `Kind::Technical Debt`, `billing`, `ADR-`, `clamav`, `kernel`, `reboot`,
+  `upgrade procedures`, `account retirement`, `matrix room`, `ticket shredding`,
+  `retire <host>`). Remaining routine TPA administration issues skip deterministically.
+
 ## Important sources that need more handling first
 
 | Source | Reason for keeping it outside automatic news publication for now |
 | --- | --- |
-| [TPA infrastructure issues](https://gitlab.torproject.org/tpo/tpa/team) | Useful incidents mixed with substantial routine administration; add if infrastructure coverage is desired. |
+| [TPA infrastructure issues](https://gitlab.torproject.org/tpo/tpa/team) | Optional stream; deterministic pre-draft filtering (`evaluate_tpa_team_skip`) gates routine administration (`skipped.gate.housekeeping`) while admitting public-service outages, security issues, and valid emergency incidents. |
 | [Tor Browser tags](https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom) | Mixes `tor-browser`, `base-browser`, `mullvad-browser`/`mb`, `FIREFOX_*`, and `-buildN` candidate tags; configure `tag_include` / `tag_exclude` regexes on `kind = "tag"` sources (evaluated before staging/enrichment) before enabling, while `parse_tor_browser_tag` / `item_cluster` keeps non-promoted tags from impersonating `release:tor-browser:<version>`. |
 
 ## Remaining work
 
-1. **Broader discussion coverage.** Older comments beyond the bounded newest-note
-   window (and low-signal, non-cited merge requests) remain outside the anonymous
-   GitLab comment adapter.
+1. **Broader discussion coverage.** Older comments beyond the bounded 3-page
+   newest-note window (and low-signal, non-cited merge requests) remain outside
+   the anonymous GitLab comment adapter.
 2. **Long-term measurement.** Dedicated per-revision timing records would support
    latency reporting. Keep source timestamps distinct from observation and
    publication time. Accuracy and preserved articles take priority over latency analytics.

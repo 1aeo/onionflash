@@ -33,25 +33,26 @@ from .util import (
 )
 
 
-QUERY = """query PublicIssueNotes($project: ID!, $iid: String!, $size: Int!) {
+QUERY = """query PublicIssueNotes($project: ID!, $iid: String!, $size: Int!, $before: String = null) {
   project(fullPath: $project) {
     id fullPath visibility webUrl
     issue(iid: $iid) {
       iid confidential state closedAt webUrl
-      notes(last: $size) { nodes { id body createdAt lastEditedAt internal system url author { username } } }
+      notes(last: $size, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { id body createdAt lastEditedAt internal system url author { username } } }
     }
   }
 }"""
-MR_QUERY = """query PublicMRNotes($project: ID!, $iid: String!, $size: Int!) {
+MR_QUERY = """query PublicMRNotes($project: ID!, $iid: String!, $size: Int!, $before: String = null) {
   project(fullPath: $project) {
     id fullPath visibility webUrl
     mergeRequest(iid: $iid) {
       iid state mergedAt webUrl
-      notes(last: $size) { nodes { id body createdAt lastEditedAt internal system url author { username } } }
+      notes(last: $size, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { id body createdAt lastEditedAt internal system url author { username } } }
     }
   }
 }"""
 NOTE_WINDOW = 40  # the newest notes read per issue in one request, system notes included
+MAX_NOTE_PAGES = 3  # maximum backward GraphQL pages fetched per item check
 INPUT_CHARS = 14000  # the writer's fixed source window: description plus note bodies
 MAX_COMMENTS, COMMENT_CHARS, TOTAL_CHARS = 12, 2000, 8000  # notes kept per issue, text per note and per issue
 MAX_DIRAUTH_NOTES = 64  # durable authority-reply markers kept outside the newest-note body window
@@ -253,23 +254,18 @@ def _source_key(source):
     return digest([source["id"], *_identity(source)])
 
 
-def fetch_comments(client, source, item):
-    """Read the newest-note window in one request; any unusable part rejects the answer."""
-    project, origin, endpoint, project_id, iid, item_url = _item_identity(source, item)
-    is_mr = (item.get("kind") or source.get("kind") or "gitlab_issue") == "gitlab_mr"
-    req_base = (source.get("_request_urls") or {}).get(source["url"])
-    request_endpoint = (
-        f"https://{urlsplit(req_base).netloc}/api/graphql"
-        if isinstance(req_base, str) and req_base
-        else endpoint
-    )
-    response = client.request(
-        "POST",
-        request_endpoint,
-        headers={"Accept": "application/json"},
-        json_body={"query": MR_QUERY if is_mr else QUERY, "variables": {"project": project, "iid": iid, "size": NOTE_WINDOW}},
-    )
-    received = now_iso()
+def _parse_notes_page(
+    response,
+    received: str,
+    *,
+    project: str,
+    origin: str,
+    project_id: str,
+    iid: str,
+    item_url: str,
+    is_mr: bool,
+):
+    """Verify and extract one GraphQL notes page; any unusable part rejects the answer."""
     data = response.json()
     if not isinstance(data, dict) or data.get("errors") or not isinstance(data.get("data"), dict):
         raise EndpointError("GraphQL response unavailable")
@@ -310,20 +306,21 @@ def fetch_comments(client, source, item):
     connection = target.get("notes")
     if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
         raise CommentError("Public notes unavailable")
-    notes = {}
-    node_floor_keys: list[tuple[str, int, str]] = []
-    seen_node_keys: set[str] = set()
-    for note in connection["nodes"]:
+    page_notes: dict[str, dict] = {}
+    page_floor_keys: list[tuple[str, int, str]] = []
+    page_seen_keys: set[str] = set()
+    raw_nodes = connection["nodes"]
+    for note in raw_nodes:
         # Do not inspect, sanitize, log or persist a body before these flags.
         if not isinstance(note, dict):
             raise CommentError("Public note visibility is unknown")
         if note.get("internal") is True or note.get("system") is True:
             raw_id = note.get("id") if isinstance(note.get("id"), str) else ""
             if nkey := note_key(raw_id):
-                seen_node_keys.add(nkey)
+                page_seen_keys.add(nkey)
             if isinstance(raw_created := note.get("createdAt"), str):
                 if (created_ts := timestamp(raw_created, "")) and created_ts <= received:
-                    node_floor_keys.append(_note_sort_key({"id": raw_id, "created_at": created_ts}))
+                    page_floor_keys.append(_note_sort_key({"id": raw_id, "created_at": created_ts}))
             continue
         if note.get("internal") is not False or note.get("system") is not False:
             raise CommentError("Public note visibility is unknown")
@@ -331,7 +328,7 @@ def fetch_comments(client, source, item):
         match = NOTE_GID_RE.fullmatch(ident) if isinstance(ident, str) else None
         if match is None:
             raise CommentError("Invalid public note identity")
-        seen_node_keys.add(match[1])
+        page_seen_keys.add(match[1])
         url = canonical_url(note.get("url", ""))
         if url != item_url + "#note_" + match[1]:
             raise CommentError("Public note URL does not match " + ("merge request" if is_mr else "issue"))
@@ -346,14 +343,79 @@ def fetch_comments(client, source, item):
             raise CommentError("Invalid public note attribution")
         body = plain_text(note["body"], COMMENT_CHARS, html=False)
         if created <= received:
-            node_floor_keys.append(_note_sort_key({"id": ident, "created_at": created}))
+            page_floor_keys.append(_note_sort_key({"id": ident, "created_at": created}))
         # Skip an empty note, and one dated after this response: it must not date or promote a story.
         if body and created <= received:
             entry = {"id": ident, "url": url, "title": "Public comment by @" + author,
                      "author": author, "created_at": created, "body": body}
             if edited > created:
                 entry["edited_at"] = edited
-            notes[match[1]] = entry
+            page_notes[match[1]] = entry
+    return page_notes, page_floor_keys, page_seen_keys, connection.get("pageInfo"), raw_nodes, upstream_state, closed_at
+
+
+def fetch_comments(client, source, item):
+    """Read up to `MAX_NOTE_PAGES` newest-note pages; any unusable part rejects the answer."""
+    project, origin, endpoint, project_id, iid, item_url = _item_identity(source, item)
+    is_mr = (item.get("kind") or source.get("kind") or "gitlab_issue") == "gitlab_mr"
+    req_base = (source.get("_request_urls") or {}).get(source["url"])
+    request_endpoint = (
+        f"https://{urlsplit(req_base).netloc}/api/graphql"
+        if isinstance(req_base, str) and req_base
+        else endpoint
+    )
+    query = MR_QUERY if is_mr else QUERY
+    notes: dict[str, dict] = {}
+    node_floor_keys: list[tuple[str, int, str]] = []
+    seen_node_keys: set[str] = set()
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    page_count = 0
+    upstream_state = ""
+    closed_at = ""
+    last_raw_nodes: list = []
+    last_page_info: object = None
+    while page_count < MAX_NOTE_PAGES:
+        variables = {"project": project, "iid": iid, "size": NOTE_WINDOW}
+        if cursor is not None:
+            variables["before"] = cursor
+        response = client.request(
+            "POST",
+            request_endpoint,
+            headers={"Accept": "application/json"},
+            json_body={"query": query, "variables": variables},
+        )
+        page_count += 1
+        received = now_iso()
+        page_notes, page_floor_keys, page_seen_keys, page_info, raw_nodes, page_state, page_closed = _parse_notes_page(
+            response,
+            received,
+            project=project,
+            origin=origin,
+            project_id=project_id,
+            iid=iid,
+            item_url=item_url,
+            is_mr=is_mr,
+        )
+        if page_count == 1:
+            upstream_state, closed_at = page_state, page_closed
+        for nkey, entry in page_notes.items():
+            notes.setdefault(nkey, entry)
+        node_floor_keys.extend(page_floor_keys)
+        seen_node_keys.update(page_seen_keys)
+        last_raw_nodes = raw_nodes
+        last_page_info = page_info
+        if page_count >= MAX_NOTE_PAGES or not raw_nodes:
+            break
+        if not isinstance(page_info, dict) or page_info.get("hasPreviousPage") is not True:
+            break
+        next_cursor = page_info.get("startCursor")
+        if not isinstance(next_cursor, str) or not next_cursor.strip() or next_cursor in seen_cursors:
+            break
+        if len(notes) >= MAX_COMMENTS or sum(len(n["body"]) for n in notes.values()) >= TOTAL_CHARS:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
     prev_list = _valid_prior_comments(item.get("public_comments"))
     prior = prior_notes(prev_list)
     prev_tail_key = note_key(prev_list[-1]["id"]) if _tail_was_clipped(prev_list) else ""
@@ -426,7 +488,10 @@ def fetch_comments(client, source, item):
                     note["body_sha256"] = old_full_sha
                 else:
                     note.pop("body_sha256", None)
-    graphql_truncated = len(connection["nodes"]) >= NOTE_WINDOW
+    if isinstance(last_page_info, dict):
+        graphql_truncated = bool(last_page_info.get("hasPreviousPage"))
+    else:
+        graphql_truncated = len(last_raw_nodes) >= NOTE_WINDOW
     window_truncated = graphql_truncated or len(selected) < len(window_notes)
     return _CommentWindow(
         selected,

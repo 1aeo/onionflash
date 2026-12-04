@@ -12,14 +12,17 @@ from .sources import (
     _DIRAUTH_LABELS,
     _DIRAUTH_OPERATIONAL_TOPIC_RE,
     _DIRAUTH_CHORE_RE,
+    _strip_subject_prefixes,
     cve_ids,
     effective_authority,
     gitlab_refs,
     is_dirauth_item,
     is_dirauth_operational_relevant,
     is_hackerone_item,
+    is_metrics_alerts_item,
     is_official_release_announcement,
     is_quoted_list_post,
+    is_tpa_team_item,
     is_trove_item,
     mandatory_news_rule,
     proposal_ids,
@@ -87,7 +90,8 @@ _HOUSEKEEPING_SECURITY_SIGNAL_RE = re.compile(
     r"(?:(?:heap|stack|integer)[- ]+)?buffer[- ]+overflow\w*|(?:heap|stack|integer)[- ]+overflow\w*|remote\s+code(?:\s+execution)?)\b"
     r"|\bbypass(?:es|ed|ing)?\b"
     r"|\bprivilege\s+escalation\b"
-    r"|\bunauthenticated\s+(?:clients?|users?|requests?)?\s*access\b"
+    r"|\bunauthenticated\s+(?:clients?|users?|requests?)?(?:\s*access|\s+(?:can\s+)?read)\b"
+    r"|\b(?:exposes?\s+private|private\s+(?:source\s+code|repositor(?:y|ies))\s+(?:exposure|leaks?))\b"
     r")",
     re.I,
 )
@@ -1458,6 +1462,264 @@ def evaluate_recency_skip(
     return None
 
 
+# ---------------------------------------------------------------------------
+# Stream-specific filters: metrics-alerts & tpo/tpa/team
+# ---------------------------------------------------------------------------
+
+_METRICS_ALERTS_STRIP_RE = re.compile(
+    r"^(?:\s*(?:(?:re|aw|sv|fwd?)(?:\[\d+\])?\s*[:.]\s*|\(fwd\)\s*|\[metrics-alerts\]\s*))+",
+    re.I,
+)
+_METRICS_ALERTS_CRON_RE = re.compile(r"(?:^|\s)cron\s*<[^>\n]+>", re.I)
+_METRICS_ALERTS_INFRA_EXACT_RE = re.compile(
+    r"\b(?:"
+    r"collector\s+index\s+stale|"
+    r"consensus-(?:ns|microdesc(?:riptor)?)\s+missing|"
+    r"jobdown|hostdown|instancedown|targetdown|exporterdown|"
+    r"nodeexporter\w*|blackboxprobe\w*|prometheus\w*down|alertmanager\w*|"
+    r"systemdunit\w*|diskspace\w*|filesystem\w*|certexpir\w*|certificateexpir\w*|"
+    r"exporter\s+job|"
+    r"host\s+\S+\s+is\s+(?:not\s+responding|down|unreachable|offline)"
+    r")\b",
+    re.I,
+)
+_METRICS_ALERTS_INFRA_ENTITY_RE = re.compile(
+    r"\b(?:collector\d*|onionoo(?:-[a-z0-9-]+)*|onionperf|exonerator|metrics[- ]?web|"
+    r"prometheus|alertmanager|exporter|systemd|disk\s*space|disk\s*full|inodes?|"
+    r"filesystem|cert(?:ificate)?\s+expir\w*)\b",
+    re.I,
+)
+_METRICS_ALERTS_INFRA_FAILURE_RE = re.compile(
+    r"\b(?:down|stale|missing|not\s+responding|unresponsive|unreachable|offline|"
+    r"fail(?:ed|ing|s)?|error|timeout|timed\s+out|expir\w*|full|firing|alert\w*|restart\w*|cron|probe)\b",
+    re.I,
+)
+_METRICS_ALERTS_INFRA_ALERT_LABELS_RE = re.compile(
+    r"\b(?:alertname|job)\s*[:=]\s*[\"']?[^\n\"']*\b(?:"
+    r"jobdown|hostdown|collector|onionoo|onionperf|exonerator|metrics[- ]?web|"
+    r"exporter|node|blackbox|prometheus|alertmanager|diskspace|filesystem|certexpir|systemd"
+    r")\b",
+    re.I,
+)
+_METRICS_ALERTS_AUTO_SUBJECT_RE = re.compile(
+    r"(?:"
+    r"\b(?:relays|bridges|clients|bandwidth|guards?|exits?|hsdirs?|descriptors?|consensus|onion[- ]?services?)\s+"
+    r"per\s+(?:flag|country|as|asn|nickname(?:\s+prefix)?|contact(?:\s+string)?|version|platform|os|transport|family|subnet)\b"
+    r"|\[(?:firing|resolved)(?::\d+)?\]"
+    r")",
+    re.I,
+)
+_METRICS_ALERTS_AUTO_BODY_RE = re.compile(
+    r"(?:\[(?:firing|resolved)(?::\d+)?\]|\balertname\s*[:=]|\bseverity\s*[:=]|"
+    r"\bview\s+in\s+alertmanager\b|\bthis\s+is\s+an\s+automated\s+alert\b|"
+    r"\btotal\s+firing\s+alerts\b|##\s*firing\s+alerts\b)",
+    re.I,
+)
+_METRICS_ALERTS_LOW_SEV_CASE_RE = re.compile(r"\b(?:LOW|MEDIUM|INFO|INFORMATIONAL)\b")
+_METRICS_ALERTS_LOW_SEV_FIELD_RE = re.compile(
+    r"\bseverity\s*[:=]\s*(?:low|medium|info(?:rmational)?|minor|warning|warn)\b"
+    r"|\[\s*(?:low|medium|info)\s*\]|\(\s*(?:low|medium|info)\s*\)",
+    re.I,
+)
+_METRICS_ALERTS_HIGH_SEV_CASE_RE = re.compile(r"\b(?:HIGH|CRITICAL|EMERGENCY|MAJOR)\b")
+_METRICS_ALERTS_HIGH_SEV_FIELD_RE = re.compile(
+    r"\bseverity\s*[:=]\s*(?:high|critical|emergency|major)\b"
+    r"|\[\s*(?:high|critical|emergency|major)\s*\]|\(\s*(?:high|critical|emergency|major)\s*\)",
+    re.I,
+)
+_METRICS_ALERTS_NETWORK_ANOMALY_RE = re.compile(
+    r"\b(?:relays?|bridges?|guards?|exits?|hsdirs?|bandwidth|clients?|countr(?:y|ies)|"
+    r"as\d*\b|asn\b|censorship|onion[- ]?services?|hidden\s+services?|consensus|"
+    r"dirauth|directory\s+authorit\w*|drops?|dropped|surges?|surged|spikes?|spiked|anomal\w*|outage)\b",
+    re.I,
+)
+
+
+def _has_protected_security_signal(item: dict) -> bool:
+    labels = folded_labels(item)
+    return bool(
+        is_hackerone_item(item)
+        or is_trove_item(item)
+        or is_security_disclosure(item)
+        or cve_ids(item)
+        or trove_ids(item)
+        or (labels & _PROTECTED_LABELS)
+        or any(lbl.startswith("severity::") and lbl in HIGH_SECURITY_SEVERITIES for lbl in labels)
+    )
+
+
+def evaluate_metrics_alerts_skip(item: dict) -> tuple[str, str] | None:
+    """Skip `metrics-alerts` cron/collector/infra/routine alertmail noise while preserving high-severity anomalies and human threads."""
+    if not isinstance(item, dict) or not is_metrics_alerts_item(item) or _has_protected_security_signal(item):
+        return None
+    raw_title = str(item.get("title") or "")
+    cleaned_title = _METRICS_ALERTS_STRIP_RE.sub("", raw_title).strip()
+    _, is_reply = _strip_subject_prefixes(raw_title)
+    unquoted_body = source_body_text(item, unquoted=True)
+    body = unquoted_body if unquoted_body.strip() else source_body_text(item, unquoted=False)
+    comments = "\n".join(source_comment_texts(item))
+    body_and_comments = "\n".join(p for p in (body, comments) if p)
+    full_text = "\n".join(p for p in (cleaned_title, body_and_comments) if p)
+
+    if _METRICS_ALERTS_CRON_RE.search(raw_title) or _METRICS_ALERTS_CRON_RE.search(cleaned_title):
+        return "skipped.gate.housekeeping", "Routine metrics-alerts cron notification"
+    if (
+        _METRICS_ALERTS_INFRA_EXACT_RE.search(cleaned_title)
+        or _METRICS_ALERTS_INFRA_ALERT_LABELS_RE.search(cleaned_title)
+        or (_METRICS_ALERTS_INFRA_ENTITY_RE.search(cleaned_title) and _METRICS_ALERTS_INFRA_FAILURE_RE.search(cleaned_title))
+    ):
+        return "skipped.gate.housekeeping", "Routine metrics-alerts collector or infrastructure alert"
+
+    title_has_low = bool(
+        _METRICS_ALERTS_LOW_SEV_CASE_RE.search(cleaned_title) or _METRICS_ALERTS_LOW_SEV_FIELD_RE.search(cleaned_title)
+    )
+    title_has_high = bool(
+        _METRICS_ALERTS_HIGH_SEV_CASE_RE.search(cleaned_title) or _METRICS_ALERTS_HIGH_SEV_FIELD_RE.search(cleaned_title)
+    )
+    body_has_high_field = bool(_METRICS_ALERTS_HIGH_SEV_FIELD_RE.search(body_and_comments))
+    body_has_low_field = bool(_METRICS_ALERTS_LOW_SEV_FIELD_RE.search(body_and_comments))
+    body_has_high_token = bool(_METRICS_ALERTS_HIGH_SEV_CASE_RE.search(body_and_comments))
+    has_high_severity = title_has_high or body_has_high_field or (body_has_high_token and not body_has_low_field)
+    has_network_anomaly = bool(_METRICS_ALERTS_NETWORK_ANOMALY_RE.search(full_text))
+
+    authored = "\n".join(
+        ln for ln in unquoted_body.splitlines() if ln.strip() and not ln.lstrip().startswith(">")
+    ).strip()
+    if (
+        is_reply
+        and len(normalize_evidence(authored)) >= 24
+        and not _METRICS_ALERTS_AUTO_BODY_RE.search(authored)
+        and not _METRICS_ALERTS_INFRA_EXACT_RE.search(authored)
+        and not _METRICS_ALERTS_LOW_SEV_FIELD_RE.search(authored)
+        and bool(_METRICS_ALERTS_NETWORK_ANOMALY_RE.search(f"{cleaned_title}\n{authored}"))
+    ):
+        return None
+
+    if title_has_low and not title_has_high:
+        if not (is_reply and (body_has_high_field or (body_has_high_token and not body_has_low_field)) and has_network_anomaly):
+            return "skipped.gate.housekeeping", "Routine low/medium/info metrics-alerts automated alertmail"
+
+    if body_has_low_field and not (title_has_high or body_has_high_field):
+        return "skipped.gate.housekeeping", "Routine low/medium/info metrics-alerts automated alertmail"
+
+    is_auto = bool(
+        _METRICS_ALERTS_AUTO_SUBJECT_RE.search(cleaned_title)
+        or _METRICS_ALERTS_AUTO_BODY_RE.search(body_and_comments)
+        or title_has_low
+    )
+    if has_high_severity and has_network_anomaly:
+        return None
+    if _METRICS_ALERTS_INFRA_EXACT_RE.search(body_and_comments) or _METRICS_ALERTS_INFRA_ALERT_LABELS_RE.search(body_and_comments):
+        return "skipped.gate.housekeeping", "Routine metrics-alerts collector or infrastructure alert"
+    if (
+        is_auto
+        and _METRICS_ALERTS_INFRA_ENTITY_RE.search(body_and_comments)
+        and _METRICS_ALERTS_INFRA_FAILURE_RE.search(body_and_comments)
+    ):
+        return "skipped.gate.housekeeping", "Routine metrics-alerts collector or infrastructure alert"
+
+    if is_auto:
+        return "skipped.gate.housekeeping", "Routine metrics-alerts automated alertmail without high-severity network anomaly"
+
+    return None
+
+
+_TPA_SELF_URL_RE = re.compile(r"https?://gitlab\.torproject\.org/tpo/tpa/\S*", re.I)
+_TPA_PACKAGE_REBUILD_RE = re.compile(r"^\s*package\s*:|\bpackage:\s*new\s+c-?tor\s+release\b", re.I)
+_TPA_INTERNAL_ADMIN_SERVICE_RE = re.compile(
+    r"(?i:\b(?:nextcloud|weblate|ganeti|prometheus|ldap|request\s+tracker)\b|\brt\.torproject\.org\b|(?:^|::)rt\b)"
+    r"|(?-i:\bRT\b)"
+)
+_TPA_PROMETHEUS_METRICS_NOISE_RE = re.compile(
+    r"\b(?:prometheus|grafana|alertmanager|node[_-]exporter|ganeti|nextcloud|weblate)\s+metrics\b",
+    re.I,
+)
+_TPA_PUBLIC_SERVICE_RE = re.compile(
+    r"\b(?:"
+    r"gitlab|forum|onionoo|collector|metrics|bridges|snowflake|webtunnel|tb-manual|"
+    r"(?:deb|dist|lists|support|community)\.torproject\.org|"
+    r"torproject\.org|tails\.net"
+    r")\b",
+    re.I,
+)
+_TPA_PHRASAL_DOWN_RE = re.compile(
+    r"\b(?:shut|take|took|power|wind|winding|turn|tear|write|track|narrow|step|sit|lock|break|slow|calm)\s+down\b",
+    re.I,
+)
+_TPA_OUTAGE_INCIDENT_RE = re.compile(
+    r"\b(?:"
+    r"outages?|down|unreachable|unrespons\w*|unavailable|degrad\w*|offline|"
+    r"incidents?|compromis\w*|breach\w*|ddos|attack\w*|hijack\w*|mitm|"
+    r"expired\s+cert(?:ificate)?s?|cert(?:ificate)?s?\s+(?:has\s+|have\s+)?expired|"
+    r"emergenc\w*"
+    r")\b",
+    re.I,
+)
+_TPA_ACTIVE_BREACH_RE = re.compile(r"\b(?:compromis\w*|breach\w*|ddos|attack\w*|hijack\w*|mitm)\b", re.I)
+_TPA_CHORE_LABELS = frozenset({"kind::documentation", "kind::technical debt"})
+_TPA_INTERNAL_CHORE_RE = re.compile(
+    r"\b(?:"
+    r"lifecycles?|billing|adr-\d*|clamav(?:-[a-z0-9_.-]+)?|kernel|reboot\w*|"
+    r"upgrade\s+procedures?|account\s+retirements?|matrix\s+rooms?|ticket\s+shredding|"
+    r"retir(?:e|ing|ed)\s+[a-z0-9_.-]+"
+    r")\b",
+    re.I,
+)
+_TPA_PLANNED_MAINT_RE = re.compile(
+    r"\b(?:planned|scheduled|upcoming|routine)\s+(?:[a-z0-9_.-]+\s+){0,4}"
+    r"(?:maintenance|reboots?|kernel|upgrades?|downtime|outages?|windows?)\b"
+    r"|\bmaintenance\s+windows?\b",
+    re.I,
+)
+
+
+def evaluate_tpa_team_skip(item: dict) -> tuple[str, str] | None:
+    """Allow only concrete public-service outages, security issues, or valid emergency incidents from `tpo/tpa/team`."""
+    if not isinstance(item, dict) or not is_tpa_team_item(item) or _has_protected_security_signal(item):
+        return None
+    labels = folded_labels(item)
+    if any(
+        lbl in {"security", "outage", "incident", "critical", "regression"}
+        or lbl.endswith(("::security", "::outage", "::incident"))
+        for lbl in labels
+    ):
+        return None
+
+    title = str(item.get("title") or "")
+    body = source_body_text(item)
+    comments = "\n".join(source_comment_texts(item))
+    raw_text = "\n".join(p for p in (title, body, comments) if p)
+    service_scan_text = _TPA_SELF_URL_RE.sub(" ", raw_text)
+    label_blob = "\n".join(labels)
+
+    if any(lbl == "emergency" or lbl.endswith("::emergency") for lbl in labels):
+        if not _TPA_PACKAGE_REBUILD_RE.search(title) and not _TPA_INTERNAL_ADMIN_SERVICE_RE.search(
+            f"{service_scan_text}\n{label_blob}"
+        ):
+            return None
+
+    if labels & _TPA_CHORE_LABELS:
+        return "skipped.gate.housekeeping", "Routine TPA documentation or technical-debt issue"
+    if _TPA_PACKAGE_REBUILD_RE.search(title) or _TPA_INTERNAL_CHORE_RE.search(title):
+        return "skipped.gate.housekeeping", "Routine TPA infrastructure or administration issue"
+    if _HOUSEKEEPING_SECURITY_SIGNAL_RE.search(raw_text):
+        return None
+
+    public_scan = _TPA_PROMETHEUS_METRICS_NOISE_RE.sub(" ", service_scan_text)
+    outage_scan = _TPA_PHRASAL_DOWN_RE.sub(" ", service_scan_text)
+    has_public_service = bool(_TPA_PUBLIC_SERVICE_RE.search(public_scan))
+    has_outage_signal = bool(_TPA_OUTAGE_INCIDENT_RE.search(outage_scan))
+    has_active_breach = bool(_TPA_ACTIVE_BREACH_RE.search(outage_scan))
+    has_body_chore = bool(_TPA_INTERNAL_CHORE_RE.search(body))
+    has_title_outage = bool(_TPA_OUTAGE_INCIDENT_RE.search(_TPA_PHRASAL_DOWN_RE.sub(" ", title)))
+    if has_public_service and has_outage_signal and (
+        has_active_breach
+        or (not _TPA_PLANNED_MAINT_RE.search(raw_text) and (not has_body_chore or has_title_outage))
+    ):
+        return None
+    return "skipped.gate.housekeeping", "Routine TPA infrastructure or administration issue"
+
+
 def evaluate_pre_draft_skip(
     db,
     item: dict,
@@ -1501,6 +1763,8 @@ def evaluate_pre_draft_skip(
         ]
         if target_refs and candidate_mod._stories_for_urls(db, target_refs):
             return "skipped.gate.duplicate_issue", "Duplicate GitLab issue referencing an already-covered story"
+    if metrics_hit := evaluate_metrics_alerts_skip(item):
+        return metrics_hit
     auth = effective_authority(item, dirauth_users, tor_core_users)
     if mandatory_news_rule({**item, "authority": auth}) is not None:
         return None
@@ -1526,6 +1790,8 @@ def evaluate_pre_draft_skip(
     if existing is None:
         if low_sig := low_signal_mr_or_spec_skip(item):
             return low_sig
+        if tpa_hit := evaluate_tpa_team_skip(item):
+            return tpa_hit
     if (
         existing is None
         and not item.get("public_comments")

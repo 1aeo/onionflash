@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ..util import (
     LIST_ARCHIVE_HOST,
@@ -533,6 +533,57 @@ def is_official_psa_announcement(item: dict) -> bool:
     title = str(item.get("title") or "")
     _, is_reply = _strip_subject_prefixes(title)
     return bool(_PSA_TAG_RE.search(title) and not is_reply)
+
+
+_METRICS_ALERTS_LIST_PATH = "/mailman3/hyperkitty/list/metrics-alerts@lists.torproject.org"
+_METRICS_ALERTS_URL_MARKER = f"{LIST_ARCHIVE_HOST}{_METRICS_ALERTS_LIST_PATH}"
+_METRICS_ALERTS_TITLE_PREFIX_RE = re.compile(
+    r"^(?:(?:re|aw|sv|fwd?)(?:\[\d+\])?\s*[:.]\s*|\(fwd\)\s*)*\[metrics-alerts\]",
+    re.I,
+)
+
+
+def is_metrics_alerts_item(item: dict) -> bool:
+    """Return whether `item` comes from `metrics-alerts@lists.torproject.org` or has a `[metrics-alerts]` title prefix."""
+    if not isinstance(item, dict):
+        return False
+    raw_url = str(item.get("url") or "").strip()
+    if raw_url:
+        try:
+            parsed = urlsplit(raw_url)
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed.scheme:
+            host = (parsed.hostname or "").lower().rstrip(".")
+            path = unquote(parsed.path or "").lower()
+            if host == LIST_ARCHIVE_HOST and (path == _METRICS_ALERTS_LIST_PATH or path.startswith(f"{_METRICS_ALERTS_LIST_PATH}/")):
+                return True
+        else:
+            norm_raw = unquote(raw_url).lower()
+            if norm_raw == _METRICS_ALERTS_URL_MARKER or norm_raw.startswith(f"{_METRICS_ALERTS_URL_MARKER}/"):
+                return True
+    title = item.get("title") if isinstance(item.get("title"), str) else ""
+    return bool(_METRICS_ALERTS_TITLE_PREFIX_RE.match(title.lstrip()))
+
+
+def is_tpa_team_item(item: dict) -> bool:
+    """Return whether `item` originates from the Tor Project Sysadmin (`tpo/tpa/team`) GitLab project."""
+    if not isinstance(item, dict):
+        return False
+    raw_url = str(item.get("url") or "").strip()
+    if not raw_url:
+        return False
+    if gitlab_project_path(raw_url) == "tpo/tpa/team":
+        return True
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return False
+    if parsed.scheme:
+        host = (parsed.hostname or "").lower().rstrip(".")
+        path = (parsed.path or "").lower()
+        return host == "gitlab.torproject.org" and path.startswith("/tpo/tpa/team/")
+    return raw_url.lower().startswith("gitlab.torproject.org/tpo/tpa/team/")
 
 
 def is_torproject_new_thread(item: dict) -> bool:

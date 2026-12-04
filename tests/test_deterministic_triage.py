@@ -34,7 +34,14 @@ from helpers import (
 )
 from onionflash import decisions, editorial, review_gate, util
 from onionflash.deterministic.sources import effective_authority
-from onionflash.deterministic.triage import evaluate_recency_skip, is_housekeeping_item, low_signal_mr_or_spec_skip
+from onionflash.deterministic.triage import (
+    evaluate_metrics_alerts_skip,
+    evaluate_pre_draft_skip,
+    evaluate_recency_skip,
+    evaluate_tpa_team_skip,
+    is_housekeeping_item,
+    low_signal_mr_or_spec_skip,
+)
 from onionflash.store import REQUEUE_SKIPPED_COOLDOWN_SECONDS, Store
 from onionflash.util import after
 
@@ -868,3 +875,219 @@ def test_stale_release_issue_skip_ignores_other_product_versions_in_coverage():
         }]
     }
     assert review_gate.stale_release_issue_skip(None, tor_issue, coverage=empty_prod_cov) is None
+
+
+def _metrics_alert_item(**kw):
+    base = item(
+        kind="feed",
+        authority="community",
+        url="https://lists.torproject.org/mailman3/hyperkitty/list/metrics-alerts@lists.torproject.org/thread/MA001/",
+        title="[metrics-alerts] Relays per Flag MEDIUM",
+        content="Automated anomaly summary.",
+        labels=[],
+    )
+    base.update(kw)
+    return base
+
+
+def _tpa_item(**kw):
+    base = item(
+        kind="gitlab_issue",
+        authority="development",
+        url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42999",
+        title="Routine TPA task",
+        content="Internal sysadmin notes.",
+        labels=[],
+        upstream_state="opened",
+    )
+    base.update(kw)
+    return base
+
+
+def test_metrics_alerts_skip_filters_noise_and_preserves_anomalies_and_discussions(llm_context):
+    """Filter cron, collector/infra alerts, and LOW/MEDIUM/INFO churn while preserving high-severity anomalies and human threads."""
+    cfg, store = llm_context
+
+    noise_cases = [
+        ("Cron <onionoo@onionoo-backend-03> /srv/onionoo.torproject.org/onionoo/bin/updateGeoIP", "GeoIP database updated."),
+        ("[metrics-alerts] Collector Index Stale", "Collector index has not updated in 3 hours."),
+        ("[metrics-alerts] consensus-ns missing from collector.tpo", "Missing consensus-ns for 2026-12-01-12."),
+        ("[metrics-alerts] consensus-microdesc missing from collector.tpo", "Missing consensus-microdesc."),
+        ("[metrics-alerts] Host Onionperf is not responding", "CRITICAL: Host Onionperf is not responding to health checks."),
+        (
+            '[metrics-alerts] Exporter job "collector" on collector2.torproject.org:443 is down',
+            "[FIRING:1] JobDown (severity = critical)",
+        ),
+        ("[metrics-alerts] [FIRING:1] HostDown", "severity = critical\nonionoo-backend-03 unreachable."),
+        ("[metrics-alerts] [FIRING:1] DiskSpaceLow on metrics-web-01", "Filesystem /srv 95% full. severity = high"),
+        ("[metrics-alerts] [FIRING:1] CertExpiringSoon on collector.torproject.org", "Certificate expires in 7 days."),
+        ("[metrics-alerts] Systemd unit onionoo.service failed", "systemd unit failed on backend."),
+        ("[metrics-alerts] Relays per Flag MEDIUM", "Exit flag count shifted slightly."),
+        ("[metrics-alerts] Relays per country MEDIUM", "Thresholds: LOW 5%, MEDIUM 10%, HIGH 25%, CRITICAL 50%."),
+        ("[metrics-alerts] Relays per AS MEDIUM", "AS1234 relay count changed."),
+        ("[metrics-alerts] Relays per nickname prefix MEDIUM", "Prefix cluster changed."),
+        ("[metrics-alerts] Relays per contact string MEDIUM", "Contact group changed."),
+        ("[metrics-alerts] Bridges per transport LOW", "obfs4 bridge count minor variance."),
+        ("[metrics-alerts] Clients per country INFO", "Daily informational summary."),
+        ("[metrics-alerts] [FIRING:1] RelaysPerCountry", "alertname = RelaysPerCountry\nseverity = warning"),
+    ]
+    for title, content in noise_cases:
+        entry = _metrics_alert_item(title=title, content=content)
+        hit = evaluate_metrics_alerts_skip(entry)
+        assert hit is not None and hit[0] == "skipped.gate.housekeeping", title
+
+    # Must also skip @torproject.org (project-sender) automated alertmail before torproject_new_thread bypass.
+    proj_sender_noise = _metrics_alert_item(
+        authority="project-sender",
+        sender_domain="torproject.org",
+        title="Cron <onionoo@onionoo-backend-03> .../updateGeoIP",
+        content="Cron output.",
+    )
+    assert evaluate_pre_draft_skip(store.db, proj_sender_noise, None) == (
+        "skipped.gate.housekeeping",
+        "Routine metrics-alerts cron notification",
+    )
+
+    row = pending(store, _queue_ready(_metrics_alert_item(authority="project-sender", sender_domain="torproject.org"), item_id="ma-noise"))
+    writer = Writer(analysis())
+    out = run_gate(cfg, store, row, writer=writer, checker=Reviewer(verdict()))
+    assert out["status"] == "ignored"
+    assert writer.calls == []
+    assert "skipped.gate.housekeeping" in decision_codes(store, row["id"])
+
+    allowed_cases = [
+        ("[metrics-alerts] Relays per country HIGH", "Relays in IR dropped from 400 to 60 over 2 hours."),
+        ("[metrics-alerts] Relays per AS CRITICAL", "Sudden 70% drop in guard and exit bandwidth on AS24940."),
+        ("[metrics-alerts] Clients per country MAJOR", "Sharp surge in Snowflake and bridge clients from CN."),
+        ("[metrics-alerts] Onion service descriptor traffic EMERGENCY", "Major anomaly in HSDir / onion-service traffic."),
+        ("[metrics-alerts] [FIRING:1] ExitRelayBandwidthDrop", "severity = critical\nExit relay bandwidth dropped 45%."),
+        (
+            "[metrics-alerts] Sudden 40% drop in Tor clients from Iran",
+            "Looking at Onionoo and collector.torproject.org data, direct clients dropped sharply while Snowflake surged.",
+        ),
+        (
+            "Re: [metrics-alerts] Relays per country HIGH",
+            "Confirmed, hosting outage took 180 relays offline.",
+        ),
+        (
+            "Re: [metrics-alerts] Relays per country MEDIUM",
+            "Investigated manually: this is actually a MAJOR censorship block affecting relays and bridges.",
+        ),
+        (
+            "Re: [metrics-alerts] Relays per country MEDIUM",
+            "Confirmed a DDoS prevents access to 400 bridges. Operators reproduced the connection failures.",
+        ),
+        (
+            "[metrics-alerts] Relays per country HIGH",
+            "A DDoS took 60% of exit relays offline. The collector is down too.",
+        ),
+        (
+            "[metrics-alerts] Collector Index Stale",
+            "Triggered while investigating CVE-2026-9999 in directory authority descriptor sync.",
+        ),
+    ]
+    for title, content in allowed_cases:
+        entry = _metrics_alert_item(title=title, content=content)
+        assert evaluate_metrics_alerts_skip(entry) is None, title
+        assert evaluate_pre_draft_skip(store.db, entry, None) is None, title
+
+    protected_metrics_issue = _metrics_alert_item(
+        kind="gitlab_issue",
+        title="[metrics-alerts] Relays per country MEDIUM",
+        content="Security regression affects relay flags.",
+        labels=["Security", "Severity::High"],
+    )
+    assert evaluate_metrics_alerts_skip(protected_metrics_issue) is None
+    assert evaluate_pre_draft_skip(store.db, protected_metrics_issue, None) is None
+
+
+def test_tpa_team_skip_gates_admin_chores_and_preserves_public_outages_and_security(llm_context):
+    """Filter routine `tpo/tpa/team` admin chores while preserving concrete public-service outages, security, and valid emergencies."""
+    cfg, store = llm_context
+
+    # Live API examples and routine chores -> SKIP.
+    should_skip = [
+        _tpa_item(url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42922", title="service lifecycles", content="Track service lifecycle inventory."),
+        _tpa_item(url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42915", title="ADR-113", content="Architecture decision record."),
+        _tpa_item(url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42906", title="disable clamav-freshclam-once.timer", content="Disable systemd timer on hosts."),
+        _tpa_item(url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42472", title="Nextcloud OnlyOffice", content="Nextcloud OnlyOffice container maintenance."),
+        _tpa_item(url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/41177", title="joker billing", content="Renew domain billing at registrar."),
+        _tpa_item(url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42921", title="package: New C-tor release 0.4.9.18", content="Build Debian packages.", labels=["emergency"]),
+        _tpa_item(url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42919", title="postfix LDAP account retirement", content="Retire old mail LDAP account."),
+        _tpa_item(url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42917", title="Create matrix room", content="Create new team matrix room."),
+        _tpa_item(url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42854", title="ticket shredding in RT", content="Configure RT ticket shredding."),
+        _tpa_item(title="retire chi-node-02", content="Decommission old host."),
+        _tpa_item(title="Document upgrade procedures for Debian", labels=["Kind::Documentation"], content="Update docs."),
+        _tpa_item(title="Clean up legacy ansible roles", labels=["Kind::Technical Debt"], content="Technical debt cleanup."),
+        _tpa_item(title="Ganeti cluster maintenance", labels=["emergency"], content="Emergency Ganeti node rebalance."),
+        _tpa_item(title="Prometheus metrics unavailable", labels=["emergency"], content="Prometheus metrics scraping stopped."),
+        _tpa_item(title="Kernel upgrade and reboot on gitlab-01", content="Planned reboot for kernel update; gitlab will be down briefly."),
+        _tpa_item(title="GitLab and Onionoo brief downtime", content="Scheduled kernel update during Sunday maintenance window requires a planned reboot."),
+        _tpa_item(
+            title="Shut down old staging runner",
+            content="See https://gitlab.torproject.org/tpo/tpa/team/-/issues/42915 before we shut down old runner.",
+        ),
+    ]
+    for entry in should_skip:
+        hit = evaluate_tpa_team_skip(entry)
+        assert hit is not None and hit[0] == "skipped.gate.housekeeping", entry["title"]
+        assert evaluate_pre_draft_skip(store.db, entry, None) == hit, entry["title"]
+
+    # Even if opened by a tor-core contributor (e.g., anarcat), routine TPA chores must skip at run_gate.
+    chore_row = pending(
+        store,
+        _queue_ready(
+            _tpa_item(
+                url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42922",
+                author="anarcat",
+                title="service lifecycles",
+                content="Routine service lifecycles update.",
+                public_comments=[make_note(10, "Agreed, updating table.", author="groente", url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42922")],
+            ),
+            item_id="tpa-chore",
+        ),
+    )
+    writer_chore = Writer(analysis())
+    out_chore = run_gate(cfg, store, chore_row, writer=writer_chore, checker=Reviewer(verdict()))
+    assert out_chore["status"] == "ignored"
+    assert writer_chore.calls == []
+    assert "skipped.gate.housekeeping" in decision_codes(store, chore_row["id"])
+
+    # Live outage #42824, public-service incidents, security/outage/incident/TROVE/CVE/valid emergency -> ALLOW.
+    must_allow = [
+        _tpa_item(
+            url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42824",
+            title="GitLab intemittently and unpredictably unresponse for significant chunk of time",
+            content="Users cannot reach gitlab.torproject.org for several minutes.",
+        ),
+        _tpa_item(title="deb.torproject.org outage", content="Package repository unavailable for users."),
+        _tpa_item(title="tails.net expired certificate", content="tails.net unreachable due to expired certificate."),
+        _tpa_item(title="Snowflake broker DDoS attack", content="Snowflake degraded; considering reboot of edge node."),
+        _tpa_item(title="forum.torproject.org offline", content="Forum down for all users."),
+        _tpa_item(title="Investigate compromise on RT server", labels=["Security"], content="Suspected security breach."),
+        _tpa_item(title="Service disruption", labels=["Outage"], content="Public service outage."),
+        _tpa_item(title="Security incident response", labels=["Incident"], content="Incident tracking."),
+        _tpa_item(title="Urgent DNS hijack investigation", labels=["emergency"], content="Public DNS records altered."),
+        _tpa_item(title="Nextcloud advisory", content="Patches CVE-2026-8888."),
+        _tpa_item(title="Tor infra advisory", content="Tracks TROVE-2026-077."),
+        _tpa_item(
+            title="GitLab unavailable for all users",
+            content="GitLab crashes for all users after a kernel update. A reboot did not restore access.",
+        ),
+        _tpa_item(
+            title="GitLab authentication bypass exposes private repositories",
+            content="Unauthenticated users can read private source code.",
+        ),
+    ]
+    for entry in must_allow:
+        assert evaluate_tpa_team_skip(entry) is None, entry["title"]
+        assert evaluate_pre_draft_skip(store.db, entry, None) is None, entry["title"]
+
+    # Updates on an already-published TPA incident story (existing is not None) must not be skipped.
+    existing_story = {"id": "story-tpa-1", "payload": json.dumps({"id": "story-tpa-1", "title": "GitLab outage", "summary": "GitLab was unreachable."})}
+    followup_chore_like = _tpa_item(
+        url="https://gitlab.torproject.org/tpo/tpa/team/-/issues/42824",
+        title="GitLab postmortem and lifecycle follow-up",
+        content="Added postmortem timeline after incident resolution.",
+    )
+    assert evaluate_pre_draft_skip(store.db, followup_chore_like, existing_story) is None
