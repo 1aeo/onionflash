@@ -188,7 +188,7 @@ def source_body_text(source: dict, *, unquoted: bool = False, authored_passages:
         for p in passages:
             if isinstance(p, str) and p:
                 p_texts.append(p)
-            elif isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"]:
+            elif isinstance(p, dict) and not p.get("metadata") and isinstance(p.get("text"), str) and p["text"]:
                 if authored_passages or "author" not in p:
                     p_texts.append(p["text"])
         body = "\n".join(p_texts)

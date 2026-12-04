@@ -10,7 +10,7 @@ from helpers import (
     DATE, LATER, Reviewer, Writer, analysis, editorial_act, insert_approval, item, make_note,
     pending, run_gate, seed_source_story, story_payload, verdict,
 )
-from onionflash import candidate, editorial, review, source_packet
+from onionflash import candidate, editorial, review, review_gate, source_packet
 from onionflash.deterministic.labels import label_limits
 from onionflash.util import source_full_text
 
@@ -82,6 +82,45 @@ def test_release_tag_upgrade_and_skip_mirror_citation(context):
     assert {s["url"] for s in store.stories()[0]["sources"]} == {tag["url"], forum["url"], blog["url"]}
     stored_row = store.db.execute("SELECT status, story_id FROM items WHERE id=?", (blog["id"],)).fetchone()
     assert tuple(stored_row) == ("ignored", released["id"])
+
+    # Even if reviewer sets same_story=released["id"] on an unroutable official release mirror (e.g. bound to a stale stub),
+    # next_step skips cleanly instead of holding as model_hold.
+    announce = item(
+        kind="feed",
+        authority="official",
+        product="arti",
+        title="Arti 2.9.0 released",
+        url="https://lists.torproject.org/mailman3/hyperkitty/list/tor-announce@lists.torproject.org/message/ARTI290/",
+        content="Arti 2.9.0 is released with onion service improvements.",
+    )
+    announce_row = pending(store, announce)
+    prep_ann = store.prepare_candidate(announce_row, forum_draft, LATER)
+    prep_ann["coverage"]["recent"] = [{
+        "id": released["id"],
+        "title": released["title"],
+        "summary": released["summary"],
+        "products": released["products"],
+        "state": "released",
+        "category": "release",
+        "updated_at": LATER,
+    }]
+    prep_ann["row"] = {**prep_ann["row"], "story_id": "stale_stub_id"}
+    skip_with_same_story = review.validate_review(
+        verdict(
+            "skip",
+            criterion="new_information",
+            same_story=released["id"],
+            reason=f"Duplicate of released story {released['id']}.",
+        ),
+        prep_ann["packet"],
+        coverage=prep_ann["coverage"],
+    )
+    step_action, _ = review_gate.next_step(
+        [{"stage": "review", "result": skip_with_same_story, "candidate_hash": prep_ann["candidate_hash"]}],
+        prep_ann["candidate"],
+        prep_ann,
+    )
+    assert step_action == "skip"
 
 
 def test_release_tag_fallback_via_mapped_stories_and_non_upgrade_guards(store):
@@ -284,7 +323,8 @@ def test_gitlab_metadata_passages_format_numbering_and_packet_refs(store):
         ("S1:P4", "GitLab metadata: state=merged; labels=Blocker.", True),
     ]
     assert "S1:P4" in review._packet_refs(prepared["packet"])
-    assert "state=merged" in source_full_text(prepared["packet"])
+    assert any("state=merged" in p["text"] for p in unit["passages"])
+    assert "state=merged" not in source_full_text(prepared["packet"])
     assert label_limits(prepared["packet"]["sources"])["state"] == ["merged"]
 
     # Closed issue includes closed_at when present.

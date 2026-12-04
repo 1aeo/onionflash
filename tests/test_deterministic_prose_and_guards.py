@@ -551,7 +551,7 @@ def test_tracker_summary_openers_deictic_time_and_analyze_wiring(monkeypatch):
 
 
 def test_version_tokens_and_invariants_preserved(tmp_path):
-    assert review.REVIEW_VERSION == "onionflash-review-26"
+    assert review.REVIEW_VERSION == "onionflash-review-27"
     assert review.OUTPUT_TOKENS == 2800
     assert review.CONCISE_RETRY_OUTPUT_TOKENS == 3200
     assert review_gate.MAX_REVIEW_REQUESTS == 8

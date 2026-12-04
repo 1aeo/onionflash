@@ -3665,7 +3665,7 @@
     },
     {
       "id": "tordev-official-question-not-news",
-      "expected": "hold",
+      "expected": "skip",
       "coverage": [
         "news_value"
       ],

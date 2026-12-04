@@ -4506,7 +4506,7 @@ CASES = _load_expanded_cases()
 
 def test_review_prompts_cover_multisource_badge_repair_and_preverdict_check():
     """Verify REVIEW_VERSION, multi-source S1..Sn check, badge-repair rule, internal MR exclusions, and pre-verdict check."""
-    assert review.REVIEW_VERSION == "onionflash-review-26"
+    assert review.REVIEW_VERSION == "onionflash-review-27"
     for prompt in (review.SYSTEM_PROMPT, review.UPDATE_SYSTEM_PROMPT, review.SPECIALIST_PROMPTS["novelty_news"]):
         assert "S1..Sn" in prompt
         assert "revise" in prompt.lower()

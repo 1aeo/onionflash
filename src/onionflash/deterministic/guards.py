@@ -837,7 +837,9 @@ def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> 
         for source in sources
     )
     merged = plain_for_guard("\n".join(source["title"] for source in sources if source.get("kind") == "gitlab_mr" and source.get("upstream_state") == "merged"))
-    all_proof = plain_for_guard("\n".join(passage["text"] for source in sources for passage in source["passages"]))
+    all_proof = plain_for_guard("\n".join(
+        passage["text"] for source in sources for passage in source["passages"] if not passage.get("metadata")
+    ))
     if prepared.get("mode") == "update":
         if prior.get("confidence") == "confirmed" and "confirmed" not in limits["confidence"]:
             limits = {**limits, "confidence": [*limits["confidence"], "confirmed"]}
@@ -853,7 +855,7 @@ def final_holds(candidate: dict, prepared: dict, packet: dict | None = None) -> 
         claimed = claimed_done_verbs(entry["text"]) if any(source.get("kind") == "gitlab_issue" for source, _ in cited_sources) else []
         proof = plain_for_guard("\n".join(
             passage["text"] for source, source_url in cited_sources for passage in source["passages"]
-            if (canonical_url(passage["url"]) if "url" in passage else source_url) in exact_urls
+            if not passage.get("metadata") and (canonical_url(passage["url"]) if "url" in passage else source_url) in exact_urls
         ))
         lead = plain_for_guard(entry["text"])
         texts = (entry["text"],)

@@ -26,7 +26,7 @@ from onionflash.review_gate import (OUTCOME_STAGES, ReviewRequests, _parallel_in
                                     _step_specialist_verify, advance_review, initial_review_state,
                                     recovery_status)
 from onionflash.schema import ITEM_ID_RE
-from onionflash.source_packet import LIMITS, OPTIONAL_SOURCE_FIELDS, normalize_labels, number_sources
+from onionflash.source_packet import LIMITS, OPTIONAL_SOURCE_FIELDS, _metadata_passages, normalize_labels, number_sources
 from onionflash.store import Store
 from onionflash.util import effective_authority, item_cluster, mandatory_news_rule, plain_text, safe_canonical_url, story_cluster
 
@@ -81,7 +81,12 @@ def _expand_source(src: dict) -> tuple[dict, list]:
         rule_item = {**unit, "content": body}
         if (rule := mandatory_news_rule({**rule_item, "authority": effective_authority(rule_item)})) is not None:
             unit["mandatory_news_rule"] = rule
-    return unit, [src["title"], *src["passages"]]
+    extra_meta = (
+        []
+        if any(isinstance(p, dict) and p.get("metadata") for p in src["passages"])
+        else _metadata_passages(unit)
+    )
+    return unit, [src["title"], *src["passages"], *extra_meta]
 
 
 def expand(corpus: dict) -> list[dict]:
@@ -147,7 +152,7 @@ def writer_item(source: dict) -> dict:
     item = {key: source.get(key) for key in ("url", "title", "kind", "authority", "product", "published_at",
                                              "updated_at", "upstream_state")} | {
         "labels": normalize_labels(source.get("labels")),
-        "content": "\n\n".join(passage["text"] for passage in passages if "author" not in passage),
+        "content": "\n\n".join(passage["text"] for passage in passages if "author" not in passage and not passage.get("metadata")),
         "public_comments": [{"author": passage["author"], "created_at": passage["created_at"], "url": passage["url"],
                              "body": passage["text"]} for passage in passages if "author" in passage]}
     for opt in OPTIONAL_SOURCE_FIELDS:

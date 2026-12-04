@@ -584,6 +584,18 @@ def _news(result, *, mandatory: bool = False) -> bool:
     return new_info and (mandatory or result["criteria"]["news_value"]["outcome"] == "pass")
 
 
+def _is_covered_release_duplicate_skip(prepared: dict, result: dict) -> bool:
+    """Allow an official duplicate release mirror setting `same_story` to skip when already released."""
+    target_id = result.get("same_story")
+    row_cluster = (prepared.get("row") or {}).get("cluster_key") or ""
+    if not (isinstance(target_id, str) and target_id and row_cluster.startswith("release:")):
+        return False
+    target = _live_recent(prepared.get("coverage") or {}, target_id)
+    if target is None or target.get("state") != "released":
+        return False
+    return (candidate_mod.release_story_key("", target) or "") == row_cluster
+
+
 def _can_route(candidate: dict, prepared: dict, result: dict, target_id) -> bool:
     """Route a new item only when its overlap and publication policy allow attachment."""
     if not isinstance(target_id, str) or not target_id:
@@ -820,7 +832,11 @@ def next_step(reviews, candidate, prepared, *, specialists: int = 1):
             return "hold", (stage, "model_hold")
         if not official or (
             result["criteria"]["new_information"]["outcome"] == "fail"
-            and (prepared.get("mode") == "update" or not result.get("same_story"))
+            and (
+                prepared.get("mode") == "update"
+                or not result.get("same_story")
+                or _is_covered_release_duplicate_skip(prepared, result)
+            )
         ):
             return (
                 "verify"
