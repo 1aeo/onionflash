@@ -1113,6 +1113,7 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
         tail = []
         if len(developing) < limit:
             rem = limit - len(developing)
+            seen_ids = {r["id"] for r in developing}
             tail_cond = (
                 f"((i.story_id IS NOT NULL AND NOT {developing_expr} AND {live_story_cond}) "
                 f"OR {cited_by_story})"
@@ -1132,9 +1133,12 @@ def _candidates(store, source, observed, key, *, dirauth_users=None, tor_core_us
                         break
                     after_id = batch[-1]["id"]
                     for trow in batch:
+                        if trow["id"] in seen_ids:
+                            continue
                         if _is_mr_cited_by_live_story(
                             trow["id"], trow["_url"], trow["_story_id"], story_citations, live_story_ids
                         ):
+                            seen_ids.add(trow["id"])
                             tail.append({k: trow[k] for k in ("id", "content_hash", "payload")})
                             if len(tail) >= rem:
                                 break

@@ -1087,6 +1087,7 @@ def test_completed_action_excuses_runtime_conditional_clauses():
     # Live tor#41491 phrasing and passive/present runtime conditional variants are excused.
     for clean_summary in (
         "It proposes a dirauth rolling 24-hour cache so a relay's HSDir flag can persist when the relay is removed from consensuses during the ongoing attack.",
+        "If, for any reason, a relay gets disabled under load, clients retry.",
         "If a relay gets disabled under load, clients fall back to another guard.",
         "Whenever a bridge becomes revoked from the cache, streams retry.",
         "Unless keys are automatically rotated, descriptors expire.",
@@ -1258,6 +1259,32 @@ def test_unattributed_commenter_scope_narrowing_guard():
         },
     )
     assert "unattributed_scope_narrowing" not in final_holds(ec["candidate"], prep, mixed_thread_pkt)
+
+    # Unrelated trusted comment mentioning "not on CI" must NOT suppress unattributed scope narrowing.
+    unrelated_trusted_pkt = copy.deepcopy(ec["packet"])
+    unrelated_trusted_pkt["sources"][0]["passages"].insert(
+        2,
+        {
+            "author": "core-dev",
+            "created_at": "2026-11-10T11:30:00Z",
+            "url": "https://example.org/sources/2428eec1be0fc04772dd66ec#note_3",
+            "text": "The regression test is not on CI yet.",
+        },
+    )
+    assert "unattributed_scope_narrowing" in final_holds(ec["candidate"], prep, unrelated_trusted_pkt)
+
+    # Settled trusted comment narrowing an unrelated target ("Windows 11") must NOT suppress "1.3"/"1.2.x" hold.
+    mismatch_trusted_pkt = copy.deepcopy(ec["packet"])
+    mismatch_trusted_pkt["sources"][0]["passages"].insert(
+        2,
+        {
+            "author": "core-dev",
+            "created_at": "2026-11-10T11:30:00Z",
+            "url": "https://example.org/sources/2428eec1be0fc04772dd66ec#note_4",
+            "text": "Confirmed: only Windows 11 builds are affected.",
+        },
+    )
+    assert "unattributed_scope_narrowing" in final_holds(ec["candidate"], prep, mismatch_trusted_pkt)
 
     # Tentative first-person narrowing by a tor_core user still holds if stated as unattributed fact.
     core_tentative_pkt = copy.deepcopy(ec["packet"])

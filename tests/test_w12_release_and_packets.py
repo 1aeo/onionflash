@@ -552,3 +552,59 @@ def test_store_skip_cites_existing_release_when_same_story_omits_id_in_reason(co
     )
     assert res["status"] == "ignored" and res["story_id"] == released["id"]
     assert mirror["url"] in {s["url"] for s in story_payload(store, released["id"])["sources"]}
+
+
+def test_multi_source_metadata_character_share_preserves_descriptions():
+    """Preserve prose and metadata across 8 sources under both 10-note and 5-note passage splits."""
+    from onionflash.store import Store
+
+    def _run_eight_source_case(note_count: int):
+        with Store(":memory:") as mem:
+            notes = [
+                make_note(n, f"Note {n:02d}.", author="dev", created_at=DATE, url="https://gitlab.torproject.org/tpo/core/tor/-/work_items/42000")
+                for n in range(note_count)
+            ]
+            sources_list = []
+            story_refs = []
+            for idx in range(8):
+                u = f"https://gitlab.torproject.org/tpo/core/tor/-/work_items/{42000 + idx}"
+                it = item(
+                    kind="gitlab_issue",
+                    url=u,
+                    title=f"Issue title {idx:02d} text!",
+                    content=f"Distinctive description text for issue {idx:02d}. " * 2,
+                    upstream_state="opened",
+                    labels=["Security", "Severity::medium", "Component::Core"],
+                    public_comments=[{**n, "url": f"{u}#note_{i+1}"} for i, n in enumerate(notes)],
+                )
+                mem.ingest(it, DATE)
+                row = mem.db.execute("SELECT id FROM items WHERE url=?", (u,)).fetchone()
+                sources_list.append({**it, "id": row["id"]})
+                story_refs.append({"id": row["id"], "url": u})
+            pkt, _ = source_packet.build_packet(
+                mem.db,
+                sources_list[0],
+                {"sources": story_refs},
+                {"sources": [{"url": r["url"]} for r in story_refs]},
+                sources_list[0]["id"],
+            )
+            assert not pkt["missing_sources"]
+            assert len(pkt["sources"]) == 8
+            return pkt["sources"]
+
+    # Case A: 10 short notes across 8 sources — exact char-budget starvation scenario where ev[:count] excludes meta.
+    case_a = _run_eight_source_case(10)
+    for idx, src in enumerate(case_a):
+        assert any(f"Issue title {idx:02d}" in p["text"] for p in src["passages"])
+        for n in range(5):
+            assert any(f"Note {n:02d}." in p["text"] for p in src["passages"])
+        if idx == 0:
+            assert any("Distinctive description" in p["text"] for p in src["passages"])
+        assert src["passages"][-1].get("metadata") is True
+
+    # Case B: 5 short notes across 8 sources (1 title + 5 notes + 1 description + 1 meta = 8 <= 64/8).
+    case_b = _run_eight_source_case(5)
+    for idx, src in enumerate(case_b):
+        assert any(f"Issue title {idx:02d}" in p["text"] for p in src["passages"])
+        assert any("Distinctive description" in p["text"] for p in src["passages"])
+        assert src["passages"][-1].get("metadata") is True

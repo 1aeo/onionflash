@@ -1553,9 +1553,10 @@ def test_evaluate_with_pre_gates_skips_before_llm_and_preserves_default(evaluati
     ]) == 0
     assert seen_opts == [False, True]
 
-    # 5) Preserve tag_enriched when reconstructing triage items in _run_pre_gates.
+    # 5) Preserve tag_enriched when reconstructing triage items in _pre_gate_skip.
     with module.Store(":memory:") as pre_store:
-        enriched_tag_src = {
+        repeat_body = "Arti v2.9.0 tag carries release notes listing crate dependency versions, changelog summaries, and packaging updates."
+        base_tag_src = {
             "id": "S1",
             "url": "https://gitlab.torproject.org/tpo/core/arti/-/tags/arti-v2.9.0",
             "title": "arti-v2.9.0",
@@ -1565,13 +1566,15 @@ def test_evaluate_with_pre_gates_skips_before_llm_and_preserves_default(evaluati
             "published_at": "2026-12-01T12:05:51Z",
             "updated_at": "2026-12-01T12:05:51Z",
             "upstream_state": "",
-            "tag_enriched": True,
-            "passages": [{"id": "S1:P1", "text": "Release notes for arti-v2.9.0."}],
+            "passages": [
+                {"id": "S1:P1", "text": "arti-v2.9.0"},
+                {"id": "S1:P2", "text": repeat_body},
+            ],
         }
         prior_tag = {
             "id": "b" * 24,
             "title": "Arti v2.9.0 tag",
-            "summary": "Release notes for arti-v2.9.0.",
+            "summary": repeat_body,
             "why_it_matters": "",
             "category": "release",
             "products": ["arti"],
@@ -1581,9 +1584,24 @@ def test_evaluate_with_pre_gates_skips_before_llm_and_preserves_default(evaluati
             "tags": ["release"],
             "published_at": "2026-12-01T12:05:51Z",
             "updated_at": "2026-12-01T12:05:51Z",
-            "sources": [{"url": enriched_tag_src["url"], "title": "arti-v2.9.0"}],
+            "sources": [{"url": base_tag_src["url"], "title": "arti-v2.9.0"}],
         }
-        pre_res_tag = module._pre_gate_skip(
+        # Without tag_enriched=True, repeating prior_tag skips deterministically.
+        pre_res_unenriched = module._pre_gate_skip(
+            pre_store,
+            {"existing_coverage": {"prior_story": prior_tag, "recent": [], "truncated": False}},
+            prior_tag,
+            base_tag_src,
+            module.writer_item(base_tag_src),
+            draft=True,
+            dirauth_users=[],
+            tor_core_users=[],
+        )
+        assert pre_res_unenriched == ("skipped.gate.no_new_content", "Existing story update repeats already-covered facts")
+
+        # With tag_enriched=True preserved, repeat suppression stands down for enriched tag review.
+        enriched_tag_src = {**base_tag_src, "tag_enriched": True}
+        pre_res_enriched = module._pre_gate_skip(
             pre_store,
             {"existing_coverage": {"prior_story": prior_tag, "recent": [], "truncated": False}},
             prior_tag,
@@ -1593,4 +1611,4 @@ def test_evaluate_with_pre_gates_skips_before_llm_and_preserves_default(evaluati
             dirauth_users=[],
             tor_core_users=[],
         )
-        assert pre_res_tag is None
+        assert pre_res_enriched is None

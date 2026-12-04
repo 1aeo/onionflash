@@ -156,6 +156,7 @@ def _is_conditional_runtime_done_verb(left_win: str, right_win: str, word: str) 
         if re.search(r",\s*(?:and|but|so|yet|while|whereas|however|then)\b", after_conj, re.IGNORECASE):
             return False
         before_comma, after_comma = after_conj.rsplit(",", 1)
+        before_comma = before_comma.lstrip(" ,")
         if (
             before_comma.strip()
             and not re.match(r"^\s*(?:or|and)\b", after_comma, re.IGNORECASE)
@@ -788,11 +789,38 @@ _COMMENT_NARROWING_RE = re.compile(
     r"\b(?:only\s+on|only\s+affects?|not\s+on|not\s+affected|unaffected)\b",
     re.IGNORECASE,
 )
+_SETTLED_SCOPE_NARROW_RE = re.compile(
+    r"\b(?:only\s+(?:on|affects?|impacts?|in)|(?:is|are|was|were)\s+not\s+affected|"
+    r"does\s+not\s+affect|do\s+not\s+affect|not\s+affected|unaffected)\b",
+    re.IGNORECASE,
+)
+_SCOPE_TOKEN_STOPWORDS = frozenset({
+    "the", "and", "only", "not", "this", "that", "these", "those", "with", "from", "into",
+    "affect", "affects", "affected", "impact", "impacts", "impacted", "branch", "branches",
+    "release", "releases", "version", "versions", "issue", "crash", "relay", "relays",
+    "confirmed", "test", "tests", "yet", "for", "are", "was", "were",
+})
 _TENTATIVE_FIRST_PERSON_NARROW_RE = re.compile(
     r"\b(?:i\s+(?:can|could)\s+reproduce\b[^.!?\n]{0,80}\bonly\s+(?:on|in|with)\b"
     r"|i\s+only\s+(?:see|reproduce|observe|hit|notice|ran\s+into)\b[^.!?\n]{0,40}\b(?:on|in|with)\b)",
     re.IGNORECASE,
 )
+
+
+def _trusted_scope_supports_sentence(sent: str, trusted_proofs: list[str]) -> bool:
+    cand_tokens = {
+        tok for tok in re.findall(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", sent.casefold())
+        if len(tok) >= 2 and tok not in _SCOPE_TOKEN_STOPWORDS
+    }
+    for proof in trusted_proofs:
+        if not _SETTLED_SCOPE_NARROW_RE.search(proof):
+            continue
+        if not cand_tokens or any(
+            re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", proof.casefold())
+            for tok in cand_tokens
+        ):
+            return True
+    return False
 
 
 def _has_unattributed_commenter_scope_narrowing(texts: tuple[str, ...], packet: dict | None, prepared: dict) -> bool:
@@ -805,6 +833,7 @@ def _has_unattributed_commenter_scope_narrowing(texts: tuple[str, ...], packet: 
     prep = prepared if isinstance(prepared, dict) else {}
     trusted_users = tor_core_user_set(prep.get("tor_core_users")) | dirauth_user_set(prep.get("dirauth_users"))
     desc_parts: list[str] = []
+    trusted_parts: list[str] = []
     untrusted_parts: list[str] = []
     authors: set[str] = set()
     for src in sources:
@@ -824,7 +853,7 @@ def _has_unattributed_commenter_scope_narrowing(texts: tuple[str, ...], packet: 
                         if author_raw.casefold() not in trusted_users or _TENTATIVE_FIRST_PERSON_NARROW_RE.search(p_text):
                             untrusted_parts.append(p_text)
                         else:
-                            desc_parts.append(p_text)
+                            trusted_parts.append(plain_for_guard(p_text))
                 elif p_text:
                     desc_parts.append(p_text)
     desc_proof = plain_for_guard("\n".join(desc_parts))
@@ -844,6 +873,8 @@ def _has_unattributed_commenter_scope_narrowing(texts: tuple[str, ...], packet: 
             if not sent or not _UNIVERSAL_SCOPE_NARROW_RE.search(sent):
                 continue
             if _SCOPE_ATTRIBUTION_CUE_RE.search(sent) or any(pat.search(sent) for pat in author_res):
+                continue
+            if trusted_parts and _trusted_scope_supports_sentence(sent, trusted_parts):
                 continue
             return True
     return False

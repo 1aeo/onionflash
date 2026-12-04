@@ -466,7 +466,8 @@ def build_packet(
     # characters.
     evidences = [view + tail + meta for _, view, meta, tail, *_ in units]
     counts = _shares([len(ev) for ev in evidences], [len(wv) for *_, wv in units], LIMITS["max_passages"])
-    chars = _shares([sum(len(p["text"]) for p in ev[:count]) for ev, count in zip(evidences, counts)],
+    chars = _shares([sum(len(p["text"]) for p in ev[:max(0, count - len(meta))]) + sum(len(p["text"]) for p in meta[:min(len(meta), count)])
+                     for ev, count, (_, _, meta, *_) in zip(evidences, counts, units)],
                     [sum(len(p["text"]) for p in wv) for *_, wv in units], LIMITS["max_source_chars"])
     trimmed = []
     for index, (unit, view, meta_passages, tail_passages, _, source_bindings, _) in enumerate(units):
