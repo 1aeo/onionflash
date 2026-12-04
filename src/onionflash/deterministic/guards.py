@@ -789,8 +789,17 @@ _COMMENT_NARROWING_RE = re.compile(
     r"\b(?:only\s+on|only\s+affects?|not\s+on|not\s+affected|unaffected)\b",
     re.IGNORECASE,
 )
+_AFFIRMATIVE_SCOPE_CAND_RE = re.compile(
+    r"\b(?:affects?\s+only|only\s+affects?|limited\s+to\s+only|only\s+impacts?|impacts?\s+only)\b",
+    re.IGNORECASE,
+)
 _NEGATIVE_SCOPE_CAND_RE = re.compile(
     r"\b(?:(?:is|are)\s+not\s+affected|does\s+not\s+affect|do\s+not\s+affect)\b",
+    re.IGNORECASE,
+)
+_SCOPE_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*[;,]\s*|\s+\b(?:but|while|though|although|yet|whereas)\b\s*|"
+    r"\s+\band\b(?=\s+(?:(?!\band\b).){1,80}\b(?:not\s+(?:affected|on|in)|unaffected|does\s+not\s+affect|do\s+not\s+affect|only\s+(?:on|affects?|impacts?|in)|affects?\s+only|impacts?\s+only)\b)",
     re.IGNORECASE,
 )
 _SETTLED_SCOPE_NARROW_RE = re.compile(
@@ -819,21 +828,51 @@ def _scope_tokens(text: str) -> set[str]:
     }
 
 
-def _trusted_scope_supports_sentence(sent: str, trusted_proofs: list[str]) -> bool:
-    cand_tokens = _scope_tokens(sent)
-    cand_is_negative = bool(_NEGATIVE_SCOPE_CAND_RE.search(sent))
-    for proof in trusted_proofs:
-        proof_tokens = _scope_tokens(proof)
-        for m in _SETTLED_SCOPE_NARROW_RE.finditer(proof):
+def _clause_supported_by_proof_clauses(
+    c_tokens: set[str],
+    *,
+    want_neg: bool,
+    proof_clauses: list[str],
+) -> bool:
+    for pc in proof_clauses:
+        pc_tokens = _scope_tokens(pc)
+        for m in _SETTLED_SCOPE_NARROW_RE.finditer(pc):
             if (not_on_span := m.group("not_on_span")) is not None:
-                if cand_is_negative and cand_tokens and (_scope_tokens(not_on_span) & cand_tokens):
+                if want_neg and c_tokens and (_scope_tokens(not_on_span) & c_tokens):
                     return True
                 continue
-            if m.group("neg") is not None and not cand_is_negative:
+            if m.group("neg") is not None:
+                if want_neg and (not c_tokens or (c_tokens & pc_tokens)):
+                    return True
                 continue
-            if not cand_tokens or (cand_tokens & proof_tokens):
+            if not want_neg and (not c_tokens or (c_tokens & pc_tokens)):
                 return True
     return False
+
+
+def _trusted_scope_supports_sentence(sent: str, trusted_proofs: list[str]) -> bool:
+    proof_clauses = [
+        c.strip()
+        for proof in trusted_proofs
+        for c in _SCOPE_CLAUSE_SPLIT_RE.split(proof)
+        if c and c.strip()
+    ]
+    if not proof_clauses:
+        return False
+    cand_clauses = [c.strip() for c in _SCOPE_CLAUSE_SPLIT_RE.split(sent) if c and c.strip() and _UNIVERSAL_SCOPE_NARROW_RE.search(c)]
+    if not cand_clauses:
+        return False
+    for clause in cand_clauses:
+        c_tokens = _scope_tokens(clause)
+        c_aff = bool(_AFFIRMATIVE_SCOPE_CAND_RE.search(clause))
+        c_neg = bool(_NEGATIVE_SCOPE_CAND_RE.search(clause))
+        if not c_aff and not c_neg:
+            return False
+        if c_aff and not _clause_supported_by_proof_clauses(c_tokens, want_neg=False, proof_clauses=proof_clauses):
+            return False
+        if c_neg and not _clause_supported_by_proof_clauses(c_tokens, want_neg=True, proof_clauses=proof_clauses):
+            return False
+    return True
 
 
 def _has_unattributed_commenter_scope_narrowing(texts: tuple[str, ...], packet: dict | None, prepared: dict) -> bool:

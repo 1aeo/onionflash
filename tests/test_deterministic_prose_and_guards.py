@@ -1340,6 +1340,32 @@ def test_unattributed_commenter_scope_narrowing_guard():
     win_aff_cand = {**win_cand, "summary": "The crash only affects Windows."}
     assert "unattributed_scope_narrowing" in final_holds(win_aff_cand, prep, win_trusted_pkt)
 
+    # Trusted affirmative ("only affects Windows") must NOT clear a negative claim ("does not affect Windows").
+    win_only_pkt = copy.deepcopy(ec["packet"])
+    win_only_pkt["sources"][0]["passages"].insert(
+        2,
+        {
+            "author": "core-dev",
+            "created_at": "2026-11-10T11:30:00Z",
+            "url": "https://example.org/sources/2428eec1be0fc04772dd66ec#note_7",
+            "text": "Confirmed: this only affects Windows.",
+        },
+    )
+    assert "unattributed_scope_narrowing" in final_holds(win_cand, prep, win_only_pkt)
+
+    # Clause-scoped polarity: "Linux is unaffected, while Windows is affected." must NOT clear "does not affect Windows.".
+    clause_bleed_pkt = copy.deepcopy(ec["packet"])
+    clause_bleed_pkt["sources"][0]["passages"].insert(
+        2,
+        {
+            "author": "core-dev",
+            "created_at": "2026-11-10T11:30:00Z",
+            "url": "https://example.org/sources/2428eec1be0fc04772dd66ec#note_8",
+            "text": "Confirmed: Linux is unaffected, while Windows is affected.",
+        },
+    )
+    assert "unattributed_scope_narrowing" in final_holds(win_cand, prep, clause_bleed_pkt)
+
     # Official authority, gitlab_mr, and update mode are exempt.
     official_pkt = copy.deepcopy(ec["packet"])
     official_pkt["sources"][0]["authority"] = "official"
