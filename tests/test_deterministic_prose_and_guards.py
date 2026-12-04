@@ -1090,6 +1090,7 @@ def test_completed_action_excuses_runtime_conditional_clauses():
         "HSDir relays can lose the HSDir flag when repeatedly removed from the consensus in a reported ongoing attack, reducing hidden-service directory flag stickiness.",
         "If, for any reason, a relay gets disabled under load, clients retry.",
         "If a relay gets disabled under load, clients fall back to another guard.",
+        "If keys were removed, clients would reconnect.",
         "Whenever a bridge becomes revoked from the cache, streams retry.",
         "Unless keys are automatically rotated, descriptors expire.",
         "Whether a circuit is subsequently dropped depends on congestion.",

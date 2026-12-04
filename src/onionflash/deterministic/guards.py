@@ -199,9 +199,13 @@ def _is_conditional_runtime_done_verb(left_win: str, right_win: str, word: str) 
     if low_word in _COND_PASSIVE_WORDS and (
         _COND_PASSIVE_AUX_RE.search(after_conj)
         or (
-            (_COND_REDUCED_PASSIVE_RE.match(after_conj) or _COND_PAST_PASSIVE_AUX_RE.search(after_conj))
-            and _COND_RUNTIME_COMPONENT_RE.search(cond_clause)
+            _COND_PAST_PASSIVE_AUX_RE.search(after_conj)
+            and (
+                intro.group(0).casefold() in {"if", "unless", "whether"}
+                or _COND_RUNTIME_COMPONENT_RE.search(cond_clause)
+            )
         )
+        or (_COND_REDUCED_PASSIVE_RE.match(after_conj) and _COND_RUNTIME_COMPONENT_RE.search(cond_clause))
     ):
         return True
     if low_word in _COND_PRESENT_WORDS and _COND_RUNTIME_SUBJECT_RE.search(after_conj):
