@@ -1959,3 +1959,113 @@ def test_source_passage_dedup_proposals_refs_and_tails_speculative_guards():
     assert tails_advisory_target_version(mixed_shipped_tails) == "6.8"
     affirmative_tails = {**speculative_tails, "content": "Fixed in Tails 6.8."}
     assert tails_advisory_target_version(affirmative_tails) == "6.8"
+
+
+def test_tag_filter_config_validation_and_collector_skip_without_enrichment_calls(tmp_path):
+    """Validate `tag_include`/`tag_exclude` at config load and drop excluded tags before enrichment."""
+    valid_path = write_toml(
+        tmp_path,
+        '[[sources]]\n'
+        'id = "tb-tags"\n'
+        'kind = "tag"\n'
+        'product = "tor-browser"\n'
+        'authority = "official"\n'
+        'url = "https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom"\n'
+        'tag_include = ["^tor-browser-"]\n'
+        'tag_exclude = ["-build\\\\d+$", "^base-browser-"]\n',
+        name="valid_tags.toml",
+        with_source=False,
+    )
+    loaded = load_config(valid_path)
+    assert loaded["sources"][0]["tag_include"] == ["^tor-browser-"]
+    assert loaded["sources"][0]["tag_exclude"] == [r"-build\d+$", "^base-browser-"]
+
+    for key, val, match in (
+        ("tag_include", "[]", "Invalid source tag_include"),
+        ("tag_exclude", "[]", "Invalid source tag_exclude"),
+        ("tag_include", '["[unclosed"]', "Invalid regex in source tag_include"),
+        ("tag_exclude", '[""]', "Invalid source tag_exclude"),
+        ("tag_include", "123", "Invalid source tag_include"),
+    ):
+        bad_path = write_toml(
+            tmp_path,
+            '[[sources]]\n'
+            'id = "tb-tags"\n'
+            'kind = "tag"\n'
+            'url = "https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom"\n'
+            f'{key} = {val}\n',
+            name=f"bad_{key}.toml",
+            with_source=False,
+        )
+        with pytest.raises(ValueError, match=match):
+            load_config(bad_path)
+
+    non_tag_path = write_toml(
+        tmp_path,
+        '[[sources]]\n'
+        'id = "f"\n'
+        'kind = "feed"\n'
+        'url = "https://example.org/feed.xml"\n'
+        'tag_include = ["^tor-"]\n',
+        name="non_tag.toml",
+        with_source=False,
+    )
+    with pytest.raises(ValueError, match="requires kind = 'tag'"):
+        load_config(non_tag_path)
+
+    feed_url = "https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom"
+    atom_all_excluded = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        '<title>Tags</title><id>urn:tags</id><updated>2026-11-08T12:00:00Z</updated>'
+        '<entry><title>base-browser-153.9.0esr-16.0-1-build1</title>'
+        '<link rel="alternate" type="text/html" href="https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags/base-browser-153.9.0esr-16.0-1-build1"/>'
+        '<id>urn:t1</id><updated>2026-11-08T12:00:00Z</updated></entry>'
+        '<entry><title>tor-browser-153.9.0esr-16.0-1-build1</title>'
+        '<link rel="alternate" type="text/html" href="https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags/tor-browser-153.9.0esr-16.0-1-build1"/>'
+        '<id>urn:t2</id><updated>2026-11-08T11:00:00Z</updated></entry>'
+        '<entry><title>FIREFOX_153_9_0esr_BUILD1</title>'
+        '<link rel="alternate" type="text/html" href="https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags/FIREFOX_153_9_0esr_BUILD1"/>'
+        '<id>urn:t3</id><updated>2026-11-08T10:00:00Z</updated></entry>'
+        '</feed>'
+    ).encode("utf-8")
+
+    tag_src = source(
+        id="tb-tags",
+        kind="tag",
+        product="tor-browser",
+        authority="official",
+        url=feed_url,
+        tag_include=["^tor-browser-"],
+        tag_exclude=[r"-build\d+$"],
+    )
+    # Only the feed GET should happen; zero GitLab repository/tags or compare API calls.
+    client_none = FakeClient([response(atom_all_excluded, url=feed_url)])
+    res_none = collect.collect_source(client_none, tag_src, {}, DEFAULTS["collection"], "2026-11-08T12:05:00Z")
+    assert res_none["items"] == []
+    assert res_none["skipped"] == 3
+    assert len(client_none.calls) == 1
+
+    # When one promoted tag passes, only that tag proceeds and gets enriched; excluded tags increment skipped.
+    atom_mixed = atom_all_excluded.replace(
+        b"</feed>",
+        b'<entry><title>tor-browser-153.9.0esr-16.0-1</title>'
+        b'<link rel="alternate" type="text/html" href="https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags/tor-browser-153.9.0esr-16.0-1"/>'
+        b'<id>urn:t4</id><updated>2026-11-08T12:01:00Z</updated></entry></feed>',
+    )
+    tags_api_resp = json.dumps([
+        {
+            "name": "tor-browser-153.9.0esr-16.0-1",
+            "message": "Promoted Tor Browser 16.0 release\n- Security fix for desktop.",
+            "release": None,
+        }
+    ]).encode("utf-8")
+    client_mixed = FakeClient([
+        response(atom_mixed, url=feed_url),
+        response(tags_api_resp, url="https://gitlab.torproject.org/api/v4/projects/tpo%2Fapplications%2Ftor-browser/repository/tags?per_page=15"),
+    ])
+    res_mixed = collect.collect_source(client_mixed, tag_src, {}, DEFAULTS["collection"], "2026-11-08T12:05:00Z")
+    assert [it["title"] for it in res_mixed["items"]] == ["tor-browser-153.9.0esr-16.0-1"]
+    assert res_mixed["skipped"] == 3
+    assert res_mixed["items"][0]["tag_enriched"] is True
+    assert len(client_mixed.calls) == 2

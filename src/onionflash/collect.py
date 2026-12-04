@@ -14,6 +14,7 @@ from xml.parsers import expat
 
 import feedparser
 
+from .deterministic.sources import matches_tag_filters
 from .transport import FetchError, HttpClient
 from .util import (
     LIST_ARCHIVE_HOST, UTC, _url_host, after, canonical_json, canonical_url, effective_authority, format_utc,
@@ -1030,6 +1031,12 @@ def _feed(
             continue
         if not item["title"]:
             continue
+        if source.get("kind") == "tag" and (source.get("tag_include") or source.get("tag_exclude")):
+            project_path = _gitlab_tags_project_path(url) or _gitlab_tags_project_path(source.get("url", ""))
+            tag_name = (_gitlab_item_tag_ref(item, project_path) if project_path is not None else None) or item["title"]
+            if not matches_tag_filters(tag_name, source):
+                skipped += 1
+                continue
         if archive_senders and (
             sender_auth := _sender_authority(rss_authors[index], settings.get("trusted_operator_domains", ()))
         ) is not None:

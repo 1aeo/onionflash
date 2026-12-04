@@ -141,21 +141,27 @@ connection returns the newest notes with `last`; it does not support a `sort`
 argument. [GitLab documents anonymous query access, null authorization responses,
 and the `/api/graphql` endpoint](https://docs.gitlab.com/api/graphql/).
 
-Set `[comments].enabled = true` to opt in. Only issue sources that declare their
-exact `gitlab_project` take part, each read through its own origin's
-`/api/graphql`, and the adapter accepts no password, token, authorization header
+Set `[comments].enabled = true` to opt in. Issue and merge-request sources (`gitlab_issue` and
+`gitlab_mr`) that declare their exact `gitlab_project` take part, each read through its own
+origin's `/api/graphql`, and the adapter accepts no password, token, authorization header
 or session cookie. A response must match the configured project and its public
-visibility, the issue must match and be non-confidential, and only notes whose
-`internal` and `system` flags are both false are kept. Raw responses and upstream
-error text are never saved or logged. Each check reads an issue's newest notes in
+visibility, issues must match and be non-confidential, merge requests must match their
+canonical IID/URL (normalizing `opened`/`closed`/`merged` state without setting issue-only
+`closed_at`), and only notes whose `internal` and `system` flags are both false are kept.
+Raw responses and upstream error text are never saved or logged. To keep GraphQL polling
+bounded on noisy repositories, `gitlab_mr` note enrichment only polls MRs that are either
+cited by a live published story or are `pending`/`rejected`, non-housekeeping, and carry a
+high-signal label (`security`, `blocker`, `dirauth`, `directory authority`, `trove`,
+`bug`, etc.), a TROVE/CVE/security reference, or a configured `dirauth_gitlab_users` /
+`tor_core_gitlab_users` author. Each check reads an item's newest notes in
 one bounded request; checks repeat after 30 minutes and share fixed per-run
 limits, so older notes can be missing. A failed or unverifiable check keeps the
 last verified notes. Notes stay attributed, untrusted reports with their authors,
 creation dates (and edit timestamps when edited) and exact URLs. A new, edited or
-deleted note queues the issue for analysis again, and only a newly cited note
+deleted note queues the item for analysis again, and only a newly cited note
 moves the story's date, to the time the note was written (or edited, when an
 update cites a changed note). Once comments are turned off, or a source loses its
-`gitlab_project`, an issue's next revision is analyzed without its notes.
+`gitlab_project`, an item's next revision is analyzed without its notes.
 
 ### Tor Metrics timeline
 
@@ -204,12 +210,13 @@ citations follow the [publication review](FINAL_REVIEW.md) update and tag rules.
 | Source | Reason for keeping it outside automatic news publication for now |
 | --- | --- |
 | [TPA infrastructure issues](https://gitlab.torproject.org/tpo/tpa/team) | Useful incidents mixed with substantial routine administration; add if infrastructure coverage is desired. |
-| [Tor Browser tags](https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom) | Mixes Browser/base-browser and stable/alpha/build tags; needs explicit product/version filtering. |
+| [Tor Browser tags](https://gitlab.torproject.org/tpo/applications/tor-browser/-/tags?format=atom) | Mixes `tor-browser`, `base-browser`, `mullvad-browser`/`mb`, `FIREFOX_*`, and `-buildN` candidate tags; configure `tag_include` / `tag_exclude` regexes on `kind = "tag"` sources (evaluated before staging/enrichment) before enabling, while `parse_tor_browser_tag` / `item_cluster` keeps non-promoted tags from impersonating `release:tor-browser:<version>`. |
 
 ## Remaining work
 
-1. **Broader discussion coverage.** Merge-request discussions and older comments
-   beyond the bounded newest-note window remain outside the anonymous issue adapter.
+1. **Broader discussion coverage.** Older comments beyond the bounded newest-note
+   window (and low-signal, non-cited merge requests) remain outside the anonymous
+   GitLab comment adapter.
 2. **Long-term measurement.** Dedicated per-revision timing records would support
    latency reporting. Keep source timestamps distinct from observation and
    publication time. Accuracy and preserved articles take priority over latency analytics.
