@@ -791,14 +791,15 @@ _COMMENT_NARROWING_RE = re.compile(
 )
 _SETTLED_SCOPE_NARROW_RE = re.compile(
     r"\b(?:only\s+(?:on|affects?|impacts?|in)|(?:is|are|was|were)\s+not\s+affected|"
-    r"does\s+not\s+affect|do\s+not\s+affect|not\s+affected|unaffected)\b",
+    r"does\s+not\s+affect|do\s+not\s+affect|not\s+affected|unaffected|"
+    r"not\s+(?:on|in)\s+(?P<not_on_span>[^.!?\n;]{1,80}))",
     re.IGNORECASE,
 )
 _SCOPE_TOKEN_STOPWORDS = frozenset({
     "the", "and", "only", "not", "this", "that", "these", "those", "with", "from", "into",
     "affect", "affects", "affected", "impact", "impacts", "impacted", "branch", "branches",
     "release", "releases", "version", "versions", "issue", "crash", "relay", "relays",
-    "confirmed", "test", "tests", "yet", "for", "are", "was", "were",
+    "confirmed", "test", "tests", "yet", "for", "are", "was", "were", "or",
 })
 _TENTATIVE_FIRST_PERSON_NARROW_RE = re.compile(
     r"\b(?:i\s+(?:can|could)\s+reproduce\b[^.!?\n]{0,80}\bonly\s+(?:on|in|with)\b"
@@ -807,19 +808,24 @@ _TENTATIVE_FIRST_PERSON_NARROW_RE = re.compile(
 )
 
 
-def _trusted_scope_supports_sentence(sent: str, trusted_proofs: list[str]) -> bool:
-    cand_tokens = {
-        tok for tok in re.findall(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", sent.casefold())
+def _scope_tokens(text: str) -> set[str]:
+    return {
+        tok for tok in re.findall(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", text.casefold())
         if len(tok) >= 2 and tok not in _SCOPE_TOKEN_STOPWORDS
     }
+
+
+def _trusted_scope_supports_sentence(sent: str, trusted_proofs: list[str]) -> bool:
+    cand_tokens = _scope_tokens(sent)
     for proof in trusted_proofs:
-        if not _SETTLED_SCOPE_NARROW_RE.search(proof):
-            continue
-        if not cand_tokens or any(
-            re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", proof.casefold())
-            for tok in cand_tokens
-        ):
-            return True
+        proof_tokens = _scope_tokens(proof)
+        for m in _SETTLED_SCOPE_NARROW_RE.finditer(proof):
+            if (not_on_span := m.group("not_on_span")) is not None:
+                if cand_tokens and (_scope_tokens(not_on_span) & cand_tokens):
+                    return True
+                continue
+            if not cand_tokens or (cand_tokens & proof_tokens):
+                return True
     return False
 
 

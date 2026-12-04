@@ -1301,6 +1301,28 @@ def test_unattributed_commenter_scope_narrowing_guard():
     desc_narrowed_pkt["sources"][0]["passages"][2]["text"] = "This only affects 1.3; 1.2.x is unaffected."
     assert "unattributed_scope_narrowing" not in final_holds(ec["candidate"], prep, desc_narrowed_pkt)
 
+    # Settled trusted negative phrasing ("not on Windows") clears hold for matching candidate ("does not affect Windows").
+    win_cand = {
+        **ec["candidate"],
+        "title": "Relay crash affects Linux builds",
+        "summary": "The crash does not affect Windows.",
+    }
+    win_trusted_pkt = copy.deepcopy(ec["packet"])
+    win_trusted_pkt["sources"][0]["passages"].insert(
+        2,
+        {
+            "author": "core-dev",
+            "created_at": "2026-11-10T11:30:00Z",
+            "url": "https://example.org/sources/2428eec1be0fc04772dd66ec#note_5",
+            "text": "Confirmed: the crash occurs on Linux, not on Windows.",
+        },
+    )
+    assert "unattributed_scope_narrowing" not in final_holds(win_cand, prep, win_trusted_pkt)
+
+    # Settled trusted "not on CI" must still NOT clear "does not affect Windows" even with shared "regression".
+    reg_cand = {**win_cand, "summary": "The regression crash does not affect Windows."}
+    assert "unattributed_scope_narrowing" in final_holds(reg_cand, prep, unrelated_trusted_pkt)
+
     # Official authority, gitlab_mr, and update mode are exempt.
     official_pkt = copy.deepcopy(ec["packet"])
     official_pkt["sources"][0]["authority"] = "official"
