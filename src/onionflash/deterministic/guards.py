@@ -114,11 +114,15 @@ def plain_for_guard(text: str) -> str:
 _COND_CLAUSE_INTRO_RE = re.compile(r"\b(?:if|when|whenever|unless|whether)\b", re.IGNORECASE)
 _COND_PASSIVE_ADVERBS = (
     r"automatically|subsequently|repeatedly|temporarily|silently|briefly|"
-    r"periodically|frequently|permanently|incorrectly|wrongly|unintentionally|"
+    r"periodically|frequently|incorrectly|wrongly|unintentionally|"
     r"accidentally|otherwise"
 )
 _COND_PASSIVE_AUX_RE = re.compile(
-    rf"\b(?:is|are|gets?|becomes?|were)\s+(?:(?:being|{_COND_PASSIVE_ADVERBS})\s+)*$",
+    rf"\b(?:is|are|gets?|becomes?)\s+(?:(?:being|{_COND_PASSIVE_ADVERBS})\s+)*$",
+    re.IGNORECASE,
+)
+_COND_PAST_PASSIVE_AUX_RE = re.compile(
+    rf"\bwere\s+(?:(?:being|{_COND_PASSIVE_ADVERBS})\s+)*$",
     re.IGNORECASE,
 )
 _COND_REDUCED_PASSIVE_RE = re.compile(
@@ -128,13 +132,15 @@ _COND_REDUCED_PASSIVE_RE = re.compile(
 _COND_PASSIVE_WORDS = frozenset({"removed", "disabled", "revoked", "rotated", "dropped"})
 _COND_PRESENT_WORDS = frozenset({"removes", "disables", "revokes", "rotates", "deploys", "ships"})
 _COND_ENGINEERING_ANCHOR_RE = re.compile(
-    r"\b(?:tor|arti|0\.\d+|merg(?:e|ed|es|ing)|prs?|mrs?|commits?|committed|patch(?:es|ed|ing)?|releas(?:e|ed|es|ing))\b",
+    r"\b(?:tor|arti|0\.\d+|merg(?:e|ed|es|ing)|prs?|mrs?|commits?|committed|patch(?:es|ed|ing)?|"
+    r"releas(?:e|ed|es|ing)|codebase|repo(?:sitory)?|source\s+(?:code|tree)|upstream|branch(?:es)?|tickets?)\b",
     re.IGNORECASE,
 )
 _COND_RUNTIME_COMPONENT_NOUNS = (
     r"relays?|dirauths?|authorit(?:y|ies)|clients?|bridges?|consensus(?:es)?|flags?|"
     r"guards?|hsdirs?|circuits?|nodes?|peers?|caches?|descriptors?|services?|streams?"
 )
+_COND_RUNTIME_COMPONENT_RE = re.compile(rf"\b(?:{_COND_RUNTIME_COMPONENT_NOUNS})\b", re.IGNORECASE)
 _COND_RUNTIME_SUBJECT_RE = re.compile(
     rf"\b(?:{_COND_RUNTIME_COMPONENT_NOUNS})\b"
     r"(?:\s+(?:automatically|subsequently|also|now|always|silently|typically|generally|temporarily|immediately))*\s*$",
@@ -191,7 +197,11 @@ def _is_conditional_runtime_done_verb(left_win: str, right_win: str, word: str) 
         return False
     low_word = word.casefold()
     if low_word in _COND_PASSIVE_WORDS and (
-        _COND_PASSIVE_AUX_RE.search(after_conj) or _COND_REDUCED_PASSIVE_RE.match(after_conj)
+        _COND_PASSIVE_AUX_RE.search(after_conj)
+        or (
+            (_COND_REDUCED_PASSIVE_RE.match(after_conj) or _COND_PAST_PASSIVE_AUX_RE.search(after_conj))
+            and _COND_RUNTIME_COMPONENT_RE.search(cond_clause)
+        )
     ):
         return True
     if low_word in _COND_PRESENT_WORDS and _COND_RUNTIME_SUBJECT_RE.search(after_conj):
