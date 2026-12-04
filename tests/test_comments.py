@@ -2397,3 +2397,203 @@ def test_gitlab_mr_tail_paging_skips_false_substring_matches_and_rotates_retract
 
     picked = comments._candidates(store, src, LATER, comments._source_key(src))
     assert [r["id"] for r in picked] == ["zz_mr_true"]
+
+
+def _page_response(notes, *, has_previous, start_cursor=None, is_mr=False, state="opened", closed_at=None, **kw):
+    """Build a GraphQL Response with explicit `pageInfo` for backward-pagination tests."""
+    if is_mr:
+        data = _gql_mr_notes_response(notes, state=state, as_dict=True, **kw)
+        conn = data["data"]["project"]["mergeRequest"]["notes"]
+    else:
+        data = gql_notes_response(notes, as_dict=True, **kw)
+        data["data"]["project"]["issue"]["state"] = state
+        if closed_at is not None:
+            data["data"]["project"]["issue"]["closedAt"] = closed_at
+        conn = data["data"]["project"]["issue"]["notes"]
+    conn["pageInfo"] = {"hasPreviousPage": has_previous, "startCursor": start_cursor}
+    return Response(200, json.dumps(data).encode(), {}, ENDPOINT)
+
+
+def test_issue_backward_pagination_recovers_older_human_notes():
+    """Paginate past 40 system notes on page 1 to recover older human comments on page 2."""
+    assert comments.MAX_NOTE_PAGES == 3
+    assert "$before: String = null" in comments.QUERY
+    assert "pageInfo { hasPreviousPage startCursor }" in comments.QUERY
+
+    sys_page1 = [
+        gql_note(str(100 + i), f"changed label {i}", author="bot",
+                 createdAt=f"2026-11-08T11:{i:02d}:00Z", system=True)
+        for i in range(NOTE_WINDOW)
+    ]
+    human_old = gql_note("10", "Root cause confirmed in circuit padding.", author="arma",
+                         createdAt="2026-11-08T10:00:00Z")
+    human_mid = gql_note("20", "Follow-up patch posted.", author="nickm",
+                         createdAt="2026-11-08T10:30:00Z")
+    client = FakeClient([
+        _page_response(sys_page1, has_previous=True, start_cursor="cur-p1", state="closed", closed_at="2026-11-08T11:55:00Z"),
+        _page_response([human_mid], has_previous=True, start_cursor="cur-p2", state="opened"),
+        _page_response([human_old, gql_note("20", "Duplicate shifted copy.", author="nickm",
+                                            createdAt="2026-11-08T10:30:00Z")],
+                       has_previous=False, start_cursor="cur-p3", state="opened"),
+    ])
+    win = fetch_comments(client, issue_source(), _issue())
+    assert len(client.calls) == 3
+    assert client.calls[0][2]["json_body"]["query"] == comments.QUERY
+    assert client.calls[0][2]["json_body"]["variables"] == {"project": PROJECT, "iid": "41473", "size": NOTE_WINDOW}
+    assert client.calls[1][2]["json_body"]["variables"] == {
+        "project": PROJECT, "iid": "41473", "size": NOTE_WINDOW, "before": "cur-p1",
+    }
+    assert client.calls[2][2]["json_body"]["variables"] == {
+        "project": PROJECT, "iid": "41473", "size": NOTE_WINDOW, "before": "cur-p2",
+    }
+    assert [n["id"] for n in win] == ["gid://gitlab/Note/20", "gid://gitlab/Note/10"]
+    assert win[0]["body"] == "Follow-up patch posted."
+    assert win.graphql_truncated is False
+    assert win.truncated is False
+    assert win.upstream_state == "closed"
+    assert win.closed_at == "2026-11-08T11:55:00Z"
+    assert "10" in win.seen_node_keys and "100" in win.seen_node_keys
+
+
+def test_mr_backward_pagination_uses_mr_query():
+    """Paginate `gitlab_mr` notes backward with `MR_QUERY` and preserve page-1 MR state."""
+    assert "$before: String = null" in comments.MR_QUERY
+    assert "pageInfo { hasPreviousPage startCursor }" in comments.MR_QUERY
+
+    src, mr = _mr_source(), _mr_item()
+    sys_page1 = [
+        gql_note(str(200 + i), "added commit", author="bot",
+                 createdAt=f"2026-11-08T11:{i:02d}:00Z", url=mr["url"], system=True)
+        for i in range(NOTE_WINDOW)
+    ]
+    mr_human = gql_note("55", "Backported to maint-0.4.9.", author="dgoulet",
+                        createdAt="2026-11-08T09:00:00Z", url=mr["url"])
+    client = FakeClient([
+        _page_response(sys_page1, has_previous=True, start_cursor="mr-c1", is_mr=True, state="merged"),
+        _page_response([mr_human], has_previous=False, start_cursor="mr-c0", is_mr=True, state="opened"),
+    ])
+    win = fetch_comments(client, src, mr)
+    assert len(client.calls) == 2
+    assert client.calls[0][2]["json_body"]["query"] == comments.MR_QUERY
+    assert "before" not in client.calls[0][2]["json_body"]["variables"]
+    assert client.calls[1][2]["json_body"]["variables"]["before"] == "mr-c1"
+    assert [n["id"] for n in win] == ["gid://gitlab/Note/55"]
+    assert win.upstream_state == "merged"
+    assert win.closed_at == ""
+    assert win.graphql_truncated is False
+
+
+@pytest.mark.parametrize("mode", ["max_comments", "total_chars"])
+def test_pagination_stops_early_when_human_budget_saturated(mode):
+    """Stop after page 1 when `MAX_COMMENTS` or `TOTAL_CHARS` of valid human notes is already met."""
+    if mode == "max_comments":
+        nodes = [
+            gql_note(str(i), f"Human reply {i}.", createdAt=f"2026-11-08T11:{i:02d}:00Z")
+            for i in range(comments.MAX_COMMENTS)
+        ]
+    else:
+        # 4 notes x 2000 chars == TOTAL_CHARS (8000), fewer than MAX_COMMENTS (12).
+        nodes = [
+            gql_note(str(i), "x" * comments.COMMENT_CHARS, createdAt=f"2026-11-08T11:{i:02d}:00Z")
+            for i in range(comments.TOTAL_CHARS // comments.COMMENT_CHARS)
+        ]
+    client = FakeClient([_page_response(nodes, has_previous=True, start_cursor="c-unused")])
+    win = fetch_comments(client, issue_source(), _issue())
+    assert len(client.calls) == 1
+    assert win.graphql_truncated is True
+    assert win.truncated is True
+
+
+def test_pagination_ignores_empty_notes_when_checking_saturation_and_enforces_page_cap():
+    """Do not count empty/future notes toward saturation, and enforce `MAX_NOTE_PAGES = 3`."""
+    p1_empty_and_sys = [
+        gql_note("90", "   ", createdAt="2026-11-08T11:30:00Z"),
+        gql_note("91", "Future note.", createdAt="2099-01-01T00:00:00Z"),
+        *[gql_note(str(100 + i), "sys", createdAt=f"2026-11-08T11:{i:02d}:00Z", system=True) for i in range(5)],
+    ]
+    p2_sys = [gql_note(str(200 + i), "sys", createdAt=f"2026-11-08T10:{i:02d}:00Z", system=True) for i in range(5)]
+    p3_human = [gql_note("15", "Recovered on page 3.", createdAt="2026-11-08T09:00:00Z")]
+    p4_should_not_fetch = [gql_note("5", "Page 4 unreachable.", createdAt="2026-11-08T08:00:00Z")]
+    client = FakeClient([
+        _page_response(p1_empty_and_sys, has_previous=True, start_cursor="c1"),
+        _page_response(p2_sys, has_previous=True, start_cursor="c2"),
+        _page_response(p3_human, has_previous=True, start_cursor="c3"),
+        _page_response(p4_should_not_fetch, has_previous=False),
+    ])
+    win = fetch_comments(client, issue_source(), _issue())
+    assert len(client.calls) == comments.MAX_NOTE_PAGES == 3
+    assert [c[2]["json_body"]["variables"].get("before") for c in client.calls] == [None, "c1", "c2"]
+    assert [n["id"] for n in win] == ["gid://gitlab/Note/15"]
+    assert win.graphql_truncated is True
+    assert win.truncated is True
+
+
+def test_pagination_cycle_guards_and_fail_closed_page2_preserve_prior_snapshot(comments_env):
+    """Stop on duplicate/missing `startCursor`, and fail closed on page-2 errors without mutating saved notes."""
+    # 1) Duplicate startCursor cycle guard
+    dup_client = FakeClient([
+        _page_response([gql_note("10", "sys", system=True)], has_previous=True, start_cursor="loop-cur"),
+        _page_response([gql_note("9", "Older human comment.", createdAt="2026-11-08T10:00:00Z")],
+                       has_previous=True, start_cursor="loop-cur"),
+    ])
+    win_dup = fetch_comments(dup_client, issue_source(), _issue())
+    assert len(dup_client.calls) == 2
+    assert len(win_dup) == 1 and win_dup.graphql_truncated is True
+
+    # 2) Missing/blank startCursor stops immediately without page 2
+    for bad_cursor in (None, "", "   "):
+        missing_client = FakeClient([
+            _page_response([gql_note("10", "sys", system=True)], has_previous=True, start_cursor=bad_cursor),
+        ])
+        win_missing = fetch_comments(missing_client, issue_source(), _issue())
+        assert len(missing_client.calls) == 1
+        assert win_missing.graphql_truncated is True
+
+    # 3) Fail-closed error on page 2 aborts enrichment without mutating prior snapshot
+    cfg, store = comments_env
+    store.ingest(_issue(), DATE)
+    initial_note = gql_note("1", "Verified prior comment.", createdAt="2026-11-08T11:00:00Z")
+    assert enrich_with_client(cfg, store, FakeClient([gql_notes_response([initial_note])]), DATE)["changed"] == 1
+    before_row = dict(store.db.execute("SELECT * FROM items").fetchone())
+
+    bad_page2 = _page_response([gql_note("2", "SECRET leaked", internal=None)], has_previous=False)
+    err_page2 = Response(200, json.dumps({"errors": [{"message": "SECRET upstream"}]}).encode(), {}, ENDPOINT)
+    for failing_p2, exc_type in ((bad_page2, CommentError), (err_page2, comments.EndpointError)):
+        client = FakeClient([
+            _page_response([gql_note("10", "sys", system=True)], has_previous=True, start_cursor="c1"),
+            failing_p2,
+        ])
+        with pytest.raises(exc_type):
+            fetch_comments(client, issue_source(), _issue())
+
+    later = after(comments.INTERVAL_SECONDS + 60, DATE)
+    rep = enrich_with_client(
+        cfg,
+        store,
+        FakeClient([
+            _page_response([gql_note("10", "sys", system=True)], has_previous=True, start_cursor="c1"),
+            bad_page2,
+        ]),
+        later,
+    )
+    assert rep["failed"] == 1 and rep["changed"] == 0
+    assert dict(store.db.execute("SELECT * FROM items").fetchone()) == before_row
+    assert "SECRET" not in "\n".join(store.db.iterdump())
+
+
+def test_pagination_omitted_page_info_backward_compatibility():
+    """Preserve single-request `NOTE_WINDOW` truncation fallback when mocked responses omit `pageInfo`."""
+    short_client = FakeClient([gql_notes_response([gql_note("1")])])
+    win_short = fetch_comments(short_client, issue_source(), _issue())
+    assert len(short_client.calls) == 1
+    assert win_short.graphql_truncated is False
+
+    full_nodes = [
+        gql_note(str(i), f"Note {i}.", createdAt=f"2026-11-08T11:{i:02d}:00Z")
+        for i in range(NOTE_WINDOW)
+    ]
+    full_client = FakeClient([gql_notes_response(full_nodes)])
+    win_full = fetch_comments(full_client, issue_source(), _issue())
+    assert len(full_client.calls) == 1
+    assert win_full.graphql_truncated is True
+    assert win_full.truncated is True
