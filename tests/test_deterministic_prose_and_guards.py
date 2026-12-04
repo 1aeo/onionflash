@@ -1323,6 +1323,23 @@ def test_unattributed_commenter_scope_narrowing_guard():
     reg_cand = {**win_cand, "summary": "The regression crash does not affect Windows."}
     assert "unattributed_scope_narrowing" in final_holds(reg_cand, prep, unrelated_trusted_pkt)
 
+    # Contrasting clause ("not on Linux, but it affects Windows.") must NOT clear "does not affect Windows.".
+    contrast_pkt = copy.deepcopy(ec["packet"])
+    contrast_pkt["sources"][0]["passages"].insert(
+        2,
+        {
+            "author": "core-dev",
+            "created_at": "2026-11-10T11:30:00Z",
+            "url": "https://example.org/sources/2428eec1be0fc04772dd66ec#note_6",
+            "text": "Confirmed: the crash is not on Linux, but it affects Windows.",
+        },
+    )
+    assert "unattributed_scope_narrowing" in final_holds(win_cand, prep, contrast_pkt)
+
+    # Trusted negative ("not on Windows") must NOT clear an affirmative claim ("only affects Windows").
+    win_aff_cand = {**win_cand, "summary": "The crash only affects Windows."}
+    assert "unattributed_scope_narrowing" in final_holds(win_aff_cand, prep, win_trusted_pkt)
+
     # Official authority, gitlab_mr, and update mode are exempt.
     official_pkt = copy.deepcopy(ec["packet"])
     official_pkt["sources"][0]["authority"] = "official"

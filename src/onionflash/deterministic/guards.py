@@ -789,10 +789,14 @@ _COMMENT_NARROWING_RE = re.compile(
     r"\b(?:only\s+on|only\s+affects?|not\s+on|not\s+affected|unaffected)\b",
     re.IGNORECASE,
 )
+_NEGATIVE_SCOPE_CAND_RE = re.compile(
+    r"\b(?:(?:is|are)\s+not\s+affected|does\s+not\s+affect|do\s+not\s+affect)\b",
+    re.IGNORECASE,
+)
 _SETTLED_SCOPE_NARROW_RE = re.compile(
-    r"\b(?:only\s+(?:on|affects?|impacts?|in)|(?:is|are|was|were)\s+not\s+affected|"
-    r"does\s+not\s+affect|do\s+not\s+affect|not\s+affected|unaffected|"
-    r"not\s+(?:on|in)\s+(?P<not_on_span>[^.!?\n;]{1,80}))",
+    r"\b(?:only\s+(?:on|affects?|impacts?|in)|"
+    r"(?P<neg>(?:(?:is|are|was|were)\s+not\s+affected|does\s+not\s+affect|do\s+not\s+affect|not\s+affected|unaffected))|"
+    r"not\s+(?:on|in)\s+(?P<not_on_span>(?:(?!\b(?:but|while|though|although|yet|whereas)\b)[^.!?\n;,])+))",
     re.IGNORECASE,
 )
 _SCOPE_TOKEN_STOPWORDS = frozenset({
@@ -817,12 +821,15 @@ def _scope_tokens(text: str) -> set[str]:
 
 def _trusted_scope_supports_sentence(sent: str, trusted_proofs: list[str]) -> bool:
     cand_tokens = _scope_tokens(sent)
+    cand_is_negative = bool(_NEGATIVE_SCOPE_CAND_RE.search(sent))
     for proof in trusted_proofs:
         proof_tokens = _scope_tokens(proof)
         for m in _SETTLED_SCOPE_NARROW_RE.finditer(proof):
             if (not_on_span := m.group("not_on_span")) is not None:
-                if cand_tokens and (_scope_tokens(not_on_span) & cand_tokens):
+                if cand_is_negative and cand_tokens and (_scope_tokens(not_on_span) & cand_tokens):
                     return True
+                continue
+            if m.group("neg") is not None and not cand_is_negative:
                 continue
             if not cand_tokens or (cand_tokens & proof_tokens):
                 return True
