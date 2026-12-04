@@ -2004,3 +2004,267 @@ def test_candidates_pagination_does_not_starve_cited_items(tmp_path):
 
         cands = comments._candidates(store, src, after(120, DATE), key)
         assert any(c["id"] == it_cited["id"] for c in cands)
+
+
+def _mr_source(**kw):
+    return source(**{
+        "id": "arti-merges",
+        "name": "Arti MRs",
+        "kind": "gitlab_mr",
+        "gitlab_project": "tpo/core/arti",
+        "url": ORIGIN + "/api/v4/projects/647/merge_requests",
+        "authority": "development",
+        "product": "arti",
+        **kw,
+    })
+
+
+def _mr_item(**kw):
+    url = kw.get("url", f"{ORIGIN}/tpo/core/arti/-/merge_requests/4697")
+    return item(**{
+        "id": digest(url),
+        "source_id": "arti-merges",
+        "url": url,
+        "title": "Fix security regression in relay circuit crypto",
+        "content": "Addresses CVE-2026-9999 in onion service handshake.",
+        "kind": "gitlab_mr",
+        "product": "arti",
+        "authority": "development",
+        "labels": [],
+        "upstream_state": "merged",
+        **kw,
+    })
+
+
+def _gql_mr_notes_response(
+    notes=None,
+    *,
+    project="tpo/core/arti",
+    project_id="647",
+    iid="4697",
+    mr_url=None,
+    state="merged",
+    merged_at="2026-11-08T11:30:00Z",
+    as_dict=False,
+    **project_changes,
+):
+    web_url = mr_url or f"{ORIGIN}/{project}/-/merge_requests/{iid}"
+    proj = {
+        "id": f"gid://gitlab/Project/{project_id}",
+        "fullPath": project,
+        "visibility": "public",
+        "webUrl": f"{ORIGIN}/{project}",
+        "mergeRequest": {
+            "iid": str(iid),
+            "state": state,
+            "mergedAt": merged_at,
+            "webUrl": web_url,
+            "notes": {"nodes": [gql_note(iid=iid, project=project, url=web_url)] if notes is None else notes},
+        },
+        **project_changes,
+    }
+    data = {"data": {"project": proj}}
+    return data if as_dict else Response(200, json.dumps(data).encode(), {}, ENDPOINT)
+
+
+def test_gitlab_mr_graphql_comment_config_identity_and_fail_closed_checks(tmp_path):
+    """Support `gitlab_mr` GraphQL notes with strict project/MR/note identity, state normalization, and no `closed_at`."""
+    cfg_path = tmp_path / "mr_config.toml"
+    cfg_path.write_text(
+        '[comments]\nenabled=true\n'
+        '[[sources]]\nid="arti-merges"\nkind="gitlab_mr"\n'
+        'url="https://gitlab.torproject.org/api/v4/projects/647/merge_requests"\n'
+        'gitlab_project="tpo/core/arti"\n'
+    )
+    loaded = load_config(cfg_path)
+    assert comments._identity(loaded["sources"][0])[0] == "tpo/core/arti"
+
+    bad_cfg = tmp_path / "bad_mr_config.toml"
+    bad_cfg.write_text(
+        '[comments]\nenabled=true\n'
+        '[[sources]]\nid="f"\nkind="feed"\n'
+        'url="https://example.org/feed.xml"\n'
+        'gitlab_project="tpo/core/arti"\n'
+    )
+    with pytest.raises(ValueError, match="GitLab issue or merge request source"):
+        load_config(bad_cfg)
+
+    src = _mr_source()
+    mr = _mr_item()
+    assert comments._issue_identity is comments._item_identity
+    assert comments._item_identity(src, mr)[4] == "4697"
+
+    with pytest.raises(CommentError, match="Merge request URL"):
+        fetch_comments(FakeClient([]), src, _mr_item(url=f"{ORIGIN}/other/proj/-/merge_requests/4697"))
+
+    client = FakeClient([
+        _gql_mr_notes_response([
+            gql_note("10", internal=True, body="SECRET_INT", url=mr["url"]),
+            gql_note("11", system=True, body="SECRET_SYS", url=mr["url"]),
+            gql_note("12", body="Confirmed backport to release branch.", author="Diziet", url=mr["url"]),
+        ])
+    ])
+    win = fetch_comments(client, src, mr)
+    assert client.calls[0][2]["json_body"]["query"] == comments.MR_QUERY
+    assert win.upstream_state == "merged"
+    assert win.closed_at == ""
+    assert len(win) == 1 and win[0]["url"] == f"{mr['url']}#note_12"
+
+    for bad_state, expected_state in (("MERGED", "merged"), ("OPENED", "opened"), ("CLOSED", "closed"), ("locked", "")):
+        w = fetch_comments(FakeClient([_gql_mr_notes_response([], state=bad_state)]), src, mr)
+        assert w.upstream_state == expected_state and w.closed_at == ""
+
+    composed = _compose(mr, win, DATE, source_key="mr-k")
+    assert "closed_at" not in composed
+    assert composed["upstream_state"] == "merged"
+
+    # Fail closed on non-public visibility, mismatched iid/webUrl, unknown note flags, or bad note URL.
+    with pytest.raises(CommentError, match="Public project"):
+        fetch_comments(FakeClient([_gql_mr_notes_response(visibility="private")]), src, mr)
+    bad_iid = _gql_mr_notes_response(as_dict=True)
+    bad_iid["data"]["project"]["mergeRequest"]["iid"] = "999"
+    with pytest.raises(CommentError, match="Public merge request"):
+        fetch_comments(FakeClient([Response(200, json.dumps(bad_iid).encode(), {}, ENDPOINT)]), src, mr)
+    bad_note_url = _gql_mr_notes_response(
+        [gql_note("12", url=f"{ORIGIN}/tpo/core/arti/-/merge_requests/999")],
+    )
+    with pytest.raises(CommentError, match="merge request"):
+        fetch_comments(FakeClient([bad_note_url]), src, mr)
+    bad_note_flag = _gql_mr_notes_response([gql_note("12", internal=None, url=mr["url"])])
+    with pytest.raises(CommentError, match="visibility is unknown"):
+        fetch_comments(FakeClient([bad_note_flag]), src, mr)
+
+
+def test_gitlab_mr_high_signal_gating_and_limits(tmp_path):
+    """Gate `gitlab_mr` polling strictly to live-cited or non-housekeeping high-signal pending/rejected MRs."""
+    src = _mr_source()
+    cfg = make_config(tmp_path, sources=[src], comments={"enabled": True})
+    with Store(cfg["storage"]["database"]) as store:
+        u_cited_ignored = f"{ORIGIN}/tpo/core/arti/-/merge_requests/101"
+        u_retracted = f"{ORIGIN}/tpo/core/arti/-/merge_requests/102"
+        u_sec_label = f"{ORIGIN}/tpo/core/arti/-/merge_requests/103"
+        u_core_author = f"{ORIGIN}/tpo/core/arti/-/merge_requests/104"
+        u_rejected_trove = f"{ORIGIN}/tpo/core/arti/-/merge_requests/105"
+        u_housekeeping = f"{ORIGIN}/tpo/core/arti/-/merge_requests/106"
+        u_low_signal = f"{ORIGIN}/tpo/core/arti/-/merge_requests/107"
+        u_ignored_sec = f"{ORIGIN}/tpo/core/arti/-/merge_requests/108"
+
+        mr_cited = _mr_item(
+            url=u_cited_ignored,
+            title="Routine cleanup linked to story",
+            content="Ordinary cleanup MR.",
+            author="external_user",
+            labels=[],
+        )
+        mr_retracted = _mr_item(
+            url=u_retracted,
+            title="Retracted story MR",
+            content="Ordinary cleanup MR.",
+            author="external_user",
+            labels=[],
+        )
+        mr_sec_label = _mr_item(
+            url=u_sec_label,
+            title="Update guard selection timeouts",
+            content="Adjust guard selection timeouts.",
+            author="external_user",
+            labels=["Security"],
+        )
+        mr_core_author = _mr_item(
+            url=u_core_author,
+            title="Fix relay descriptor parsing edge case",
+            content="Handles malformed lines safely.",
+            author="nickm",
+            labels=[],
+        )
+        mr_rejected_trove = _mr_item(
+            url=u_rejected_trove,
+            title="Patch TROVE-2026-002 handshake bug",
+            content="Mitigates handshake issue.",
+            author="external_user",
+            labels=[],
+        )
+        mr_housekeeping = _mr_item(
+            url=u_housekeeping,
+            title="ci: fix cargo-semver-checks job",
+            content="Updates CI pipeline script.",
+            author="nickm",
+            labels=[],
+        )
+        mr_low_signal = _mr_item(
+            url=u_low_signal,
+            title="Rename internal helper function",
+            content="Clarifies variable naming.",
+            author="external_user",
+            labels=["refactoring"],
+        )
+        mr_ignored_sec = _mr_item(
+            url=u_ignored_sec,
+            title="Fix CVE-2026-8888",
+            content="Security patch already ignored without story.",
+            author="nickm",
+            labels=["security"],
+        )
+
+        # Seed live published story citing u_cited_ignored, and a retracted story owning u_retracted.
+        live_story = seed_story(
+            store,
+            _mr_item(url=f"{ORIGIN}/tpo/core/arti/-/merge_requests/100", title="Live parent MR", content="Live story body."),
+            analysis(title="Live story", summary="Live story summary.", evidence=["Live story body."]),
+            key="live-mr-story",
+            at=DATE,
+        )
+        live_story["sources"].append({"id": mr_cited["id"], "url": u_cited_ignored, "title": mr_cited["title"], "published_at": DATE})
+        retracted_story = seed_story(
+            store,
+            mr_retracted,
+            analysis(title="Retracted MR story", summary="Retracted body.", evidence=["Ordinary cleanup MR."]),
+            key="retracted-mr-story",
+            at=DATE,
+        )
+        for entry in (mr_cited, mr_sec_label, mr_core_author, mr_rejected_trove, mr_housekeeping, mr_low_signal, mr_ignored_sec):
+            store.ingest(entry, DATE)
+        with store.db:
+            store.db.execute("UPDATE stories SET payload=? WHERE id=?", (json.dumps(live_story), live_story["id"]))
+            store.db.execute(
+                """INSERT INTO editorial_controls(story_id,revision,locked,retracted,notice_action,notice_reason,notice_at)
+                   VALUES(?,1,0,1,'retract','Retracted.',?)""",
+                (retracted_story["id"], DATE),
+            )
+            store.db.execute("UPDATE items SET status='ignored' WHERE id IN (?,?)", (mr_cited["id"], mr_ignored_sec["id"]))
+            store.db.execute("UPDATE items SET status='rejected' WHERE id=?", (mr_rejected_trove["id"],))
+            # Even if REST refresh runs on low-signal/housekeeping/ignored MRs, no check is requested.
+            later = after(60, DATE)
+        for skipped_mr in (mr_housekeeping, mr_low_signal, mr_ignored_sec):
+            merge_cached_comments(store, {**skipped_mr, "updated_at": later}, src, later)
+        assert store.db.execute("SELECT COUNT(*) FROM comment_cache").fetchone()[0] == 0
+
+        # Also test non-starvation when many low-signal pending MRs precede a high-signal one.
+        for idx in range(10):
+            noise = _mr_item(
+                url=f"{ORIGIN}/tpo/core/arti/-/merge_requests/{200 + idx}",
+                title=f"Minor typo cleanup {idx}",
+                content="Adjust whitespace.",
+                author="external_user",
+                labels=[],
+            )
+            store.ingest(noise, DATE)
+
+        seen_iids: list[str] = []
+
+        class _MRClient(_ClientBase):
+            def request(self, _method, _endpoint, **kwargs):
+                iid = kwargs["json_body"]["variables"]["iid"]
+                seen_iids.append(iid)
+                return _gql_mr_notes_response([gql_note("1", iid=iid, project="tpo/core/arti", url=f"{ORIGIN}/tpo/core/arti/-/merge_requests/{iid}")], iid=iid)
+
+        # MAX_ISSUES_PER_SOURCE = 4 bounds each pass; run twice to observe all eligible MRs.
+        enrich_with_client(cfg, store, _MRClient(), after(120, DATE))
+        enrich_with_client(cfg, store, _MRClient(), after(180, DATE))
+        seen_set = set(seen_iids)
+        assert {"100", "101", "103", "104", "105"} <= seen_set
+        assert "102" not in seen_set
+        assert "106" not in seen_set
+        assert "107" not in seen_set
+        assert "108" not in seen_set
+        assert not any(str(200 + idx) in seen_set for idx in range(10))

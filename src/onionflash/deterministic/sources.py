@@ -990,10 +990,100 @@ def tails_advisory_target_version(item: dict) -> str | None:
     return None
 
 
+_TOR_BROWSER_TAG_RE = re.compile(
+    r"^(?P<prefix>tor-browser|tbb|base-browser|mullvad-browser|mb)-"
+    r"(?:(?P<ff_version>\d+\.\d+(?:\.\d+)?(?:esr|a\d+|b\d+)?)-)?"
+    r"(?P<version>\d+\.\d+(?:\.\d+)?(?:[-.]?(?:alpha|beta|rc|a)\.?\d*)?)"
+    r"(?:-(?P<rel>\d+))?"
+    r"(?:-build(?P<build>\d+))?$",
+    re.I,
+)
+_TB_ALPHA_FF_RE = re.compile(r"(?:a|b)\d+$", re.I)
+_BUILD_TAG_SUFFIX_RE = re.compile(r"-build\d+$", re.I)
+_NON_TOR_BROWSER_FAMILY_PREFIX_RE = re.compile(r"^(?:base-browser|mullvad-browser|mb)-", re.I)
+
+
+def matches_tag_filters(tag_name: str, source: dict) -> bool:
+    """Return whether `tag_name` satisfies optional `tag_include` and `tag_exclude` regex filters."""
+    if not isinstance(tag_name, str):
+        return False
+    if not isinstance(source, dict):
+        return True
+    include = source.get("tag_include")
+    if isinstance(include, (list, tuple)) and include:
+        if not any(
+            re.search(pat, tag_name)
+            for pat in include
+            if isinstance(pat, (str, re.Pattern)) and pat != ""
+        ):
+            return False
+    exclude = source.get("tag_exclude")
+    if isinstance(exclude, (list, tuple)) and exclude:
+        if any(
+            re.search(pat, tag_name)
+            for pat in exclude
+            if isinstance(pat, (str, re.Pattern)) and pat != ""
+        ):
+            return False
+    return True
+
+
+def parse_tor_browser_tag(tag_name: str) -> dict | None:
+    """Parse Tor/Base/Mullvad Browser GitLab tag names into normalized version and release metadata."""
+    if not isinstance(tag_name, str):
+        return None
+    stripped = tag_name.strip()
+    if not stripped:
+        return None
+    match = _TOR_BROWSER_TAG_RE.fullmatch(stripped)
+    if match is None:
+        return None
+    prefix = match.group("prefix").lower()
+    family = {
+        "tor-browser": "tor-browser",
+        "tbb": "tor-browser",
+        "base-browser": "base-browser",
+        "mullvad-browser": "mullvad-browser",
+        "mb": "mullvad-browser",
+    }[prefix]
+    ff_version = match.group("ff_version").lower() if match.group("ff_version") else None
+    version = match.group("version").lower()
+    rel = match.group("rel")
+    build = match.group("build")
+    ff_prerelease = bool(ff_version and _TB_ALPHA_FF_RE.search(ff_version) and not is_prerelease_version(version))
+    is_release = family == "tor-browser" and build is None and not ff_prerelease
+    return {
+        "tag": stripped,
+        "prefix": prefix,
+        "family": family,
+        "firefox_version": ff_version,
+        "version": version,
+        "release_revision": int(rel) if rel is not None else None,
+        "build": int(build) if build is not None else None,
+        "is_build_candidate": build is not None,
+        "is_prerelease": bool(is_prerelease_version(version) or (ff_version and _TB_ALPHA_FF_RE.search(ff_version))),
+        "is_release": is_release,
+    }
+
+
+def is_tor_browser_release_tag(tag_name: str) -> bool:
+    """Return whether `tag_name` is a promoted Tor Browser release tag (not base/mullvad/-buildN)."""
+    parsed = parse_tor_browser_tag(tag_name)
+    return bool(parsed and parsed["is_release"])
+
+
 def item_cluster(item: dict) -> str:
     """Index canonical identities, identical bodies and release-version hints."""
     title = item["title"].lower()
     product = item.get("product", "network")
+    if item.get("kind") == "tag":
+        tb_tag = parse_tor_browser_tag(title)
+        if tb_tag is not None:
+            if tb_tag["is_release"] and _VERSION.fullmatch(tb_tag["version"]):
+                return f"release:tor-browser:{tb_tag['version']}"
+            return "url:" + digest(item_identity(item))
+        if _BUILD_TAG_SUFFIX_RE.search(title) or _NON_TOR_BROWSER_FAMILY_PREFIX_RE.match(title):
+            return "url:" + digest(item_identity(item))
     match = re.search(r"(?<![\w.])v?(\d+\.\d+(?:[\w.-]*\w)?)", title)
     cand_product = product
     if product == "network" and match is not None:
