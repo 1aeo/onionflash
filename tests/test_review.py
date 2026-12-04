@@ -819,7 +819,7 @@ def test_skip_stands_distinguishes_negated_unrelated_event_phrases():
 
 def test_reviewer_specialist_prompts_validation_and_policy_hash(monkeypatch):
     """Specialist lenses inject domain guidance, preserve default None, and affect policy_hash."""
-    assert review.REVIEW_VERSION == "onionflash-review-26"
+    assert review.REVIEW_VERSION == "onionflash-review-27"
     assert review.SPECIALISTS == (
         "grounding_status",
         "attribution_scope_advice",
@@ -1877,7 +1877,7 @@ def test_final_holds_and_prompts_allow_confirmed_on_official_psa_and_clamp_other
 
 def test_review_priority_calibration_guidance_and_version():
     """Verify bumped REVIEW_VERSION and aligned priority calibration guidance across review prompts."""
-    assert review.REVIEW_VERSION == "onionflash-review-26"
+    assert review.REVIEW_VERSION == "onionflash-review-27"
     sys_norm = " ".join(review.SYSTEM_PROMPT.split())
     ground_norm = " ".join(review.SPECIALIST_PROMPTS["grounding_status"].split())
     novelty_norm = " ".join(review.SPECIALIST_PROMPTS["novelty_news"].split())
@@ -2146,3 +2146,29 @@ def test_apply_repair_normalizes_prose_and_clears_redundant_impact():
     assert "@arma" not in repaired["title"] and "arma" in repaired["title"]
     assert "01234567" in repaired["title"] and sha40 not in repaired["title"]
     assert repaired["why_it_matters"] == ""
+
+
+def test_badexit_dns_misconfig_prompts_calibration():
+    """Ensure review prompts reject 'hacked' BadExit overclaims and skip DNS-misconfig notices."""
+    assert review.REVIEW_VERSION == "onionflash-review-27"
+    for prompt in (
+        review.SYSTEM_PROMPT,
+        review.VERIFY_PROMPT,
+        review.SPECIALIST_PROMPTS["grounding_status"],
+    ):
+        norm = " ".join(prompt.split()).lower()
+        assert "badexit" in norm
+        assert "dns misconfiguration" in norm
+        assert '"hacked"' in norm
+        assert "uncertainty_attribution" in norm
+        assert "technical_details" in norm
+    for prompt in (
+        review.SYSTEM_PROMPT,
+        review.VERIFY_PROMPT,
+        review.SPECIALIST_PROMPTS["novelty_news"],
+        review.NEWS_TIEBREAK_PROMPT,
+    ):
+        norm = " ".join(prompt.split()).lower()
+        assert "dns-misconfiguration badexit" in norm
+        assert "news_value" in norm
+

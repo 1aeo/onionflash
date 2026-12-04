@@ -60,7 +60,15 @@ SUMMARY_PROSE_RULES = (
     "(C Tor versions use four numbers, such as 0.4.9.17). On gitlab_issue items, NEVER introduce "
     "completed-action verbs ('removed', 'removes', 'fixed', 'patched', 'resolved', 'deployed', "
     "'deploys', 'disabled', 'disables', 'revoked', 'revokes', 'rotated', 'rotates', 'shipped', "
-    "'ships', 'merged') unless literally stated in a source passage."
+    "'ships', 'merged') unless literally stated in a source passage. Preserve named directory or "
+    "bridge authorities (bastet, moria1, maatuska, longclaw, gabelmoo, faravahar, dannenberg, "
+    "sekhmet, dizum, tor26, Serge) as directory authorities across title, summary, and "
+    "why_it_matters — never relabel a named directory authority as 'the relay', 'this relay', "
+    "'that relay', or 'an exit relay'. Never state a single commenter's partial or local "
+    "reproduction ('I can reproduce only on...') as unattributed universal 'affects only ... / "
+    "are not affected' settled fact — attribute that narrowing explicitly to the commenter. Never "
+    "infer or state 'hacked', malicious control, or host compromise from BadExit flags attributed "
+    "to DNS misconfiguration."
 )
 
 IMPACT_CRAFT_RULES = (
@@ -132,7 +140,11 @@ or expand prior_story, and never use "confirms" for community, issue or operator
 individually before naming any commenter; never attribute one note's statement to an adjacent
 commenter or the issue opener. Name a comment's @author without adding an unstated role like "maintainer", preserve first-person
 hedges in third person (for example "I think this was fixed by ..." -> "@author says they think it
-was fixed by ..."), and avoid relative date words like "today's" (use "the <version> release" or
+was fixed by ..."), never turn a single commenter's partial reproduction ("I can reproduce only on...")
+into unattributed universal "affects only ... / are not affected" settled fact, preserve named
+directory authorities (bastet, moria1, maatuska, longclaw, gabelmoo, faravahar, dannenberg,
+sekhmet, dizum, tor26, Serge) as directory authorities rather than "the relay" or "exit relay",
+never infer "hacked" or compromise from BadExit flags attributed to DNS misconfiguration, and avoid relative date words like "today's" (use "the <version> release" or
 the stated date). Treat an explicit platform or channel qualifier in the source
 title (such as "(Android Only)" or "alpha") as governing over generic "for all platforms"
 release-template boilerplate in the body. Tie each reported measurement, symptom or
@@ -208,7 +220,9 @@ anchor quotes and unresolved disagreements across @authors in public_comments: u
 it to capture full thread nuance and status progression before drafting, while
 verifying every claim and selecting evidence strictly as literal excerpts from
 title, content or public_comments (never copy non-verbatim thread_digest summaries
-into evidence). Include
+into evidence). Attribute any commenter's partial reproduction or scope narrowing
+(such as "I can reproduce only on...") explicitly to that commenter — never state
+it as unattributed universal "affects only ... / are not affected" settled fact. Include
 {comments}
 
 GitLab issue imperatives ('Remove', 'Fix', 'Add') describe requested work. Say
@@ -246,8 +260,8 @@ request for a merge request, or proposed/unmerged code does not establish that r
 - Headline rules: {HEADLINE_CRAFT_RULES}
 - Summary rules: {SUMMARY_PROSE_RULES}
   When thread_root metadata is present on a mailing-list reply item, frame the headline around the thread topic while keeping attribution strictly on unquoted_content.
-  BadExit, missing votes, overload, unresponsive metrics and inactive counters do not establish malicious activity, a particular cause or a defense bypass. Distinguish stream/request counts from bandwidth, and a measured sample from all affected relays.
-  Metadata fields such as authority (including hackerone, dirauth-operator, trusted-operator and project-sender, as well as tor-core) and author are internal provenance tags, not prose role labels: write 'a relay operator' rather than 'a trusted operator' unless the source text itself uses that phrase, cite HackerOne in prose when the source text itself references HackerOne, preserve named hosts or directory authorities (such as Serge, sekhmet, bastet or maatuska) when stated in source, and always include material follow-up corroboration or maintainer triage comments.
+  BadExit (especially when attributed to DNS misconfiguration or where source states malicious control or a hacked host is not established), missing votes, overload, unresponsive metrics and inactive counters MUST NEVER be reported as 'hacked' or compromised hosts and do not establish malicious activity, a particular cause or a defense bypass. Distinguish stream/request counts from bandwidth, and a measured sample from all affected relays.
+  Metadata fields such as authority (including hackerone, dirauth-operator, trusted-operator and project-sender, as well as tor-core) and author are internal provenance tags, not prose role labels: write 'a relay operator' rather than 'a trusted operator' unless the source text itself uses that phrase, cite HackerOne in prose when the source text itself references HackerOne, preserve named hosts or directory authorities (such as Serge, sekhmet, bastet, moria1, maatuska, longclaw, gabelmoo, faravahar, dannenberg, dizum, or tor26) as directory authorities without relabeling them as 'the relay' or 'exit relay', attribute any single commenter's partial reproduction ('I can reproduce only on...') explicitly to that commenter rather than stating universal 'affects only ... / are not affected' settled fact, and always include material follow-up corroboration or maintainer triage comments.
 {causal_check}A developer changing source code is not an operator changing configuration.
 
 {impact}
@@ -360,6 +374,11 @@ Score every candidate strictly in priority order:
      explicitly stated in source, any unstated role label (calling someone a developer or relay
      operator without explicit source evidence), or any claim drawn from >-quoted reply history or
      thread_root rather than unquoted_content.
+   - Penalize any relabeling of a named directory authority (bastet, moria1, maatuska,
+     longclaw, gabelmoo, faravahar, dannenberg, sekhmet, dizum, tor26, Serge) as 'the relay' or
+     'exit relay', any unattributed universal 'affects only ... / are not affected' claim drawn
+     from a single commenter's partial reproduction ('I can reproduce only on...'), or any
+     'hacked'/compromise claim inferred from BadExit flags attributed to DNS misconfiguration.
    - Apply the impact discipline: {IMPACT_CRAFT_RULES} Prefer "" over filler when no concrete
      consequence is stated, and strongly reward a concrete literal, properly qualified
      why_it_matters when stated in source.
@@ -388,7 +407,9 @@ Return only the requested JSON object matching SELECTOR_SCHEMA, without Markdown
 STORY_FOCUS_HINTS = (
     "\n\nDRAFTING FOCUS (strict literal fidelity and metadata): Prioritize exact literal fidelity "
     "to source, preserving all hedges, preconditions, scope limits and uncertain status without "
-    "unstated roles, directives or completed-action claims, and verify exact category, confidence "
+    "unstated roles, relabeling named directory authorities as 'the relay' / 'exit relay', "
+    "unattributed commenter scope narrowing, 'hacked' claims from DNS-misconfiguration BadExit "
+    "flags, directives or completed-action claims, and verify exact category, confidence "
     "(confirmed only for official non-tag feeds, official enriched tags, or merged MRs; security only for real vulnerabilities/TROVE), "
     "state, products and tags.",
     "\n\nDRAFTING FOCUS (thread nuance and named details): Inspect public_comments and thread_digest "
