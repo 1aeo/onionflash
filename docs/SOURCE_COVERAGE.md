@@ -153,9 +153,11 @@ bounded on noisy repositories, `gitlab_mr` note enrichment only polls MRs that a
 cited by a live published story or are `pending`/`rejected`, non-housekeeping, and carry a
 high-signal label (`security`, `blocker`, `dirauth`, `directory authority`, `trove`,
 `bug`, etc.), a TROVE/CVE/security reference, or a configured `dirauth_gitlab_users` /
-`tor_core_gitlab_users` author. Each check reads an item's newest notes in
-one bounded request; checks repeat after 30 minutes and share fixed per-run
-limits, so older notes can be missing. A failed or unverifiable check keeps the
+`tor_core_gitlab_users` author. Each check reads an item's newest notes backward
+with bounded GraphQL cursor pagination (`before` / `pageInfo.startCursor`, up to
+3 pages of 40 raw nodes when system notes fill the latest page); checks repeat after
+30 minutes and share fixed per-run limits, so older notes beyond that bounded window
+can still be missing. A failed or unverifiable check keeps the
 last verified notes. Notes stay attributed, untrusted reports with their authors,
 creation dates (and edit timestamps when edited) and exact URLs. A new, edited or
 deleted note queues the item for analysis again, and only a newly cited note
@@ -249,9 +251,9 @@ any model call:
 
 ## Remaining work
 
-1. **Broader discussion coverage.** Older comments beyond the bounded newest-note
-   window (and low-signal, non-cited merge requests) remain outside the anonymous
-   GitLab comment adapter.
+1. **Broader discussion coverage.** Older comments beyond the bounded 3-page
+   newest-note window (and low-signal, non-cited merge requests) remain outside
+   the anonymous GitLab comment adapter.
 2. **Long-term measurement.** Dedicated per-revision timing records would support
    latency reporting. Keep source timestamps distinct from observation and
    publication time. Accuracy and preserved articles take priority over latency analytics.
