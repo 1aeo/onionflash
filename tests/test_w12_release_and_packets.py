@@ -288,6 +288,108 @@ def test_store_skip_citation_edge_cases(context):
     assert res2["status"] == "ignored" and res2["story_id"] is None
     assert mirror2["url"] not in {s["url"] for s in story_payload(store, released["id"])["sources"]}
 
+    # Unlock released story and verify update-mode new_information skip without story_id in reason still attaches citation.
+    unlocked_res = editorial_act(editorial.unlock, store, released["id"], reason="Unlock for update skip test")
+    assert unlocked_res["locked"] is False
+    blog_update_item = {
+        **mirror,
+        "id": "u" * 24,
+        "url": "https://blog.torproject.org/arti_2_9_0_released/",
+    }
+    blog_update_row = pending(store, blog_update_item)
+    with store.db:
+        store.db.execute("UPDATE items SET story_id=? WHERE id=?", (released["id"], blog_update_row["id"]))
+    blog_update_row = dict(store.db.execute("SELECT * FROM items WHERE id=?", (blog_update_row["id"],)).fetchone())
+    update_draft = analysis(
+        update="Arti 2.9.0 is released on the Tor Blog.",
+        state="released",
+        confidence="confirmed",
+        products=["arti"],
+        evidence=["Arti 2.9.0 is available."],
+    )
+    prep_upd = store.prepare_candidate(blog_update_row, update_draft, LATER)
+    assert prep_upd["mode"] == "update"
+    v_skip_no_id = review.validate_review(
+        verdict(
+            "skip",
+            criterion="new_information",
+            same_story=None,
+            reason="The update merely restates that the release is ready for download.",
+        ),
+        prep_upd["packet"],
+        update=True,
+        coverage=prep_upd["coverage"],
+    )
+    res_upd = store.commit_candidate(
+        prep_upd,
+        prep_upd["candidate"],
+        "skip-key-upd",
+        LATER,
+        **insert_approval(store, prep_upd, result=v_skip_no_id),
+        decision="skip",
+    )
+    assert res_upd["status"] == "ignored" and res_upd["story_id"] == released["id"]
+    assert blog_update_item["url"] in {s["url"] for s in story_payload(store, released["id"])["sources"]}
+
+    # Story-mode new_information skip without story_id in reason falls back to unique released match in coverage.recent.
+    cov_mirror = {**mirror, "id": "m" * 24, "url": "https://blog.torproject.org/arti-2-9-0-announce/"}
+    cov_row = pending(store, cov_mirror)
+    prep_cov = store.prepare_candidate(cov_row, first_draft, LATER)
+    assert prep_cov["mode"] == "story"
+    prep_cov["coverage"]["recent"] = [{
+        "id": released["id"],
+        "title": "Arti 2.9.0 released",
+        "summary": "Arti 2.9.0 is available.",
+        "products": ["arti"],
+        "state": "released",
+        "category": "release",
+        "updated_at": LATER,
+    }]
+    v_skip_cov = review.validate_review(
+        verdict(
+            "skip",
+            criterion="new_information",
+            same_story=None,
+            reason="This release announcement is already covered.",
+        ),
+        prep_cov["packet"],
+        coverage=prep_cov["coverage"],
+    )
+    res_cov = store.commit_candidate(
+        prep_cov,
+        prep_cov["candidate"],
+        "skip-key-cov",
+        LATER,
+        **insert_approval(store, prep_cov, result=v_skip_cov),
+        decision="skip",
+    )
+    assert res_cov["status"] == "ignored" and res_cov["story_id"] == released["id"]
+    assert cov_mirror["url"] in {s["url"] for s in story_payload(store, released["id"])["sources"]}
+
+    # Ambiguous (two matching released stories in coverage.recent) must NOT attach citation.
+    dup_released = seed_source_story(
+        store,
+        {**first, "id": "d" * 24, "url": "https://forum.torproject.org/t/arti-2-9-0-dup/2"},
+        first_draft,
+    )
+    ambig_mirror = {**mirror, "id": "n" * 24, "url": "https://blog.torproject.org/arti-2-9-0-ambig/"}
+    ambig_row = pending(store, ambig_mirror)
+    prep_ambig = store.prepare_candidate(ambig_row, first_draft, LATER)
+    prep_ambig["coverage"]["recent"] = [
+        {"id": released["id"], "title": "Arti 2.9.0 released", "summary": "S", "products": ["arti"], "state": "released", "category": "release", "updated_at": LATER},
+        {"id": dup_released["id"], "title": "Arti 2.9.0 released", "summary": "S", "products": ["arti"], "state": "released", "category": "release", "updated_at": LATER},
+    ]
+    res_ambig = store.commit_candidate(
+        prep_ambig,
+        prep_ambig["candidate"],
+        "skip-key-ambig",
+        LATER,
+        **insert_approval(store, prep_ambig, result=review.validate_review(v_skip_cov, prep_ambig["packet"], coverage=prep_ambig["coverage"])),
+        decision="skip",
+    )
+    assert res_ambig["status"] == "ignored" and res_ambig["story_id"] is None
+    assert ambig_mirror["url"] not in {s["url"] for s in story_payload(store, released["id"])["sources"]}
+
 
 def test_gitlab_metadata_passages_format_numbering_and_packet_refs(store):
     """Emit compact GitLab metadata passages after title/notes/description without shifting `S1:P1` IDs."""

@@ -1087,12 +1087,15 @@ def test_completed_action_excuses_runtime_conditional_clauses():
     # Live tor#41491 phrasing and passive/present runtime conditional variants are excused.
     for clean_summary in (
         "It proposes a dirauth rolling 24-hour cache so a relay's HSDir flag can persist when the relay is removed from consensuses during the ongoing attack.",
+        "HSDir relays can lose the HSDir flag when repeatedly removed from the consensus in a reported ongoing attack, reducing hidden-service directory flag stickiness.",
         "If, for any reason, a relay gets disabled under load, clients retry.",
         "If a relay gets disabled under load, clients fall back to another guard.",
         "Whenever a bridge becomes revoked from the cache, streams retry.",
         "Unless keys are automatically rotated, descriptors expire.",
         "Whether a circuit is subsequently dropped depends on congestion.",
         "Clients check whether a guard is being removed from consensus.",
+        "When a relay is repeatedly removed from the consensus, clients refresh descriptors.",
+        "When removed from the consensus, a relay loses hidden-service directory stickiness.",
         "When a relay disables stream isolation, exit selection changes.",
         "If the dirauth removes a relay from consensus, clients refresh descriptors.",
         "Whenever an authority automatically rotates consensus keys, clients verify signatures.",
@@ -1103,6 +1106,10 @@ def test_completed_action_excuses_runtime_conditional_clauses():
     # Active past tense, engineering/release anchors, comma-separated main clauses, and unconditional verbs still hold.
     for bad_summary in (
         "The issue explains when Tor removed the option in 0.4.9.17.",
+        "When Tor removed the flag, clients refreshed descriptors.",
+        "When maintainers removed the relay, the authority dropped votes.",
+        "When removed in Tor 0.4.9.18, the fallback stops.",
+        "When patched in the latest commit, the bug disappears.",
         "Details cover when the feature is disabled in Tor 0.4.9.17.",
         "The patch applies when the flag is removed after the commit.",
         "It tracks when the guard is disabled in Arti.",
@@ -1114,6 +1121,12 @@ def test_completed_action_excuses_runtime_conditional_clauses():
         "Tor removes the authority from consensus.",
     ):
         assert "completed_action" in final_holds({**base_cand, "summary": bad_summary}, prep, prep["packet"])
+
+    from onionflash.deterministic.guards import claimed_done_verbs
+    assert claimed_done_verbs(
+        "HSDir relays can lose the HSDir flag when repeatedly removed from the consensus in a reported ongoing attack, reducing hidden-service directory flag stickiness."
+    ) == []
+    assert claimed_done_verbs("When Tor removed the flag, clients refreshed descriptors.") == ["removed"]
 
     # Direct is_excused_done_verb checks for "dropped" (passive conditional vs engineering anchor).
     from onionflash.deterministic.guards import is_excused_done_verb

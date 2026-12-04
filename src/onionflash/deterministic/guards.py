@@ -112,8 +112,17 @@ def plain_for_guard(text: str) -> str:
 
 
 _COND_CLAUSE_INTRO_RE = re.compile(r"\b(?:if|when|whenever|unless|whether)\b", re.IGNORECASE)
+_COND_PASSIVE_ADVERBS = (
+    r"automatically|subsequently|repeatedly|temporarily|silently|briefly|"
+    r"periodically|frequently|permanently|incorrectly|wrongly|unintentionally|"
+    r"accidentally|otherwise"
+)
 _COND_PASSIVE_AUX_RE = re.compile(
-    r"\b(?:is|are|gets?|becomes?|were)\s+(?:(?:being|automatically|subsequently)\s+)*$",
+    rf"\b(?:is|are|gets?|becomes?|were)\s+(?:(?:being|{_COND_PASSIVE_ADVERBS})\s+)*$",
+    re.IGNORECASE,
+)
+_COND_REDUCED_PASSIVE_RE = re.compile(
+    rf"^\s*(?:(?:{_COND_PASSIVE_ADVERBS})\s+)*$",
     re.IGNORECASE,
 )
 _COND_PASSIVE_WORDS = frozenset({"removed", "disabled", "revoked", "rotated", "dropped"})
@@ -181,7 +190,9 @@ def _is_conditional_runtime_done_verb(left_win: str, right_win: str, word: str) 
     if _COND_ENGINEERING_ANCHOR_RE.search(cond_clause):
         return False
     low_word = word.casefold()
-    if low_word in _COND_PASSIVE_WORDS and _COND_PASSIVE_AUX_RE.search(after_conj):
+    if low_word in _COND_PASSIVE_WORDS and (
+        _COND_PASSIVE_AUX_RE.search(after_conj) or _COND_REDUCED_PASSIVE_RE.match(after_conj)
+    ):
         return True
     if low_word in _COND_PRESENT_WORDS and _COND_RUNTIME_SUBJECT_RE.search(after_conj):
         return True
